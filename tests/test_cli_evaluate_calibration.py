@@ -118,6 +118,7 @@ def test_prints_both_methods_and_leaves_the_database_and_directory_untouched(
     assert result.exit_code == 0, result.output
     assert "baseline" in result.output
     assert "likelihood ratio" in result.output
+    assert "SIRIUS ranking" in result.output
     assert "top-1 accuracy" in result.output
     assert db_path.read_bytes() == db_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == files

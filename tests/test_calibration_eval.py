@@ -112,3 +112,30 @@ def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -
     for method in (report.baseline, report.likelihood_ratio):
         assert len(method.reliability) == 10
         assert sum(bin_.count for bin_ in method.reliability) == n_candidates
+
+
+def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
+    """Hand-built: in 6 of 10 Features the correct candidate has the highest CSI score,
+    in 2 it is second, in 2 it is third. Top-1 is 0.6, top-5 is 1.0."""
+    rng = np.random.default_rng(3)
+    features = []
+    for i in range(10):
+        mode = "positive" if i % 2 == 0 else "negative"
+        position = 0 if i < 6 else 1 if i < 8 else 2
+        incorrect = [0.1, 0.2, 0.3]
+        # incorrect scores 0.1, 0.2, 0.3: a correct 0.9 ranks 1st, 0.25 2nd, 0.15 3rd
+        correct_score = {0: 0.9, 1: 0.25, 2: 0.15}[position]
+        features.append(
+            _feature(
+                rng,
+                index=i,
+                ionization_mode=mode,
+                correct_scores=[correct_score],
+                incorrect_scores=incorrect,
+            )
+        )
+
+    report = evaluate_calibration(features, seed=0)
+
+    assert report.sirius.top_1 == 0.6
+    assert report.sirius.top_5 == 1.0

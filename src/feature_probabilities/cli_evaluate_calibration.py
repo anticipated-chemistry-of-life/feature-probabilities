@@ -54,7 +54,7 @@ _NO_GROUND_TRUTH = (
 )
 
 _LABEL_WIDTH = 34
-_COLUMN_WIDTH = 24
+_COLUMN_WIDTH = 28
 
 
 def _read_ground_truth(db_path: str) -> list[GroundTruthAnnotationRow]:
@@ -77,24 +77,33 @@ def _fmt(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
-def _row(label: str, baseline: str, likelihood_ratio: str) -> str:
+def _row(label: str, *cells: str) -> str:
+    """`label` then each cell in its own column, always separated by a space."""
     return (
-        f"{label:<{_LABEL_WIDTH}}{baseline:<{_COLUMN_WIDTH}}{likelihood_ratio}".rstrip()
-    )
+        f"{label:<{_LABEL_WIDTH}}"
+        + "".join(f"{cell:<{_COLUMN_WIDTH}}" for cell in cells)
+    ).rstrip()
 
 
-def _metric_rows(baseline: MethodReport, ratio: MethodReport) -> list[str]:
-    def both(label: str, field: str) -> str:
-        return _row(label, _fmt(getattr(baseline, field)), _fmt(getattr(ratio, field)))
+def _metric_rows(report: CalibrationReport) -> list[str]:
+    baseline, ratio, sirius = report.baseline, report.likelihood_ratio, report.sirius
+
+    def both(label: str, field: str, *, sirius_value: float | None = None) -> str:
+        return _row(
+            label,
+            _fmt(getattr(baseline, field)),
+            _fmt(getattr(ratio, field)),
+            _fmt(sirius_value),
+        )
 
     return [
-        both("top-1 accuracy", "top_1"),
-        both("top-5 accuracy", "top_5"),
+        both("top-1 accuracy", "top_1", sirius_value=sirius.top_1),
+        both("top-5 accuracy", "top_5", sirius_value=sirius.top_5),
         both("mean Unknown-molecule posterior", "mean_unknown_posterior"),
         both("median Unknown-molecule posterior", "median_unknown_posterior"),
         both("held-out log-loss", "log_loss"),
         *(
-            _row(f"fitted c, fold {fold}", f"{left:.4g}", f"{right:.4g}")
+            _row(f"fitted c, fold {fold}", f"{left:.4g}", f"{right:.4g}", "n/a")
             for fold, (left, right) in enumerate(
                 zip(baseline.fitted_c, ratio.fitted_c, strict=True), start=1
             )
@@ -133,8 +142,8 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
                 f"without), {report.folds} folds, seed {seed}."
             ),
             "",
-            _row("", "baseline", "likelihood ratio"),
-            *_metric_rows(baseline, ratio),
+            _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
+            *_metric_rows(report),
             "",
             (
                 "Reliability over held-out candidate rows "

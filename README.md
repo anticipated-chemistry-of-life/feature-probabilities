@@ -125,7 +125,9 @@ rerun `fit-kde`.
 `evaluate-calibration` cross-validates two ways of weighting a Feature's
 candidates on the Ground truth set: the **baseline**, correct density over the
 Feature's best row (what the MRF uses today), and the **likelihood ratio**,
-correct density over incorrect density. It takes `--config`, `--db` and
+correct density over incorrect density. A third column, the **SIRIUS ranking**,
+ranks candidates by CSI:FingerID score alone and reports only top-1 and top-5
+(it has no weights, so no c, posterior or log-loss). It takes `--config`, `--db` and
 `--seed` (default 0), reads the same Features as `fit-kde` and prints both
 methods side by side. It writes nothing: no artifact, no `kde_models` row, no
 file. With no ground truth in the DB it fails and points at

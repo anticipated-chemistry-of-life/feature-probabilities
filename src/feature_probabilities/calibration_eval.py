@@ -115,6 +115,19 @@ class MethodReport:
 
 
 @dataclass(frozen=True, slots=True)
+class SiriusReport:
+    """SIRIUS's own ranking: candidates ordered by CSI:FingerID score alone.
+
+    It yields no weights, so there is no c, posterior, reliability table or
+    log-loss: only the pooled held-out accuracy over Features with a correct
+    assignment, as for the other methods.
+    """
+
+    top_1: float
+    top_5: float
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """Both weightings' held-out results over the same Features and folds."""
 
@@ -124,6 +137,7 @@ class CalibrationReport:
     folds: int
     baseline: MethodReport
     likelihood_ratio: MethodReport
+    sirius: SiriusReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +151,7 @@ class _Scored:
     log_correct: NDArray[np.float64]
     log_incorrect: NDArray[np.float64]
     correct: NDArray[np.bool_]
+    csi_score: NDArray[np.float64]
     starts: NDArray[np.intp]
 
 
@@ -222,7 +237,7 @@ def _score(
             log_incorrect[index] = densities[ionization_mode].incorrect.logpdf(points)
             if progress is not None:
                 progress(len(index))
-    return _Scored(log_correct, log_incorrect, correct, starts)
+    return _Scored(log_correct, log_incorrect, correct, csi_score, starts)
 
 
 def _truth_ranks(scored: _Scored, log_weight: NDArray[np.float64]) -> list[int]:
@@ -399,12 +414,14 @@ def evaluate_calibration(
     fold_of = _assign_folds(kept, seed)
 
     pools = {name: _Pool() for name in _LOG_WEIGHTS}
+    sirius_ranks: list[int] = []
     for fold in range(FOLDS):
         training = [f for f in kept if fold_of[f.true_inchikey] != fold]
         test = [f for f in kept if fold_of[f.true_inchikey] == fold]
         densities = _fit(training, seed)
         scored_training = _score(training, densities, progress)
         scored_test = _score(test, densities, progress)
+        sirius_ranks += _truth_ranks(scored_test, scored_test.csi_score)
         for name, log_weight_of in _LOG_WEIGHTS.items():
             ln_c = _fit_ln_c(_weights(scored_training, log_weight_of(scored_training)))
             pools[name].add_fold(
@@ -419,6 +436,10 @@ def evaluate_calibration(
         folds=FOLDS,
         baseline=pools["baseline"].report(),
         likelihood_ratio=pools["likelihood_ratio"].report(),
+        sirius=SiriusReport(
+            top_1=float(np.mean(np.array(sirius_ranks) <= 1)),
+            top_5=float(np.mean(np.array(sirius_ranks) <= 5)),
+        ),
     )
 
 
