@@ -50,6 +50,22 @@ _Avoid_: exact match, true positive (without qualifying "skeleton-level")
 A ground truth Feature's structure candidate that is not its correct assignment: its InChIKey first block differs from the known true structure's. Includes every structure candidate of a ground truth Feature whose true structure ranks below Top-k.
 _Avoid_: decoy, false positive, wrong hit
 
+**Compound class**:
+A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Only the best-matching classes are kept: the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives.
+_Avoid_: CANOPUS class, chemical class, classification
+
+**Adduct**:
+An ion type: how a neutral molecule became the measured ion, e.g. protonated or sodiated. One adduct can have several spellings (MSnLib's `[M+FA]-` is SIRIUS's `[M + CH2O2 - H]-`); it is the same adduct under every spelling.
+_Avoid_: ion type (as a separate term), ion species
+
+**Detected adduct**:
+An ion type SIRIUS recognised for a Feature during preprocessing, before any structure candidate is proposed. A Feature has one or more; when none is recognised, its only detected adduct is the unknown ion type of its charge (`[M + ?]+` or `[M + ?]-`). Distinct from a structure candidate's adduct, the ion type under which that candidate explains the Feature.
+_Avoid_: adduct (unqualified)
+
+**True adduct**:
+The ion type the Ground truth set records for a ground truth Feature's spectrum. Field Features have none. SIRIUS is never shown it.
+_Avoid_: MSnLib adduct, library adduct
+
 **Unknown molecule**:
 The explanation that a Feature's true identity is none of its structure candidates. A ground truth Feature has the unknown molecule as its truth exactly when it has no correct assignment.
 _Avoid_: none-of-the-above, decoy
