@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from feature_probabilities.adduct import resolve_adduct
 from feature_probabilities.config import Config, ConfigError, load_config
 
 SAMPLE_TOML = """
@@ -159,3 +160,14 @@ def test_checked_in_repo_config_loads_successfully() -> None:
 
     assert isinstance(config, Config)
     assert config.db_path
+
+
+def test_every_checked_in_config_adduct_has_an_adduct_enum_value() -> None:
+    """Otherwise a run would fail only once SIRIUS assigns that adduct (ADR 0005)."""
+    config = load_config(Path(__file__).parent.parent / "config.toml")
+    params = config.sirius.analysis_params
+    spellings = [*params["detectable_adducts"], *params["fallback_adducts"]]
+
+    assert spellings
+    for spelling in spellings:
+        resolve_adduct(spelling)

@@ -168,6 +168,29 @@ def test_create_database_is_idempotent_and_preserves_existing_data(
     reopened.dispose()
 
 
+def test_create_database_stores_annotation_adducts_as_the_adduct_enum(
+    tmp_path: Path,
+) -> None:
+    """One closed `adduct` type, so adducts compare by equality (ADR 0005)."""
+    db_path = tmp_path / "database.duckdb"
+    engine = create_database(db_path)
+    with engine.connect() as connection:
+        adduct_type = connection.exec_driver_sql(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_name = 'annotations' AND column_name = 'adduct'"
+        ).scalar_one()
+        labels = (
+            connection.exec_driver_sql("SELECT unnest(enum_range(NULL::adduct))")
+            .scalars()
+            .all()
+        )
+    engine.dispose()
+
+    assert adduct_type.startswith("ENUM(")
+    assert {"[M+H]+", "[M+FA]-", "[M+NH4]+", "[M+?]+", "[M+O+H]+"} <= set(labels)
+    assert "[M + CH2O2 - H]-" not in labels
+
+
 def test_inserting_one_valid_row_per_table_succeeds() -> None:
     engine = create_database(":memory:")
     with Session(engine) as session:

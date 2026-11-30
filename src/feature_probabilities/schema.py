@@ -35,6 +35,8 @@ import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from feature_probabilities.adduct import ADDUCTS
+
 #: Closed set of `sirius_runs.source_kind` values, per the DuckDB schema
 #: decision: a ground-truth run (no `extract_id`) or a field run (has one).
 SOURCE_KIND_FIELD_MZML = "field_mzml"
@@ -45,6 +47,10 @@ SOURCE_KIND_GROUND_TRUTH_MSNLIB = "ground_truth_msnlib"
 #: `inchikey` is cut to this first block before it is stored -- see
 #: GLOSSARY.md's Molecule entry.
 INCHIKEY_FIRST_BLOCK_LENGTH = 14
+
+#: The closed DuckDB `ENUM` type every stored adduct uses (ADR 0005); its
+#: values come from `adduct.ADDUCTS`.
+ADDUCT_TYPE = sa.Enum(*ADDUCTS, name="adduct")
 
 
 class Base(DeclarativeBase):
@@ -197,7 +203,9 @@ class Annotation(Base):
     #: it -- `StructureCandidateOptField` has no MCES member.
     mces_dist_to_top_hit: Mapped[float | None] = mapped_column(sa.Double)
     xlogp: Mapped[float] = mapped_column(sa.Double)
-    adduct: Mapped[str] = mapped_column(sa.String)
+    #: An `adduct` enum value: the structure candidate's adduct as SIRIUS
+    #: spells it, mapped through `adduct.resolve_adduct`.
+    adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
     formula_id: Mapped[str] = mapped_column(sa.String)
 
 

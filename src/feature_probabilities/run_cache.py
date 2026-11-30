@@ -57,6 +57,7 @@ import pyarrow as pa
 from rdkit import Chem
 from sqlalchemy import func, select
 
+from feature_probabilities.adduct import resolve_adduct
 from feature_probabilities.checksums import (
     analysis_params_checksum,
     import_params_checksum,
@@ -113,7 +114,7 @@ class _DuckDBConnection(Protocol):
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
 #: regenerate them (README).
-SAVED_DATA_VERSION = 1
+SAVED_DATA_VERSION = 2
 
 
 class RunCacheError(Exception):
@@ -229,9 +230,12 @@ def _annotations_of(session: Session, features: list[Feature]) -> list[Annotatio
 def _persist_candidates(
     session: Session,
     candidate_rows: list[FeatureStructureCandidate],
+    candidate_adducts: list[str],
     feature_by_aligned_id: dict[str | None, Feature],
 ) -> None:
     """Bulk-insert `candidate_rows` as `annotations`, adding any `molecules` not yet stored.
+
+    `candidate_adducts` holds each row's `adduct` enum value, in row order.
 
     Ids are allocated in candidate order -- a molecule's at its first
     occurrence -- exactly as the ORM's row-by-row inserts assigned them.
@@ -272,6 +276,7 @@ def _persist_candidates(
         _annotation_rows(
             _next_ids(session, ANNOTATION_ID_SEQUENCE, len(candidate_rows)),
             candidate_rows,
+            candidate_adducts,
             feature_id_by_aligned_id={
                 aligned_id: feature.feature_id
                 for aligned_id, feature in feature_by_aligned_id.items()
@@ -302,6 +307,7 @@ def _molecule_rows(
 def _annotation_rows(
     annotation_ids: list[int],
     candidate_rows: list[FeatureStructureCandidate],
+    candidate_adducts: list[str],
     *,
     feature_id_by_aligned_id: dict[str | None, int],
     molecule_id_by_inchikey: dict[str | None, int],
@@ -330,7 +336,7 @@ def _annotation_rows(
                 [c.mces_dist_to_top_hit for c in candidates], pa.float64()
             ),
             "xlogp": pa.array([c.xlog_p for c in candidates], pa.float64()),
-            "adduct": pa.array([c.adduct for c in candidates], pa.string()),
+            "adduct": pa.array(candidate_adducts, pa.string()),
             "formula_id": pa.array([c.formula_id for c in candidates], pa.string()),
         }
     )
@@ -436,6 +442,9 @@ def _run_and_persist(
         # stale.
         sirius.close_project()
 
+    # Before anything is written, so an unknown spelling stores nothing.
+    candidate_adducts = [resolve_adduct(row.candidate.adduct) for row in candidate_rows]
+
     run = SiriusRun(
         extract_id=request.extract_id,
         source_kind=request.source_kind,
@@ -467,7 +476,9 @@ def _run_and_persist(
         feature_by_aligned_id[aligned_feature.aligned_feature_id] = feature
     session.flush()
 
-    _persist_candidates(session, candidate_rows, feature_by_aligned_id)
+    _persist_candidates(
+        session, candidate_rows, candidate_adducts, feature_by_aligned_id
+    )
     features = list(feature_by_aligned_id.values())
 
     return SiriusRunResult(

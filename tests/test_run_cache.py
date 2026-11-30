@@ -7,6 +7,7 @@ testing decisions.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities import run_cache
+from feature_probabilities.adduct import UnknownAdductError
 from feature_probabilities.run_cache import (
     SiriusRunRequest,
     get_or_create_run,
@@ -409,6 +411,60 @@ def test_a_run_saved_under_the_previous_saved_data_version_is_a_cache_miss(
         # The version is part of the cache key only, never sent to SIRIUS.
         assert fake.run_calls[0] == fake.run_calls[1] == request.analysis_params
         assert fake.import_spectra_calls[0] == fake.import_spectra_calls[1]
+
+
+def _fake_with_candidate_adducts(input_file: Path, *adducts: str) -> FakeSirius:
+    feature = _feature("feat-1", ion_mass=301.1234)
+    return FakeSirius(
+        canned_features={input_file: [feature]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=_candidate(f"ADDUCTKEY{index:05d}", adduct=adduct),
+                )
+                for index, adduct in enumerate(adducts)
+            ]
+        },
+    )
+
+
+def test_sirius_candidate_adduct_spellings_are_stored_as_adduct_enum_values(
+    tmp_path: Path,
+) -> None:
+    """SIRIUS's `[M + CH2O2 - H]-` is MSnLib's `[M+FA]-` (ADR 0005)."""
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_with_candidate_adducts(
+        input_file, "[M + CH2O2 - H]-", "[M + H]+", "[M + H3N + H]+", "[M + K]+"
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        result = get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert [annotation.adduct for annotation in result.annotations] == [
+            "[M+FA]-",
+            "[M+H]+",
+            "[M+NH4]+",
+            "[M+K]+",
+        ]
+
+
+def test_an_unknown_candidate_adduct_fails_the_run_and_stores_nothing(
+    tmp_path: Path,
+) -> None:
+    """An unforeseen adduct is never stored as something else (ADR 0005)."""
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_with_candidate_adducts(input_file, "[M + H]+", "[M + Li]+")
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        with pytest.raises(UnknownAdductError, match=re.escape("'[M + Li]+'")):
+            get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert session.scalars(select(SiriusRun)).all() == []
+        assert session.scalars(select(Feature)).all() == []
+        assert session.scalars(select(Molecule)).all() == []
 
 
 def test_only_each_features_top_k_structure_candidates_become_annotations(
