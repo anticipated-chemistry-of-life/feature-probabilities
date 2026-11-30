@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from PySirius import (
     AlignedFeature,
     DataQuality,
@@ -20,6 +21,7 @@ from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from feature_probabilities import run_cache
 from feature_probabilities.run_cache import (
     SiriusRunRequest,
     get_or_create_run,
@@ -375,6 +377,38 @@ def test_changing_top_k_forces_a_new_coexisting_run(tmp_path: Path) -> None:
         assert other_k.from_cache is False
         assert other_k.run.run_id != first.run.run_id
         assert len(fake.import_spectra_calls) == 2
+
+
+def test_a_run_saved_under_the_previous_saved_data_version_is_a_cache_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run lacking newly saved data must never silently satisfy a request."""
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_for(input_file)
+    engine = create_database(":memory:")
+    request = _request(tmp_path, input_file)
+    with Session(engine) as session:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                run_cache, "SAVED_DATA_VERSION", run_cache.SAVED_DATA_VERSION - 1
+            )
+            old = get_or_create_run(session, fake, request)
+            session.commit()
+
+        current = get_or_create_run(session, fake, request)
+        session.commit()
+        again = get_or_create_run(session, fake, request)
+        session.commit()
+
+        assert current.from_cache is False
+        assert current.run.run_id != old.run.run_id
+        assert again.from_cache is True
+        assert again.run.run_id == current.run.run_id
+        assert len(fake.import_spectra_calls) == 2
+        assert len(fake.run_calls) == 2
+        # The version is part of the cache key only, never sent to SIRIUS.
+        assert fake.run_calls[0] == fake.run_calls[1] == request.analysis_params
+        assert fake.import_spectra_calls[0] == fake.import_spectra_calls[1]
 
 
 def test_only_each_features_top_k_structure_candidates_become_annotations(

@@ -42,6 +42,19 @@ is killed and the job fails with `SiriusJobStalledError`.
 fresh SIRIUS; `annotate` does the same per mzML file. Rerunning retries only
 the failed chunks or files.
 
+## SIRIUS run cache
+
+A SIRIUS run is reused, without calling SIRIUS, when the input file, the
+import and analysis parameters, the Top-k, the SIRIUS version and the
+version number for what a run saves (`SAVED_DATA_VERSION` in
+`run_cache.py`) all match a stored run. That version number is never sent
+to SIRIUS; it is raised whenever a run starts saving new data, so a run
+stored before then is a cache miss and is never reused without that data.
+
+An existing database is not migrated when the version number changes:
+regenerate it into a fresh database, running `generate-groundtruth`, then
+`fit-kde`, then `annotate`.
+
 ## Ground truth
 
 `generate-groundtruth` builds the Ground truth set from MSnLib
@@ -155,22 +168,6 @@ pooled over the held-out folds, gives:
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys, or a training split left without an Ionization mode's correct or
 incorrect candidates, fails the run.
-
-### Migrating an existing database
-
-A database from before this change keeps all its SIRIUS results. Only two
-derived tables change: `kde_models` (gains non-null columns) and
-`calibration_scores` (now `calibration_densities`, referencing `kde_models`).
-Drop and recreate only those two, then refit and recalibrate:
-
-1. Drop the tables, referencing table first: `DROP TABLE calibration_scores;`
-   (and `DROP TABLE IF EXISTS calibration_densities;`), then
-   `DROP TABLE kde_models;`. Leave every other table alone.
-2. Run `fit-kde`. It recreates the dropped tables, empty, and fits a new KDE
-   model.
-3. Rerun `annotate` on the same batches. Every file is a SIRIUS cache hit, so
-   SIRIUS does not rerun; the annotations are recalibrated against the new
-   KDE model.
 
 ## Annotate
 

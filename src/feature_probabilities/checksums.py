@@ -11,8 +11,9 @@ Each ``sirius_runs`` row is keyed by three sha256 checksums:
 - :func:`analysis_params_checksum` — the canonical JSON of the SIRIUS
   ``JobSubmission`` object, which already serializes every SIRIUS analysis
   parameter, plus the feature-quality filter selecting which imported
-  features that job runs on (field runs only) and the Top-k selecting how
-  many structure candidates per feature the run keeps.
+  features that job runs on (field runs only), the Top-k selecting how
+  many structure candidates per feature the run keeps, and the version
+  number for what a run saves.
 
 This module operates purely on bytes and plain ``to_dict``-shaped objects: it
 imports neither DuckDB nor PySirius, so it can be exercised without either
@@ -79,12 +80,17 @@ _ANNOTATED_QUALITIES_KEY = "annotated_qualities"
 #: `JobSubmission` field.
 _TOP_K_KEY = "top_k"
 
+#: Key the version number for what a run saves is stored under in the
+#: checksummed payload; likewise not a `JobSubmission` field.
+_SAVED_DATA_VERSION_KEY = "saved_data_version"
+
 
 def analysis_params_checksum(
     params: ToDictConvertible,
     annotated_qualities: Collection[str] | None = None,
     *,
     top_k: int,
+    saved_data_version: int,
 ) -> str:
     """Sha256 hex digest of a ``JobSubmission``-shaped object.
 
@@ -100,6 +106,10 @@ def analysis_params_checksum(
     `top_k` is the Top-k: how many best-ranked structure candidates per
     feature the run keeps. A different k keeps a different candidate set,
     so it is always part of the identity (ADR 0001).
+
+    `saved_data_version` is the version number for what a run saves. It is
+    never sent to SIRIUS; a run saved under another version may lack data
+    the current code saves, so it is always part of the identity.
     """
     payload = {
         key: value
@@ -109,6 +119,7 @@ def analysis_params_checksum(
     if annotated_qualities is not None:
         payload[_ANNOTATED_QUALITIES_KEY] = sorted(annotated_qualities)
     payload[_TOP_K_KEY] = top_k
+    payload[_SAVED_DATA_VERSION_KEY] = saved_data_version
     return _canonical_json_checksum(payload)
 
 

@@ -17,9 +17,9 @@ actual rerun-avoidance behavior both `generate-groundtruth` and
   any), and run it, then persist a new `sirius_runs` row plus those
   `features`, the annotations of each one's `top_k` best-ranked structure
   candidates (CONTEXT.md's Top-k), and (deduplicated globally by `inchikey`)
-  `molecules` rows. The quality filter and `top_k` are both part of
-  `analysis_params_checksum`, so runs differing in either never share a
-  cache identity.
+  `molecules` rows. The quality filter, `top_k` and `SAVED_DATA_VERSION`
+  are all part of `analysis_params_checksum`, so runs differing in any of
+  them never share a cache identity.
 - `force=True` skips the cache lookup entirely and always calls the wrapper,
   regardless of an existing matching row -- this table is never updated in
   place, so this always inserts a new, coexisting `sirius_runs` row rather
@@ -106,6 +106,14 @@ class _DuckDBConnection(Protocol):
     def unregister(self, view_name: str) -> object: ...
 
     def execute(self, query: str) -> _DuckDBResult: ...
+
+
+#: Version number for what a run saves. Part of the cache key, never sent
+#: to SIRIUS: a run saved under another version is a cache miss, so a run
+#: lacking data the current code saves is never silently reused. Raise it
+#: whenever what a run saves changes. Existing databases are not migrated;
+#: regenerate them (README).
+SAVED_DATA_VERSION = 1
 
 
 class RunCacheError(Exception):
@@ -496,6 +504,7 @@ def get_or_create_run(
         if request.annotated_qualities is None
         else [quality.value for quality in request.annotated_qualities],
         top_k=request.top_k,
+        saved_data_version=SAVED_DATA_VERSION,
     )
 
     if not force:
