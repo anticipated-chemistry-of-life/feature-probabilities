@@ -13,6 +13,9 @@ from pathlib import Path
 import pytest
 from PySirius import (
     AlignedFeature,
+    CompoundClass,
+    CompoundClasses,
+    CompoundClassType,
     DataQuality,
     JobSubmission,
     LcmsSubmissionParameters,
@@ -36,6 +39,7 @@ from feature_probabilities.schema import (
     SiriusRun,
     create_database,
 )
+from feature_probabilities.schema import CompoundClass as StoredCompoundClass
 from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
@@ -812,3 +816,236 @@ def test_unparseable_smiles_is_stored_verbatim_without_failing_the_run(
         }
         assert smiles_by_inchikey["BADSMILESKEY01"] == bad_smiles
         assert smiles_by_inchikey["ALANINEKEY0001"] == "CC(N)C(=O)O"
+
+
+def _class(
+    ontology: CompoundClassType,
+    name: str,
+    *,
+    level: str,
+    level_index: int,
+    class_id: int | None,
+    probability: float,
+) -> CompoundClass:
+    """A SIRIUS best-matching compound class with every stored field set."""
+    return CompoundClass(
+        type=ontology,
+        name=name,
+        level=level,
+        level_index=level_index,
+        id=class_id,
+        probability=probability,
+    )
+
+
+def _stored_classes(session: Session) -> set[tuple[object, ...]]:
+    """Every stored compound class, keyed by its Feature's external id."""
+    rows = session.execute(
+        select(
+            Feature.external_feature_id,
+            StoredCompoundClass.formula_id,
+            StoredCompoundClass.ontology,
+            StoredCompoundClass.slot,
+            StoredCompoundClass.lineage_position,
+            StoredCompoundClass.name,
+            StoredCompoundClass.level,
+            StoredCompoundClass.level_index,
+            StoredCompoundClass.class_id,
+            StoredCompoundClass.probability,
+        ).join(Feature, Feature.feature_id == StoredCompoundClass.feature_id)
+    )
+    return {tuple(row) for row in rows}
+
+
+def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidates(
+    tmp_path: Path,
+) -> None:
+    """Two candidates sharing a formula candidate store its classes once."""
+    input_file = _write_input_file(tmp_path)
+    feature = _feature("feat-1", ion_mass=301.1234)
+    npc, classyfire = CompoundClassType.NPC, CompoundClassType.CLASSYFIRE
+    fake = FakeSirius(
+        canned_features={input_file: [feature]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=_candidate("SHAREDFORMULA1", formula_id="formula-a"),
+                ),
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=_candidate(
+                        "SHAREDFORMULA2",
+                        rank=2,
+                        csi_score=-200.0,
+                        formula_id="formula-a",
+                    ),
+                ),
+            ]
+        },
+        canned_compound_classes={
+            input_file: {
+                ("feat-1", "formula-a"): CompoundClasses(
+                    npc_pathway=_class(
+                        npc,
+                        "Alkaloids",
+                        level="Pathway",
+                        level_index=0,
+                        class_id=7,
+                        probability=0.9,
+                    ),
+                    npc_superclass=_class(
+                        npc,
+                        "Tryptophan alkaloids",
+                        level="Superclass",
+                        level_index=1,
+                        class_id=70,
+                        probability=0.8,
+                    ),
+                    npc_class=_class(
+                        npc,
+                        "Carboline alkaloids",
+                        level="Class",
+                        level_index=2,
+                        class_id=700,
+                        probability=0.7,
+                    ),
+                    classy_fire_lineage=[
+                        _class(
+                            classyfire,
+                            "Organic compounds",
+                            level="Kingdom",
+                            level_index=0,
+                            class_id=1,
+                            probability=1.0,
+                        ),
+                        _class(
+                            classyfire,
+                            "Alkaloids and derivatives",
+                            level="Superclass",
+                            level_index=1,
+                            class_id=2,
+                            probability=0.6,
+                        ),
+                    ],
+                    classy_fire_alternatives=[
+                        _class(
+                            classyfire,
+                            "Indoles",
+                            level="Class",
+                            level_index=3,
+                            class_id=None,
+                            probability=0.5,
+                        ),
+                    ],
+                ),
+                # Not among the Top-k structure candidates' formula candidates.
+                ("feat-1", "formula-unreferenced"): CompoundClasses(
+                    npc_pathway=_class(
+                        npc,
+                        "Terpenoids",
+                        level="Pathway",
+                        level_index=0,
+                        class_id=8,
+                        probability=0.4,
+                    ),
+                ),
+            }
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert fake.compound_classes_calls == [[("feat-1", "formula-a")]]
+        assert _stored_classes(session) == {
+            (
+                "feat-1",
+                "formula-a",
+                "NPC",
+                "npc_pathway",
+                None,
+                "Alkaloids",
+                "Pathway",
+                0,
+                7,
+                0.9,
+            ),
+            (
+                "feat-1",
+                "formula-a",
+                "NPC",
+                "npc_superclass",
+                None,
+                "Tryptophan alkaloids",
+                "Superclass",
+                1,
+                70,
+                0.8,
+            ),
+            (
+                "feat-1",
+                "formula-a",
+                "NPC",
+                "npc_class",
+                None,
+                "Carboline alkaloids",
+                "Class",
+                2,
+                700,
+                0.7,
+            ),
+            (
+                "feat-1",
+                "formula-a",
+                "ClassyFire",
+                "classyfire_lineage",
+                0,
+                "Organic compounds",
+                "Kingdom",
+                0,
+                1,
+                1.0,
+            ),
+            (
+                "feat-1",
+                "formula-a",
+                "ClassyFire",
+                "classyfire_lineage",
+                1,
+                "Alkaloids and derivatives",
+                "Superclass",
+                1,
+                2,
+                0.6,
+            ),
+            (
+                "feat-1",
+                "formula-a",
+                "ClassyFire",
+                "classyfire_alternative",
+                None,
+                "Indoles",
+                "Class",
+                3,
+                None,
+                0.5,
+            ),
+        }
+
+
+def test_a_formula_candidate_without_a_prediction_stores_no_classes(
+    tmp_path: Path,
+) -> None:
+    """CANOPUS can leave a formula candidate unpredicted; the run still succeeds."""
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_for(input_file)
+    fake.canned_compound_classes = {input_file: {}}
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        result = get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert len(result.annotations) == 1
+        assert _stored_classes(session) == set()

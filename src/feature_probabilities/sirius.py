@@ -4,12 +4,13 @@ Covers exactly the SIRIUS interaction itself -- attach-or-start plus login,
 shutdown (and lazy restart after it), project lifecycle, importing spectra
 (both the pre-picked and mzML/peak-picking paths), submitting an analysis
 job (with a stall watchdog that kills a deadlocked SIRIUS), and reading back
-each feature's Top-k structure candidates joined with its ion mass. It
-deliberately does **not**
-know about rerun-avoidance caching or DuckDB persistence (`sirius_runs`
-cache lookups and `features`/`annotations`/`molecules` row persistence): that
-ties this wrapper together with `checksums.py` and `schema.py` in a later
-ticket (#19). This module never imports either.
+each feature's Top-k structure candidates joined with its ion mass and the
+best-matching compound classes of formula candidates. It deliberately does
+**not** know about rerun-avoidance caching or DuckDB persistence
+(`sirius_runs` cache lookups and `features`/`annotations`/`molecules`/
+`compound_classes` row persistence): that ties this wrapper together with
+`checksums.py` and `schema.py` in a later ticket (#19). This module never
+imports either.
 
 `SiriusInterface` is the structural contract (a `typing.Protocol`) both this
 module's real `Sirius` class and `sirius_fake.FakeSirius` satisfy -- the one
@@ -38,6 +39,7 @@ from dotenv import load_dotenv
 from PySirius import (
     AccountCredentials,
     AlignedFeature,
+    CompoundClasses,
     JobProgress,
     JobState,
     JobSubmission,
@@ -48,6 +50,7 @@ from PySirius import (
     StructureCandidateFormula,
     UseHeuristic,
 )
+from PySirius.exceptions import NotFoundException
 
 if TYPE_CHECKING:
     from feature_probabilities.config import TOMLTable
@@ -119,6 +122,11 @@ class FeatureStructureCandidate:
     def ion_mass(self) -> float | None:
         """The feature's precursor ion mass, joined in from `feature`."""
         return self.feature.ion_mass
+
+
+#: A formula candidate of a Feature: `(aligned_feature_id, formula_id)`, as
+#: SIRIUS identifies it.
+FormulaCandidateKey = tuple[str, str]
 
 
 @runtime_checkable
@@ -201,6 +209,18 @@ class SiriusInterface(Protocol):
         feature with zero structure candidates contributes no rows here (see
         `get_features` for those). Callers pass only the features the
         analysis job ran on: any other feature has no results to read.
+        """
+        ...
+
+    def get_compound_classes(
+        self, formula_candidates: Sequence[FormulaCandidateKey]
+    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        """The best-matching Compound classes of each of `formula_candidates` in the current project.
+
+        Per formula candidate: CANOPUS's NPC pathway, superclass and class,
+        its most likely ClassyFire lineage, and ClassyFire alternatives
+        (GLOSSARY.md's Compound class). A formula candidate CANOPUS made no
+        prediction for is absent from the result.
         """
         ...
 
@@ -452,6 +472,25 @@ class Sirius:
                 for candidate in page.content or []
             )
         return rows
+
+    def get_compound_classes(
+        self, formula_candidates: Sequence[FormulaCandidateKey]
+    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        project_id = self._require_project_id()
+        features_api = self._api.features()
+        classes: dict[FormulaCandidateKey, CompoundClasses] = {}
+        for aligned_feature_id, formula_id in formula_candidates:
+            try:
+                classes[(aligned_feature_id, formula_id)] = (
+                    features_api.get_best_matching_compound_classes(
+                        project_id, aligned_feature_id, formula_id
+                    )
+                )
+            except NotFoundException:
+                # SIRIUS answers 404 for a formula candidate without a
+                # CANOPUS prediction.
+                continue
+        return classes
 
     def close_project(self) -> None:
         if self._project_info is None:

@@ -35,6 +35,7 @@ EXPECTED_TABLE_NAMES = {
     "features",
     "molecules",
     "annotations",
+    "compound_classes",
     "kde_models",
     "calibration_densities",
 }
@@ -140,7 +141,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
     }
 
 
-def test_create_database_creates_a_file_containing_all_eight_tables(
+def test_create_database_creates_a_file_containing_all_nine_tables(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "fresh" / "database.duckdb"
@@ -399,5 +400,5 @@ def test_duplicate_calibration_densities_for_same_annotation_and_kde_model_is_re
             session.commit()
 
 
-def test_schema_metadata_lists_exactly_the_eight_expected_tables() -> None:
+def test_schema_metadata_lists_exactly_the_nine_expected_tables() -> None:
     assert set(Base.metadata.tables) == EXPECTED_TABLE_NAMES

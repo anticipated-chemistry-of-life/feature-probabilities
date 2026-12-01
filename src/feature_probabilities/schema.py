@@ -1,4 +1,4 @@
-"""The single-source-of-truth DuckDB schema: SQLAlchemy models for all eight tables.
+"""The single-source-of-truth DuckDB schema: SQLAlchemy models for all nine tables.
 
 Every table the pipeline writes to is defined exactly once, here, as a
 SQLAlchemy ORM model. There is no hand-maintained SQL DDL file to drift out of
@@ -8,15 +8,18 @@ dialect.
 
 Table shape and FK-respecting insert order (species must exist before
 extracts, extracts before sirius_runs, sirius_runs before features, molecules
-before annotations, features/annotations before calibration_densities):
+before annotations, features/annotations before calibration_densities,
+features before compound_classes):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
--> ``annotations`` -> ``kde_models`` -> ``calibration_densities``
+-> ``annotations``/``compound_classes`` -> ``kde_models`` ->
+``calibration_densities``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
 domain vocabulary (Feature, Structure candidate, Molecule, Annotation,
-Extract, SIRIUS run, Correct density, Incorrect density) these tables encode.
+Compound class, Extract, SIRIUS run, Correct density, Incorrect density)
+these tables encode.
 
 Primary keys use an explicit :class:`sqlalchemy.Sequence` rather than
 ``autoincrement=True``/``Identity()``: duckdb-engine's Postgres-flavored DDL
@@ -158,10 +161,34 @@ class Feature(Base):
     true_adduct: Mapped[str | None] = mapped_column(ADDUCT_TYPE)
 
 
-#: Id sequences of `molecules` and `annotations`, exposed so ids can also be
-#: allocated in bulk (`nextval` over many rows) rather than one row at a time.
+#: Id sequences of `molecules`, `annotations` and `compound_classes`, exposed
+#: so ids can also be allocated in bulk (`nextval` over many rows) rather
+#: than one row at a time.
 MOLECULE_ID_SEQUENCE = sa.Sequence("molecules_molecule_id_seq")
 ANNOTATION_ID_SEQUENCE = sa.Sequence("annotations_annotation_id_seq")
+COMPOUND_CLASS_ID_SEQUENCE = sa.Sequence("compound_classes_compound_class_id_seq")
+
+#: The two ontologies CANOPUS predicts compound classes in, spelled as
+#: PySirius's `CompoundClassType` values, as a closed DuckDB `ENUM`.
+COMPOUND_CLASS_ONTOLOGY_TYPE = sa.Enum(
+    "NPC", "ClassyFire", name="compound_class_ontology"
+)
+
+#: Which slot of SIRIUS's best-matching `CompoundClasses` summary a stored
+#: compound class fills.
+SLOT_NPC_PATHWAY = "npc_pathway"
+SLOT_NPC_SUPERCLASS = "npc_superclass"
+SLOT_NPC_CLASS = "npc_class"
+SLOT_CLASSYFIRE_LINEAGE = "classyfire_lineage"
+SLOT_CLASSYFIRE_ALTERNATIVE = "classyfire_alternative"
+COMPOUND_CLASS_SLOT_TYPE = sa.Enum(
+    SLOT_NPC_PATHWAY,
+    SLOT_NPC_SUPERCLASS,
+    SLOT_NPC_CLASS,
+    SLOT_CLASSYFIRE_LINEAGE,
+    SLOT_CLASSYFIRE_ALTERNATIVE,
+    name="compound_class_slot",
+)
 
 
 class Molecule(Base):
@@ -217,6 +244,36 @@ class Annotation(Base):
     formula_id: Mapped[str] = mapped_column(sa.String)
 
 
+class CompoundClass(Base):
+    """One best-matching Compound class of one formula candidate of a Feature.
+
+    Every structure candidate whose `annotations.formula_id` equals
+    `formula_id` on the same Feature shares these classes (GLOSSARY.md).
+    `slot` names the `CompoundClasses` summary field the class fills;
+    `lineage_position` is its 0-based position in the ClassyFire lineage,
+    least specific first, and is NULL for every other slot. `ontology`,
+    `level`, `level_index`, `class_id` and `probability` are SIRIUS's
+    `type`, `level`, `levelIndex`, `id` and `probability`, as given.
+    """
+
+    __tablename__ = "compound_classes"
+
+    compound_class_id: Mapped[int] = mapped_column(
+        sa.Integer, COMPOUND_CLASS_ID_SEQUENCE, primary_key=True
+    )
+    feature_id: Mapped[int] = mapped_column(sa.ForeignKey("features.feature_id"))
+    formula_id: Mapped[str] = mapped_column(sa.String)
+    ontology: Mapped[str | None] = mapped_column(COMPOUND_CLASS_ONTOLOGY_TYPE)
+    slot: Mapped[str] = mapped_column(COMPOUND_CLASS_SLOT_TYPE)
+    lineage_position: Mapped[int | None] = mapped_column(sa.Integer)
+    name: Mapped[str | None] = mapped_column(sa.String)
+    level: Mapped[str | None] = mapped_column(sa.String)
+    level_index: Mapped[int | None] = mapped_column(sa.Integer)
+    #: Undefined for some ontologies, per SIRIUS.
+    class_id: Mapped[int | None] = mapped_column(sa.Integer)
+    probability: Mapped[float | None] = mapped_column(sa.Double)
+
+
 class KdeModel(Base):
     """One `fit-kde` run's pickled calibration model.
 
@@ -265,7 +322,7 @@ class CalibrationDensities(Base):
 
 
 def create_database(db_path: str | Path) -> Engine:
-    """Open (creating if needed) the DuckDB file at ``db_path`` with all eight tables.
+    """Open (creating if needed) the DuckDB file at ``db_path`` with all nine tables.
 
     Idempotent and non-destructive: safe to call on every CLI startup to
     guarantee the schema exists before writing. Existing tables and their

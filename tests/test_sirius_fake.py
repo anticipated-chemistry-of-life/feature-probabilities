@@ -168,6 +168,7 @@ def test_get_version_defaults_without_requiring_a_project() -> None:
         lambda fake: fake.run(JobSubmission()),
         lambda fake: fake.get_features(),
         lambda fake: fake.get_structure_candidates([], top_k=200),
+        lambda fake: fake.get_compound_classes([]),
     ],
 )
 def test_project_scoped_calls_before_create_project_raise(call) -> None:

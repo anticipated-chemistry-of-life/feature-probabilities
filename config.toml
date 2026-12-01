@@ -115,10 +115,12 @@ enabled = true
 use_score_threshold = true
 always_predict_high_ref_matches = true
 
-# CANOPUS compound-class prediction. Enabled not because the classes are
-# consumed, but because SIRIUS 6.3.3's CLI parser only accepts the
-# `structures` subcommand after `classes`: dropping it makes every job
-# submission fail with `400 Cannot create Job Command!`.
+# CANOPUS compound-class prediction. Each run stores the best-matching
+# compound classes of the formula candidates its Top-k structure candidates
+# reference (`compound_classes` table). Also required by SIRIUS 6.3.3's CLI
+# parser, which only accepts the `structures` subcommand after `classes`:
+# dropping it makes every job submission fail with `400 Cannot create Job
+# Command!`.
 [sirius.analysis_params.canopus_params]
 enabled = true
 

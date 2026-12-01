@@ -26,10 +26,17 @@ real wrapper, only each such feature's Top-k: its canned rows stand for
 SIRIUS's full candidate list, of which the `top_k` best by CSI:FingerID
 score come back, best first.
 
+`get_compound_classes` results are keyed the same way
+(`canned_compound_classes`, falling back to `default_compound_classes`),
+each a mapping from `(aligned_feature_id, formula_id)` to that formula
+candidate's best-matching compound classes. A requested formula candidate
+missing from the mapping is one CANOPUS made no prediction for, and is
+absent from the result, as with the real wrapper.
+
 Every call that would talk to a real SIRIUS process is recorded
-(`create_project_calls`, `import_spectra_calls`, `run_calls`), so a test can
-assert a cache hit made zero such calls without inspecting any other
-internal state.
+(`create_project_calls`, `import_spectra_calls`, `run_calls`,
+`compound_classes_calls`), so a test can assert a cache hit made zero such
+calls without inspecting any other internal state.
 
 `fail_on_run` simulates a SIRIUS analysis-job failure for one specific
 chunk/file (issue #21's batch-resilience acceptance criteria): keyed by
@@ -48,6 +55,9 @@ from pathlib import Path
 
 from PySirius import (
     AlignedFeature,
+    CompoundClass,
+    CompoundClasses,
+    CompoundClassType,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -56,6 +66,7 @@ from PySirius import (
 from .sirius import (
     NO_ACTIVE_PROJECT_MESSAGE,
     FeatureStructureCandidate,
+    FormulaCandidateKey,
     NoActiveProjectError,
 )
 
@@ -94,6 +105,22 @@ DEFAULT_RESULTS: tuple[FeatureStructureCandidate, ...] = (
     ),
 )
 
+#: The default canned compound classes: an NPC pathway for the formula
+#: candidate of `DEFAULT_RESULTS`' one structure candidate, used for any
+#: spectra file not given a specific entry in `canned_compound_classes`.
+DEFAULT_COMPOUND_CLASSES: dict[FormulaCandidateKey, CompoundClasses] = {
+    ("fake-feature-1", "fake-formula-1"): CompoundClasses(
+        npc_pathway=CompoundClass(
+            type=CompoundClassType.NPC,
+            level="Pathway",
+            level_index=0,
+            name="Fatty acids",
+            id=0,
+            probability=0.9,
+        )
+    )
+}
+
 
 @dataclass(slots=True)
 class FakeSirius:
@@ -110,6 +137,12 @@ class FakeSirius:
     default_results: list[FeatureStructureCandidate] = field(
         default_factory=lambda: list(DEFAULT_RESULTS)
     )
+    canned_compound_classes: dict[Path, dict[FormulaCandidateKey, CompoundClasses]] = (
+        field(default_factory=dict)
+    )
+    default_compound_classes: dict[FormulaCandidateKey, CompoundClasses] = field(
+        default_factory=lambda: dict(DEFAULT_COMPOUND_CLASSES)
+    )
     #: Spectra file names (`Path(file).name`) whose `run` call raises the
     #: paired exception instead of succeeding.
     fail_on_run: dict[str, Exception] = field(default_factory=dict)
@@ -125,6 +158,10 @@ class FakeSirius:
     )
     #: Every `JobSubmission` passed to `run`, in order.
     run_calls: list[JobSubmission] = field(default_factory=list, init=False)
+    #: Every list of formula candidates passed to `get_compound_classes`, in order.
+    compound_classes_calls: list[list[FormulaCandidateKey]] = field(
+        default_factory=list, init=False
+    )
     #: Number of `close_project` calls, so a test can assert a batch closed
     #: every project it created without inspecting any other state.
     close_project_calls: int = field(default=0, init=False)
@@ -204,6 +241,18 @@ class FakeSirius:
             for feature_rows in rows_by_feature.values()
             for row in sorted(feature_rows, key=_best_csi_score_first)[:top_k]
         ]
+
+    def get_compound_classes(
+        self, formula_candidates: Sequence[FormulaCandidateKey]
+    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        self._require_project()
+        self.compound_classes_calls.append(list(formula_candidates))
+        classes = self.default_compound_classes
+        if self._current_spectra_file is not None:
+            classes = self.canned_compound_classes.get(
+                self._current_spectra_file, classes
+            )
+        return {key: classes[key] for key in formula_candidates if key in classes}
 
     def _require_project(self) -> None:
         if not self._has_project:
