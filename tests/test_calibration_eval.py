@@ -103,6 +103,12 @@ def test_fitted_c_rises_as_the_share_of_features_without_a_correct_assignment_gr
         )
 
 
+def test_report_gives_the_share_of_features_without_a_correct_assignment() -> None:
+    report = evaluate_calibration(_features_with_unlisted_share(0.25), seed=0)
+
+    assert report.unlisted_share == 0.25
+
+
 def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -> None:
     features = _features_with_unlisted_share(0.2)
     n_candidates = sum(len(feature.candidates) for feature in features)

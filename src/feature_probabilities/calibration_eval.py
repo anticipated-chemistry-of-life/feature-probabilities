@@ -139,6 +139,11 @@ class CalibrationReport:
     likelihood_ratio: MethodReport
     sirius: SiriusReport
 
+    @property
+    def unlisted_share(self) -> float:
+        """Share of Features without a correct assignment: truth not in their Top-k."""
+        return self.n_unlisted / self.n_features
+
 
 @dataclass(frozen=True, slots=True)
 class _Scored:

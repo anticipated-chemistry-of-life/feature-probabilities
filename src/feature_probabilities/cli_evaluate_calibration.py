@@ -141,6 +141,10 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
                 f"({report.n_listed} with a correct assignment, {report.n_unlisted} "
                 f"without), {report.folds} folds, seed {seed}."
             ),
+            (
+                "Features without a correct assignment (truth not in Top-k): "
+                f"{100 * report.unlisted_share:.1f} %"
+            ),
             "",
             _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
             *_metric_rows(report),

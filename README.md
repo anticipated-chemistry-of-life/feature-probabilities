@@ -164,6 +164,8 @@ bounded 1-D search over ln c minimising the mean −ln posterior of the truth
 (the Unknown molecule for a Feature without a correct assignment). The report,
 pooled over the held-out folds, gives:
 
+- the percentage of Features without a correct assignment (truth not in
+  Top-k), over the same Features as the rest of the report;
 - top-1 and top-5 accuracy over Features with a correct assignment, ranking
   candidates only, ties broken by input order;
 - a 10-bin equal-width reliability table over all held-out candidate rows:
