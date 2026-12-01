@@ -7,7 +7,8 @@ from MSnLib's raw mzML archives (`msnlib_ms1`; ADR 0003), chunks it by
 (Ionization mode, Instrument type), and runs every chunk through the
 cache-aware SIRIUS pipeline with
 ``source_kind='ground_truth_msnlib'``/``extract_id=None``, setting each
-resulting feature's ``true_inchikey`` from MSnLib's known structure.
+resulting feature's ``true_inchikey`` and ``true_adduct`` (its True adduct,
+GLOSSARY.md) from MSnLib's known structure and adduct label.
 
 - Each chunk's SIRIUS run records its Ionization mode and Instrument type,
   and is analysed under that Instrument type's SIRIUS profile
@@ -183,8 +184,8 @@ def generate_groundtruth(
     parquet order, when set -- and runs every chunk through
     `run_cache.get_or_create_run` with
     `source_kind='ground_truth_msnlib'`/`extract_id=None`/`force=force`,
-    setting each resulting feature's `true_inchikey`. `force=True` also sets
-    the SIRIUS `JobSubmission.recompute` field.
+    setting each resulting feature's `true_inchikey` and `true_adduct`.
+    `force=True` also sets the SIRIUS `JobSubmission.recompute` field.
 
     `commit`s `session` after every chunk -- on success, so an earlier
     chunk's work survives a later chunk's failure; on failure, `rollback`s
@@ -202,8 +203,8 @@ def generate_groundtruth(
         MsnlibFetchError: MSnLib's parquet or mzML archives couldn't be
             fetched, or a spectrum's raw file is in none of the archives.
         MsnlibParseError: MSnLib's parquet lacks a required column, a kept
-            spectrum is malformed or names an unknown instrument, or its raw
-            file lacks one of its MS2 scans.
+            spectrum is malformed or names an unknown instrument or adduct,
+            or its raw file lacks one of its MS2 scans.
         SiriusShutdownError: SIRIUS didn't exit after a chunk.
     """
     require_matching_sirius_version(sirius, config.required_sirius_version)
@@ -219,8 +220,8 @@ def generate_groundtruth(
     if spectra_per_ionization_mode is not None:
         spectra = _first_per_ionization_mode(spectra, spectra_per_ionization_mode)
     measured = attach_measured_ms1(spectra, fetch_msnlib_mzml_archives())
-    true_inchikey_by_identifier = {
-        spectrum.identifier: spectrum.true_inchikey for spectrum in measured.spectra
+    spectrum_by_identifier = {
+        spectrum.identifier: spectrum for spectrum in measured.spectra
     }
     chunk_groups = write_sirius_chunks(measured.spectra, work_dir / "chunks")
 
@@ -250,11 +251,10 @@ def generate_groundtruth(
             try:
                 result = get_or_create_run(session, sirius, request, force=force)
                 for feature in result.features:
-                    true_inchikey = true_inchikey_by_identifier.get(
-                        feature.external_feature_id
-                    )
-                    if true_inchikey is not None:
-                        feature.true_inchikey = true_inchikey
+                    spectrum = spectrum_by_identifier.get(feature.external_feature_id)
+                    if spectrum is not None:
+                        feature.true_inchikey = spectrum.true_inchikey
+                        feature.true_adduct = spectrum.true_adduct
                 session.commit()
             except Exception as exc:  # noqa: BLE001 -- one bad chunk must not abort the batch
                 session.rollback()

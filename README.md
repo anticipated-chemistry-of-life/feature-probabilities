@@ -68,8 +68,9 @@ library compounds are dropped, as are spectra whose adduct SIRIUS cannot
 detect (`[M]+`, `[M-H2O]+`, `[M]-`). The run summary reports how many
 spectra each filter dropped. A missing column, a blank or malformed value,
 an `ionmode` that is not exactly `positive` or `negative` or disagrees with
-the sign of `charge`, or an unknown instrument fails the run before any
-SIRIUS work, naming the spectrum.
+the sign of `charge`, an unknown instrument, or an adduct label with no
+`adduct` enum value (ADR 0005) fails the run before any SIRIUS work, naming
+the spectrum.
 
 Each spectrum is sent to SIRIUS with the MS1 scan its precursor was
 measured in, so SIRIUS can use the isotope pattern and recognise adducts
@@ -91,12 +92,18 @@ type's SIRIUS profile, and recorded as a ground truth run (source kind
 `ground_truth_msnlib`) with its Ionization mode and Instrument type.
 `--ionization-mode {positive,negative,all}` restricts which chunks run.
 SIRIUS is never shown the answer: no adduct, structure, formula, parent
-mass or collision energy reaches the MGF.
+mass or collision energy reaches the MGF. Each resulting Feature stores the
+answer instead: the first block of MSnLib's InChIKey and its True adduct,
+MSnLib's adduct label as an `adduct` enum value (`[M+FA]-`, which SIRIUS
+spells `[M + CH2O2 - H]-`).
 
 A database created before MSnLib ground truth is not migrated: delete it
 and rerun `generate-groundtruth` and `annotate` (ADR 0002). Ground truth
 runs from before measured MS1 are not replaced by a rerun, and `fit-kde`
 reads every ground truth run: regenerate into a fresh database (ADR 0003).
+A database created before True adducts lacks `features.true_adduct`, which
+every command reads: regenerate it into a fresh database, running
+`generate-groundtruth`, then `fit-kde`, then `annotate`.
 
 ## Calibration
 

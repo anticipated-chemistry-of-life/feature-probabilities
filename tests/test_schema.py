@@ -169,7 +169,7 @@ def test_create_database_is_idempotent_and_preserves_existing_data(
     reopened.dispose()
 
 
-def test_create_database_stores_annotation_and_detected_adducts_as_the_adduct_enum(
+def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
     tmp_path: Path,
 ) -> None:
     """One closed `adduct` type, so adducts compare by equality (ADR 0005)."""
@@ -181,7 +181,8 @@ def test_create_database_stores_annotation_and_detected_adducts_as_the_adduct_en
                 "SELECT table_name || '.' || column_name, data_type "
                 "FROM information_schema.columns "
                 "WHERE (table_name, column_name) IN "
-                "(('annotations', 'adduct'), ('features', 'detected_adducts'))"
+                "(('annotations', 'adduct'), ('features', 'detected_adducts'), "
+                "('features', 'true_adduct'))"
             ).all()
         )
         labels = (
@@ -194,6 +195,8 @@ def test_create_database_stores_annotation_and_detected_adducts_as_the_adduct_en
     assert column_types["annotations.adduct"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].endswith(")[]")
+    assert column_types["features.true_adduct"].startswith("ENUM(")
+    assert column_types["features.true_adduct"].endswith(")")
     assert {"[M+H]+", "[M+FA]-", "[M+NH4]+", "[M+?]+", "[M+O+H]+"} <= set(labels)
     assert "[M + CH2O2 - H]-" not in labels
 

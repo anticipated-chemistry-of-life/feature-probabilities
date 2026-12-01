@@ -26,6 +26,7 @@ from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError, HFValidat
 from matchms import Spectrum
 from matchms.exporting import save_as_mgf
 
+from feature_probabilities.adduct import UnknownAdductError, resolve_adduct
 from feature_probabilities.instrument import (
     UnknownInstrumentError,
     resolve_instrument_type,
@@ -135,6 +136,9 @@ class GroundTruthSpectrum:
     #: The first block of MSnLib's InChIKey, which a Correct assignment
     #: (GLOSSARY.md) is judged against.
     true_inchikey: str
+    #: MSnLib's adduct label as an `adduct` enum value: the True adduct
+    #: (GLOSSARY.md). Never written to the MGF chunk (`_sirius_spectrum`).
+    true_adduct: str
     ionization_mode: str
     instrument_type: InstrumentType
     #: Exactly what is written to the MGF chunk SIRIUS reads (`_sirius_spectrum`).
@@ -246,6 +250,15 @@ def _require_true_inchikey(row: dict[str, object], *, identifier: str) -> str:
     return inchikey[:INCHIKEY_FIRST_BLOCK_LENGTH]
 
 
+def _require_true_adduct(row: dict[str, object], *, identifier: str) -> str:
+    """`row`'s adduct label as the `adduct` enum value it names (ADR 0005)."""
+    label = str(_require(row, "adduct", identifier=identifier))
+    try:
+        return resolve_adduct(label)
+    except UnknownAdductError as exc:
+        raise MsnlibParseError(f"Row {identifier!r}: {exc}") from exc
+
+
 def _require_instrument_type(
     row: dict[str, object], *, identifier: str
 ) -> InstrumentType:
@@ -352,12 +365,13 @@ def _parse_row(row: dict[str, object], *, row_number: int) -> GroundTruthSpectru
             f"Row {identifier!r} has {mzs.size} 'mzs' but {intensities.size} "
             "'intensities' values."
         )
-    _require(row, "adduct", identifier=identifier)
+    true_adduct = _require_true_adduct(row, identifier=identifier)
     ionization_mode = _require_ionization_mode(row, identifier=identifier)
     instrument_type = _require_instrument_type(row, identifier=identifier)
     return GroundTruthSpectrum(
         identifier=identifier,
         true_inchikey=_require_true_inchikey(row, identifier=identifier),
+        true_adduct=true_adduct,
         ionization_mode=ionization_mode,
         instrument_type=instrument_type,
         spectrum=_sirius_spectrum(
@@ -385,7 +399,8 @@ def read_ground_truth_set(parquet_path: Path) -> GroundTruthSet:
         MsnlibParseError: the parquet lacks one of `MSNLIB_COLUMNS`, or a
             kept row has a blank or malformed required value, an `ionmode`
             other than exactly `positive`/`negative` or disagreeing with its
-            `charge`'s sign, or an instrument no Instrument type is known for.
+            `charge`'s sign, an instrument no Instrument type is known for,
+            or an adduct label no `adduct` enum value is known for.
     """
     missing = sorted(set(MSNLIB_COLUMNS) - set(pq.read_schema(parquet_path).names))
     if missing:

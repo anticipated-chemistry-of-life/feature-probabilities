@@ -570,7 +570,8 @@ def test_full_run_populates_expected_rows_through_the_fake_wrapper(
         assert runs[0].extract_id == extract.extract_id
         assert runs[0].import_params_checksum is not None
 
-        assert len(session.scalars(select(Feature)).all()) == 1
+        feature = session.scalars(select(Feature)).one()
+        assert feature.true_adduct is None
         annotation = session.scalars(select(Annotation)).one()
 
         densities = session.get(

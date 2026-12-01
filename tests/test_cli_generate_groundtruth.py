@@ -217,14 +217,18 @@ def _fake_sirius_for(
     inchikey: str = "AAAAAAAAAAAAAA",
     *,
     ionization_mode: str = "positive",
+    adduct: str | None = None,
 ) -> _ContentRecordingFakeSirius:
     """A `FakeSirius` whose default canned result matches `identifier`/`inchikey`.
 
     Uses `default_features`/`default_results` (not `canned_features`/
     `canned_results`) since the CLI writes its MGF chunks to a fresh temp
-    directory each run, whose exact path the test doesn't control.
+    directory each run, whose exact path the test doesn't control. `adduct`,
+    in SIRIUS's spelling, defaults to the Ionization mode's protonated or
+    deprotonated adduct.
     """
-    adduct = _ADDUCT_BY_IONIZATION_MODE[ionization_mode]
+    if adduct is None:
+        adduct = _ADDUCT_BY_IONIZATION_MODE[ionization_mode]
     feature = AlignedFeature(
         aligned_feature_id=identifier,
         external_feature_id=identifier,
@@ -324,6 +328,31 @@ def test_a_positive_spectrum_becomes_a_positive_orbitrap_ground_truth_run(
         features = session.scalars(select(Feature)).all()
         assert [feature.true_inchikey for feature in features] == ["AAAAAAAAAAAAAA"]
         assert len(session.scalars(select(Annotation)).all()) == 1
+
+
+def test_a_ground_truth_feature_stores_its_true_adduct_as_an_adduct_enum_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MSnLib's `[M+FA]-` is the adduct SIRIUS spells `[M + CH2O2 - H]-`."""
+    parquet_path = _write_parquet(
+        tmp_path, [_row("MSnLibID-fa", ionmode="negative", adduct="[M+FA]-")]
+    )
+    fake = _fake_sirius_for(
+        "MSnLibID-fa", ionization_mode="negative", adduct="[M + CH2O2 - H]-"
+    )
+    _patch_seams(monkeypatch, parquet_path=parquet_path, fake=fake)
+    db_path = tmp_path / "db.duckdb"
+
+    result = CliRunner().invoke(
+        main, ["--config", str(_write_config(tmp_path, db_path))]
+    )
+
+    assert result.exit_code == 0, result.output
+    with _open_db(db_path) as session:
+        feature = session.scalars(select(Feature)).one()
+        annotation = session.scalars(select(Annotation)).one()
+        assert feature.true_adduct == "[M+FA]-"
+        assert feature.true_adduct == annotation.adduct
 
 
 def test_each_ionization_mode_gets_its_own_chunk_charge_and_run(
@@ -686,6 +715,27 @@ def test_an_unknown_instrument_fails_the_run_naming_the_spectrum_and_the_value(
     assert result.exit_code == 1, result.output
     assert "MSnLibID-astral" in result.output
     assert "'Astral'" in result.output
+    assert fake.run_calls == []
+
+
+def test_an_unknown_adduct_label_fails_the_run_naming_the_spectrum_and_the_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No `adduct` enum value is known for `[M+Li]+` (ADR 0005)."""
+    parquet_path = _write_parquet(
+        tmp_path,
+        [_row("MSnLibID-good"), _row("MSnLibID-lithiated", adduct="[M+Li]+")],
+    )
+    fake = _fake_sirius_for("MSnLibID-good")
+    _patch_seams(monkeypatch, parquet_path=parquet_path, fake=fake)
+
+    result = CliRunner().invoke(
+        main, ["--config", str(_write_config(tmp_path, tmp_path / "db.duckdb"))]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "MSnLibID-lithiated" in result.output
+    assert "'[M+Li]+'" in result.output
     assert fake.run_calls == []
 
 

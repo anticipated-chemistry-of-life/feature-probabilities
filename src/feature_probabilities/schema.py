@@ -131,9 +131,11 @@ class Feature(Base):
     as ``adduct`` enum values, for every Feature: SIRIUS never reports them
     empty, falling back to the unknown adduct of the Feature's charge.
 
-    ``true_inchikey`` is populated only for ground-truth-run features (from
-    MSnLib's known structure); it is NULL for field-run features, where
-    the true identity is unknown.
+    ``true_inchikey`` and ``true_adduct`` are populated only for
+    ground-truth-run features (from MSnLib's known structure and adduct
+    label, the latter as an ``adduct`` enum value: the Feature's True
+    adduct, GLOSSARY.md); both are NULL for field-run features, where the
+    true identity is unknown.
     """
 
     __tablename__ = "features"
@@ -153,6 +155,7 @@ class Feature(Base):
     true_inchikey: Mapped[str | None] = mapped_column(
         sa.String(INCHIKEY_FIRST_BLOCK_LENGTH)
     )
+    true_adduct: Mapped[str | None] = mapped_column(ADDUCT_TYPE)
 
 
 #: Id sequences of `molecules` and `annotations`, exposed so ids can also be
