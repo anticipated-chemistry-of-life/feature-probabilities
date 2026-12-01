@@ -81,6 +81,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         external_feature_id="feature-1",
         ion_mass=301.1234,
         charge=1,
+        detected_adducts=["[M+H]+"],
         rt_start_seconds=10.0,
         rt_end_seconds=12.0,
         rt_apex_seconds=11.0,
@@ -168,17 +169,21 @@ def test_create_database_is_idempotent_and_preserves_existing_data(
     reopened.dispose()
 
 
-def test_create_database_stores_annotation_adducts_as_the_adduct_enum(
+def test_create_database_stores_annotation_and_detected_adducts_as_the_adduct_enum(
     tmp_path: Path,
 ) -> None:
     """One closed `adduct` type, so adducts compare by equality (ADR 0005)."""
     db_path = tmp_path / "database.duckdb"
     engine = create_database(db_path)
     with engine.connect() as connection:
-        adduct_type = connection.exec_driver_sql(
-            "SELECT data_type FROM information_schema.columns "
-            "WHERE table_name = 'annotations' AND column_name = 'adduct'"
-        ).scalar_one()
+        column_types = dict(
+            connection.exec_driver_sql(
+                "SELECT table_name || '.' || column_name, data_type "
+                "FROM information_schema.columns "
+                "WHERE (table_name, column_name) IN "
+                "(('annotations', 'adduct'), ('features', 'detected_adducts'))"
+            ).all()
+        )
         labels = (
             connection.exec_driver_sql("SELECT unnest(enum_range(NULL::adduct))")
             .scalars()
@@ -186,7 +191,9 @@ def test_create_database_stores_annotation_adducts_as_the_adduct_enum(
         )
     engine.dispose()
 
-    assert adduct_type.startswith("ENUM(")
+    assert column_types["annotations.adduct"].startswith("ENUM(")
+    assert column_types["features.detected_adducts"].startswith("ENUM(")
+    assert column_types["features.detected_adducts"].endswith(")[]")
     assert {"[M+H]+", "[M+FA]-", "[M+NH4]+", "[M+?]+", "[M+O+H]+"} <= set(labels)
     assert "[M + CH2O2 - H]-" not in labels
 

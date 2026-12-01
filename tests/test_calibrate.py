@@ -80,6 +80,7 @@ def _insert_annotation(
         external_feature_id=f"feature-{run_suffix}",
         ion_mass=ion_mass,
         charge=1,
+        detected_adducts=["[M+H]+"],
     )
     molecule = Molecule(inchikey=inchikey, smiles="CCO", molecular_formula="C2H6O")
     session.add_all([feature, molecule])

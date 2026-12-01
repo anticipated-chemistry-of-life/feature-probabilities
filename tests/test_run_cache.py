@@ -30,6 +30,7 @@ from feature_probabilities.run_cache import (
 )
 from feature_probabilities.schema import (
     SOURCE_KIND_FIELD_MZML,
+    SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Feature,
     Molecule,
     SiriusRun,
@@ -56,11 +57,12 @@ def _request(
     sirius_version: str = "6.0.0",
     annotated_qualities: frozenset[DataQuality] | None = None,
     top_k: int = 200,
+    source_kind: str = SOURCE_KIND_FIELD_MZML,
 ) -> SiriusRunRequest:
     return SiriusRunRequest(
         input_file=input_file,
         project_path=tmp_path / "project.sirius",
-        source_kind=SOURCE_KIND_FIELD_MZML,
+        source_kind=source_kind,
         extract_id=None,
         import_params=import_params,
         analysis_params=analysis_params
@@ -465,6 +467,88 @@ def test_an_unknown_candidate_adduct_fails_the_run_and_stores_nothing(
         assert session.scalars(select(SiriusRun)).all() == []
         assert session.scalars(select(Feature)).all() == []
         assert session.scalars(select(Molecule)).all() == []
+
+
+def _stored_detected_adducts(session: Session) -> dict[str, list[str]]:
+    """Each stored Feature's `detected_adducts`, read back from the database."""
+    rows = session.execute(
+        select(Feature.external_feature_id, Feature.detected_adducts)
+    ).all()
+    return dict(rows)
+
+
+@pytest.mark.parametrize(
+    "source_kind", [SOURCE_KIND_FIELD_MZML, SOURCE_KIND_GROUND_TRUTH_MSNLIB]
+)
+def test_detected_adducts_are_stored_as_adduct_enum_values_in_both_run_kinds(
+    tmp_path: Path, source_kind: str
+) -> None:
+    """SIRIUS's spellings become enum values, as candidate adducts do (ADR 0005)."""
+    input_file = _write_input_file(tmp_path)
+    feature = _feature("feat-1", ion_mass=301.1234).model_copy(
+        update={"detected_adducts": ["[M + H]+", "[M + H3N + H]+"]}
+    )
+    fake = FakeSirius(
+        canned_features={input_file: [feature]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(
+                    feature=feature, candidate=_candidate("AXFAVZQXPFQIEI")
+                )
+            ]
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(
+            session, fake, _request(tmp_path, input_file, source_kind=source_kind)
+        )
+        session.commit()
+
+        assert _stored_detected_adducts(session) == {"feat-1": ["[M+H]+", "[M+NH4]+"]}
+
+
+def test_a_feature_without_structure_candidates_stores_its_unknown_detected_adduct(
+    tmp_path: Path,
+) -> None:
+    """SIRIUS's `[M + ?]+`, reported when it recognises no adduct, is `[M+?]+`."""
+    input_file = _write_input_file(tmp_path)
+    unrecognised = _feature("feat-1", ion_mass=301.1234).model_copy(
+        update={"detected_adducts": ["[M + ?]+"]}
+    )
+    fake = FakeSirius(
+        canned_features={input_file: [unrecognised]},
+        canned_results={input_file: []},
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        result = get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert result.annotations == []
+        assert _stored_detected_adducts(session) == {"feat-1": ["[M+?]+"]}
+
+
+def test_an_unforeseen_detected_adduct_spelling_fails_the_run_and_stores_nothing(
+    tmp_path: Path,
+) -> None:
+    """Even on a Feature without structure candidates (ADR 0005)."""
+    input_file = _write_input_file(tmp_path)
+    unforeseen = _feature("feat-1", ion_mass=301.1234).model_copy(
+        update={"detected_adducts": ["[M + H]+", "[M + Li]+"]}
+    )
+    fake = FakeSirius(
+        canned_features={input_file: [unforeseen]},
+        canned_results={input_file: []},
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        with pytest.raises(UnknownAdductError, match=re.escape("'[M + Li]+'")):
+            get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        assert session.scalars(select(SiriusRun)).all() == []
+        assert session.scalars(select(Feature)).all() == []
 
 
 def test_only_each_features_top_k_structure_candidates_become_annotations(

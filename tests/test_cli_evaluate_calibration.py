@@ -68,6 +68,7 @@ def _seed_ground_truth(session: Session) -> None:
                 external_feature_id=f"feature-{mode}-{i}",
                 ion_mass=float(rng.uniform(200.0, 400.0)),
                 charge=1 if mode == "positive" else -1,
+                detected_adducts=["[M+H]+" if mode == "positive" else "[M-H]-"],
                 true_inchikey=true_inchikey,
             )
             session.add(feature)

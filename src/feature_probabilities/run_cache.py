@@ -114,7 +114,7 @@ class _DuckDBConnection(Protocol):
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
 #: regenerate them (README).
-SAVED_DATA_VERSION = 2
+SAVED_DATA_VERSION = 3
 
 
 class RunCacheError(Exception):
@@ -444,6 +444,10 @@ def _run_and_persist(
 
     # Before anything is written, so an unknown spelling stores nothing.
     candidate_adducts = [resolve_adduct(row.candidate.adduct) for row in candidate_rows]
+    detected_adducts = [
+        [resolve_adduct(spelling) for spelling in aligned_feature.detected_adducts]
+        for aligned_feature in aligned_features
+    ]
 
     run = SiriusRun(
         extract_id=request.extract_id,
@@ -461,7 +465,9 @@ def _run_and_persist(
     session.flush()
 
     feature_by_aligned_id: dict[str | None, Feature] = {}
-    for aligned_feature in aligned_features:
+    for aligned_feature, adducts in zip(
+        aligned_features, detected_adducts, strict=True
+    ):
         feature = Feature(
             run_id=run.run_id,
             external_feature_id=aligned_feature.external_feature_id,
@@ -471,6 +477,7 @@ def _run_and_persist(
             rt_end_seconds=aligned_feature.rt_end_seconds,
             rt_apex_seconds=aligned_feature.rt_apex_seconds,
             quality=aligned_feature.quality.value if aligned_feature.quality else None,
+            detected_adducts=adducts,
         )
         session.add(feature)
         feature_by_aligned_id[aligned_feature.aligned_feature_id] = feature

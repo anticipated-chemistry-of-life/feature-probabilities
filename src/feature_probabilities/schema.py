@@ -127,6 +127,10 @@ class SiriusRun(Base):
 class Feature(Base):
     """One MS2 spectrum treated as an analytical unit by SIRIUS.
 
+    ``detected_adducts`` holds the Feature's Detected adducts (GLOSSARY.md)
+    as ``adduct`` enum values, for every Feature: SIRIUS never reports them
+    empty, falling back to the unknown adduct of the Feature's charge.
+
     ``true_inchikey`` is populated only for ground-truth-run features (from
     MSnLib's known structure); it is NULL for field-run features, where
     the true identity is unknown.
@@ -145,6 +149,7 @@ class Feature(Base):
     rt_end_seconds: Mapped[float | None] = mapped_column(sa.Double)
     rt_apex_seconds: Mapped[float | None] = mapped_column(sa.Double)
     quality: Mapped[str | None] = mapped_column(sa.String)
+    detected_adducts: Mapped[list[str]] = mapped_column(sa.ARRAY(ADDUCT_TYPE))
     true_inchikey: Mapped[str | None] = mapped_column(
         sa.String(INCHIKEY_FIRST_BLOCK_LENGTH)
     )

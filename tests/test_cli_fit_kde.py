@@ -111,6 +111,7 @@ def _insert_feature(
         external_feature_id=f"feature-{feature_suffix}",
         ion_mass=ion_mass,
         charge=1 if adduct.endswith("+") else -1,
+        detected_adducts=[adduct],
         true_inchikey=true_inchikey,
     )
     session.add(feature)
