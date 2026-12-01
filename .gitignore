@@ -26,3 +26,5 @@ db/database.duckdb
 db/smoke_test/
 models/smoke_test/
 external/
+mzml/
+mzml
