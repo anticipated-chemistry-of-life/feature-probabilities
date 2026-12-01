@@ -128,6 +128,18 @@ def test_prints_both_methods_and_leaves_the_database_and_directory_untouched(
     assert "SIRIUS ranking" in result.output
     assert "top-1 accuracy" in result.output
     assert "without a correct assignment (truth not in Top-k): 20.0 %" in result.output
+    shares_rows = {
+        line.split()[0]: line.split()[1:]
+        for line in result.output.splitlines()
+        if line.split()[:1] in (["positive"], ["negative"], ["overall"])
+    }
+    assert {
+        mode: int(n) + int(dropped) for mode, (n, dropped, *_) in shares_rows.items()
+    } == {
+        "positive": 12,
+        "negative": 12,
+        "overall": 24,
+    }
     assert db_path.read_bytes() == db_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == files
 

@@ -148,3 +148,56 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
 
     assert report.sirius.top_1 == 0.6
     assert report.sirius.top_5 == 1.0
+
+
+def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihood_ratio_promotes_the_truth() -> (
+    None
+):
+    report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
+
+    assert len(report.truth_points) == report.n_listed
+    for key in ("positive", "negative", "overall"):
+        shares = report.identity_shares[key]
+        assert shares.n + shares.n_non_finite == sum(
+            key in ("overall", point.ionization_mode) for point in report.truth_points
+        )
+        assert shares.above > shares.below
+
+
+def test_same_features_and_seed_give_identical_truth_points_and_shares() -> None:
+    first = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
+    second = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
+
+    assert first.truth_points == second.truth_points
+    assert first.identity_shares == second.identity_shares
+
+
+def test_a_mode_without_truth_points_has_no_shares() -> None:
+    points = [
+        TruthPoint(-1.0, 0.0, "positive"),
+        TruthPoint(0.0, 0.0, "positive"),
+    ]
+
+    shares = identity_shares(points)
+
+    assert shares["negative"] == IdentityShares(
+        n=0, n_non_finite=0, above=None, on=None, below=None
+    )
+    assert shares["overall"] == IdentityShares(
+        n=2, n_non_finite=0, above=0.5, on=0.5, below=0.0
+    )
+
+
+def test_non_finite_truth_points_are_left_out_of_the_shares_and_counted() -> None:
+    points = [
+        TruthPoint(-2.0, -1.0, "negative"),
+        TruthPoint(-1.0, -3.0, "negative"),
+        TruthPoint(-0.5, -0.5 + 1e-12, "negative"),
+        TruthPoint(-1.0, -1.5, "negative"),
+        TruthPoint(float("nan"), 0.0, "negative"),
+        TruthPoint(0.0, float("-inf"), "negative"),
+    ]
+
+    shares = identity_shares(points)["negative"]
+
+    assert shares == IdentityShares(n=4, n_non_finite=2, above=0.25, on=0.25, below=0.5)
