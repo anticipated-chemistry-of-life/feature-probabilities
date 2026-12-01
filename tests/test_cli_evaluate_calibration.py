@@ -7,6 +7,7 @@ SQLAlchemy models; the evaluation maths is covered at the core seam in
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,11 @@ from feature_probabilities.calibration_eval import (
     SiriusReport,
     TruthPoint,
 )
-from feature_probabilities.cli_evaluate_calibration import format_report, main
+from feature_probabilities.cli_evaluate_calibration import (
+    format_report,
+    main,
+    truth_points_figure,
+)
 from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
@@ -159,6 +164,58 @@ def test_without_ground_truth_exits_nonzero_and_points_at_generate_groundtruth(
     assert result.exit_code != 0
     assert "generate-groundtruth" in result.output
     assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def test_plot_writes_exactly_the_given_file(tmp_path: Path) -> None:
+    config_path, _ = _seeded_db(tmp_path)
+    files = sorted(p.name for p in tmp_path.iterdir())
+    plot_path = tmp_path / "truth.png"
+
+    result = CliRunner().invoke(
+        main, ["--config", str(config_path), "--plot", str(plot_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*files, "truth.png"])
+    assert plot_path.read_bytes().startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize("name", ["truth", "truth.notaformat"])
+def test_plot_without_a_known_format_extension_fails_before_writing(
+    tmp_path: Path, name: str
+) -> None:
+    config_path, _ = _seeded_db(tmp_path)
+    files = sorted(p.name for p in tmp_path.iterdir())
+
+    result = CliRunner().invoke(
+        main, ["--config", str(config_path), "--plot", str(tmp_path / name)]
+    )
+
+    assert result.exit_code != 0
+    assert "--plot" in result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def test_figure_has_a_no_data_panel_for_a_mode_without_points() -> None:
+    figure = truth_points_figure(
+        (
+            TruthPoint(-3.0, -1.0, "positive"),
+            TruthPoint(0.0, 0.0, "positive"),
+            TruthPoint(float("-inf"), 0.0, "positive"),
+        )
+    )
+
+    positive, negative = figure.axes
+    assert "positive" in positive.get_title()
+    assert "no data" not in positive.get_title()
+    assert "no data" in negative.get_title()
+    assert positive.get_xlim() == positive.get_ylim()
+    low, high = positive.get_xlim()
+    assert low < -3.0 and high > 0.0
+    assert "probability" not in positive.get_xlabel() + positive.get_ylabel()
+    assert "likelihood ratio" in positive.get_ylabel()
+    assert "correct density" in positive.get_xlabel()
+    figure.savefig(io.BytesIO(), format="png")
 
 
 def _method_report() -> MethodReport:

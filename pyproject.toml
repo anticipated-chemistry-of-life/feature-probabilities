@@ -12,6 +12,7 @@ dependencies = [
     "huggingface-hub>=1.27.0",
     "marimo[lsp]>=0.23.16",
     "matchms>=0.32.0",
+    "matplotlib>=3.11.1",
     "pandas>=3.0.5",
     "polars>=1.43.1",
     "pyarrow>=25.0.0",

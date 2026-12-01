@@ -4,8 +4,11 @@ Reads the ground-truth rows already in the DB the way `fit-kde` does
 (`cli_fit_kde.read_ground_truth_rows`), cross-validates the best-row baseline
 against the likelihood ratio (`calibration_eval.evaluate_calibration`, issue
 #38) and prints both side by side to stdout, with where each held-out truth
-sits under the two weightings (above, on or below y = x). Read-only: the DB is opened
-read-only, and no artifact, `kde_models` row or file is written.
+sits under the two weightings (above, on or below y = x). Read-only by
+default: the DB is opened read-only, and no artifact, `kde_models` row or file
+is written. Only `--plot PATH` writes, and only that one file: the truth points
+of each Ionization mode against the identity line, in the format named by the
+file extension (:func:`truth_points_figure`).
 
 Exits non-zero with a clear message if the DB holds no ground truth yet,
 telling the operator to run `generate-groundtruth` first.
@@ -13,10 +16,13 @@ telling the operator to run `generate-groundtruth` first.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import click
 import sqlalchemy as sa
+from matplotlib.backend_bases import FigureCanvasBase
+from matplotlib.figure import Figure
 from sqlalchemy.orm import Session
 from tqdm import tqdm
 
@@ -26,6 +32,7 @@ from feature_probabilities.calibration_eval import (
     IdentityShares,
     MethodReport,
     TooFewMoleculesError,
+    TruthPoint,
     eval_features,
     evaluate_calibration,
 )
@@ -39,7 +46,7 @@ from feature_probabilities.config import (
     load_config,
 )
 from feature_probabilities.groundtruth import GroundTruthAnnotationRow
-from feature_probabilities.kde import EmptyStratumError
+from feature_probabilities.kde import IONIZATION_MODES, EmptyStratumError
 
 #: Every error this CLI's `main` treats as a clean, actionable failure
 #: rather than a raw traceback.
@@ -191,6 +198,73 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
     )
 
 
+#: Axis limits when no truth point is finite.
+_EMPTY_AXIS_LIMITS = (-1.0, 0.0)
+#: Share of the finite points' span added on each side of the axes.
+_AXIS_PAD_SHARE = 0.05
+#: Padding when every finite coordinate is equal, so the span is 0.
+_ZERO_SPAN_PAD = 0.5
+
+
+def _axis_limits(points: Sequence[TruthPoint]) -> tuple[float, float]:
+    """Shared limits over every finite point's coordinates, padded on each side."""
+    values = [v for p in points if p.is_finite for v in (p.x, p.y)]
+    if not values:
+        return _EMPTY_AXIS_LIMITS
+    low, high = min(values), max(values)
+    pad = _AXIS_PAD_SHARE * (high - low) or _ZERO_SPAN_PAD
+    return low - pad, high + pad
+
+
+def truth_points_figure(points: Sequence[TruthPoint]) -> Figure:
+    """One panel per Ionization mode: each truth point against the identity line y = x.
+
+    Both axes of every panel are linear with the same limits, set from the
+    finite points of all modes; non-finite points are left out. A mode with no
+    finite point gets an empty panel titled "no data". Built on a bare
+    :class:`~matplotlib.figure.Figure`, so no interactive backend is involved.
+    """
+    low, high = _axis_limits(points)
+    figure = Figure(figsize=(5 * len(IONIZATION_MODES), 5), layout="constrained")
+    for ax, mode in zip(
+        figure.subplots(1, len(IONIZATION_MODES)), IONIZATION_MODES, strict=True
+    ):
+        finite = [p for p in points if p.ionization_mode == mode and p.is_finite]
+        ax.plot([low, high], [low, high], color="grey", linewidth=1, label="y = x")
+        if finite:
+            ax.scatter([p.x for p in finite], [p.y for p in finite], s=8, alpha=0.5)
+            ax.set_title(f"{mode} (n = {len(finite)})")
+        else:
+            ax.set_title(f"{mode}: no data")
+        ax.set_xlim(low, high)
+        ax.set_ylim(low, high)
+        ax.set_aspect("equal")
+        ax.set_xlabel("baseline: ln(correct density / best correct density)")
+        ax.set_ylabel("ln(likelihood ratio / best likelihood ratio)")
+        ax.legend(loc="upper left")
+    return figure
+
+
+def _plot_format(path: Path) -> str:
+    """The figure format `path`'s extension names, e.g. ``png``."""
+    return path.suffix[1:].lower()
+
+
+def _check_plot_path(
+    _ctx: click.Context, _param: click.Parameter, value: Path | None
+) -> Path | None:
+    """Reject, before any work, a path whose extension names no figure format."""
+    if value is None:
+        return None
+    formats = FigureCanvasBase.get_supported_filetypes()
+    if _plot_format(value) not in formats:
+        raise click.BadParameter(
+            f"{value} needs a figure format extension, one of: "
+            + ", ".join(f".{ext}" for ext in sorted(formats))
+        )
+    return value
+
+
 @click.command()
 @click.option(
     "--config",
@@ -213,7 +287,20 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
     show_default=True,
     help="Seed of the fold assignment and the incorrect-row subsample.",
 )
-def main(config_path: Path | None, db_path: str | None, seed: int) -> None:
+@click.option(
+    "--plot",
+    "plot_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    callback=_check_plot_path,
+    help=(
+        "Write the truth points against y = x, one panel per Ionization mode, "
+        "to this file; the extension sets the format (.png, .pdf, .svg, ...)."
+    ),
+)
+def main(
+    config_path: Path | None, db_path: str | None, seed: int, plot_path: Path | None
+) -> None:
     """Compare the best-row baseline with the likelihood ratio on held-out ground truth."""
     try:
         config = load_config(
@@ -230,6 +317,15 @@ def main(config_path: Path | None, db_path: str | None, seed: int) -> None:
         raise click.ClickException(str(exc)) from exc
 
     click.echo(format_report(report, seed=seed))
+    if plot_path is not None:
+        try:
+            truth_points_figure(report.truth_points).savefig(
+                plot_path, format=_plot_format(plot_path)
+            )
+        except OSError as exc:
+            raise click.ClickException(
+                f"Cannot write --plot {plot_path}: {exc}"
+            ) from exc
 
 
 if __name__ == "__main__":

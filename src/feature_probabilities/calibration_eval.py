@@ -158,6 +158,11 @@ class TruthPoint:
     y: float
     ionization_mode: str
 
+    @property
+    def is_finite(self) -> bool:
+        """Whether both coordinates are finite, i.e. no density underflowed."""
+        return bool(np.isfinite(self.x) and np.isfinite(self.y))
+
 
 @dataclass(frozen=True, slots=True)
 class IdentityShares:

@@ -147,11 +147,16 @@ candidates on the Ground truth set: the **baseline**, correct density over the
 Feature's best row (what the MRF uses today), and the **likelihood ratio**,
 correct density over incorrect density. A third column, the **SIRIUS ranking**,
 ranks candidates by CSI:FingerID score alone and reports only top-1 and top-5
-(it has no weights, so no c, posterior or log-loss). It takes `--config`, `--db` and
-`--seed` (default 0), reads the same Features as `fit-kde` and prints both
-methods side by side. It writes nothing: no artifact, no `kde_models` row, no
-file. With no ground truth in the DB it fails and points at
-`generate-groundtruth`.
+(it has no weights, so no c, posterior or log-loss). It takes `--config`, `--db`,
+`--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
+and prints both methods side by side. It writes nothing unless `--plot` is
+given: no artifact, no `kde_models` row, no file. `--plot PATH` writes exactly
+that one file, in the format its extension names (`.png`, `.pdf`, `.svg`, ...;
+a path without one is rejected before the run): one panel per Ionization mode
+plotting the truth points described below against the identity line y = x, on
+linear axes sharing limits set from the finite points. A mode with no finite
+point gets an empty panel titled "no data". With no ground truth in the DB it
+fails and points at `generate-groundtruth`.
 
 Each distinct true InChIKey goes to exactly one of 5 folds by a seeded
 shuffle. In every fold both densities are refitted on the training Features
