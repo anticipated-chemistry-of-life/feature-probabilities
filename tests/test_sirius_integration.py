@@ -6,8 +6,13 @@ is the one exception: it drives the production code path
 (`cli_generate_groundtruth.main` -> `generate_groundtruth` ->
 `run_cache.get_or_create_run` -> `sirius.Sirius`) against the SIRIUS that is
 actually installed on the developer's machine, using a single real
-negative-mode MSnLib spectrum, and is skipped entirely when SIRIUS or its
-account credentials aren't available (`_sirius_available`).
+negative-mode MSnLib spectrum. It is skipped entirely when SIRIUS or its
+account credentials aren't available (`_sirius_available`), and when a
+SIRIUS instance is already running (`_running_sirius_port`): SIRIUS allows
+one REST service per user, so the tests would attach to that instance --
+typically a long `generate-groundtruth` or `annotate` run -- and shut it
+down. Whatever instance the tests start themselves is shut down after the
+module (`_shut_down_started_sirius`), even when a test fails.
 
 It covers exactly what a fake cannot: that SIRIUS imports the MGF chunk
 `msnlib.write_sirius_chunks` writes as a negative ion (`CHARGE=1-`) and
@@ -34,6 +39,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -41,6 +47,7 @@ from typing import TYPE_CHECKING
 import pytest
 from click.testing import CliRunner
 from dotenv import load_dotenv
+from PySirius import SiriusSDK
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -119,31 +126,71 @@ def _repo_config_with_top_k(tmp_path: Path, top_k: int) -> Path:
 
 
 def _sirius_available() -> bool:
-    """Whether a licensed SIRIUS this test can actually drive is present.
+    """Whether a licensed SIRIUS this test can start is present.
 
     Mirrors how `sirius.Sirius` finds SIRIUS: `load_dotenv` then
-    `SIRIUS_USER`/`SIRIUS_PW` for the account login, plus either a running
-    instance (a `~/.sirius/sirius-*.port` file, which PySirius' SDK attaches
-    to) or an executable it can start (`SIRIUS_EXE`, or `sirius` on `PATH`).
+    `SIRIUS_USER`/`SIRIUS_PW` for the account login, plus an executable it
+    can start (`SIRIUS_EXE`, or `sirius` on `PATH`).
     """
     load_dotenv()
     if not (os.getenv("SIRIUS_USER") and os.getenv("SIRIUS_PW")):
         return False
-    if any(Path.home().glob(".sirius/sirius-*.port")):
-        return True
     executable = os.getenv("SIRIUS_EXE")
     if executable and Path(executable).is_file():
         return True
     return shutil.which("sirius") is not None
 
 
-pytestmark = pytest.mark.skipif(
-    not _sirius_available(),
-    reason=(
-        "needs a local SIRIUS install plus SIRIUS_USER/SIRIUS_PW; every other "
-        "test uses sirius_fake.FakeSirius instead"
+def _running_sirius_port() -> int | None:
+    """Port of a live SIRIUS REST service, from its `~/.sirius/sirius-*.port` file.
+
+    A port file whose service does not answer healthy is stale (left by a
+    killed instance) and does not count: PySirius deletes it and starts anew.
+    """
+    for port_file in Path.home().glob(".sirius/sirius-*.port"):
+        port = int(port_file.read_text().strip())
+        try:
+            with urllib.request.urlopen(
+                f"http://localhost:{port}/actuator/health", timeout=2
+            ) as response:
+                if b'"UP"' in response.read():
+                    return port
+        except OSError:
+            continue
+    return None
+
+
+pytestmark = [
+    pytest.mark.skipif(
+        not _sirius_available(),
+        reason=(
+            "needs a local SIRIUS install plus SIRIUS_USER/SIRIUS_PW; every other "
+            "test uses sirius_fake.FakeSirius instead"
+        ),
     ),
-)
+    pytest.mark.skipif(
+        _running_sirius_port() is not None,
+        reason=(
+            "a SIRIUS instance is already running; SIRIUS allows only one per "
+            "user, and these tests would attach to it and shut it down"
+        ),
+    ),
+]
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _shut_down_started_sirius() -> Iterator[None]:
+    """Kill the SIRIUS instance these tests started, if one is still alive afterwards.
+
+    `generate-groundtruth` shuts its instance down itself; this covers tests
+    that build a `Sirius` directly and tests that fail before their shutdown.
+    """
+    yield
+    process = SiriusSDK.process
+    if process is not None and process.poll() is None:
+        process.kill()
+        process.wait(timeout=30)
+    SiriusSDK().reset_sdk_class()
 
 
 @contextmanager
