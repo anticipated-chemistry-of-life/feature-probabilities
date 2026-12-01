@@ -3,7 +3,8 @@
 Reads the ground-truth rows already in the DB the way `fit-kde` does
 (`cli_fit_kde.read_ground_truth_rows`), cross-validates the best-row baseline
 against the likelihood ratio (`calibration_eval.evaluate_calibration`, issue
-#38) and prints both side by side to stdout. Read-only: the DB is opened
+#38) and prints both side by side to stdout, with where each held-out truth
+sits under the two weightings (above, on or below y = x). Read-only: the DB is opened
 read-only, and no artifact, `kde_models` row or file is written.
 
 Exits non-zero with a clear message if the DB holds no ground truth yet,
@@ -22,6 +23,7 @@ from tqdm import tqdm
 from feature_probabilities.calibration_eval import (
     FOLDS,
     CalibrationReport,
+    IdentityShares,
     MethodReport,
     TooFewMoleculesError,
     eval_features,
@@ -55,6 +57,7 @@ _NO_GROUND_TRUTH = (
 
 _LABEL_WIDTH = 34
 _COLUMN_WIDTH = 28
+_SHARES_COLUMN_WIDTH = 12
 
 
 def _read_ground_truth(db_path: str) -> list[GroundTruthAnnotationRow]:
@@ -77,11 +80,10 @@ def _fmt(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
-def _row(label: str, *cells: str) -> str:
+def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
     """`label` then each cell in its own column, always separated by a space."""
     return (
-        f"{label:<{_LABEL_WIDTH}}"
-        + "".join(f"{cell:<{_COLUMN_WIDTH}}" for cell in cells)
+        f"{label:<{_LABEL_WIDTH}}" + "".join(f"{cell:<{width}}" for cell in cells)
     ).rstrip()
 
 
@@ -131,6 +133,21 @@ def _reliability_rows(baseline: MethodReport, ratio: MethodReport) -> list[str]:
     ]
 
 
+def _shares_rows(shares: dict[str, IdentityShares]) -> list[str]:
+    return [
+        _row(
+            key,
+            str(row.n),
+            str(row.n_non_finite),
+            _fmt(row.above),
+            _fmt(row.on),
+            _fmt(row.below),
+            width=_SHARES_COLUMN_WIDTH,
+        )
+        for key, row in shares.items()
+    ]
+
+
 def format_report(report: CalibrationReport, *, seed: int) -> str:
     """Both methods side by side."""
     baseline, ratio = report.baseline, report.likelihood_ratio
@@ -155,6 +172,21 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
             ),
             _row("posterior bin", "baseline", "likelihood ratio"),
             *_reliability_rows(baseline, ratio),
+            "",
+            (
+                "Truth position, likelihood ratio against baseline "
+                "(above y = x: the likelihood ratio puts the truth closer to the top):"
+            ),
+            _row(
+                "Ionization mode",
+                "n",
+                "non-finite",
+                "above",
+                "on",
+                "below",
+                width=_SHARES_COLUMN_WIDTH,
+            ),
+            *_shares_rows(report.identity_shares),
         ]
     )
 

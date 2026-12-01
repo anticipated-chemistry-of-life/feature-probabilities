@@ -19,6 +19,12 @@ densities are refitted on the training Features by
 subsampled from training rows only. Features are scored in place: a
 Feature's candidates are scored by the densities of its own Ionization
 mode.
+
+For every held-out Feature with a correct assignment the evaluation also
+records a :class:`TruthPoint`: where its truth sits below the Feature's best
+candidate under each weighting, from the same held-out densities. A point
+above the identity line y = x means the likelihood ratio puts the truth
+closer to the top than the baseline does.
 """
 
 from __future__ import annotations
@@ -39,7 +45,11 @@ from feature_probabilities.groundtruth import (
     incorrect_assignment_rows,
     is_correct_assignment,
 )
-from feature_probabilities.kde import ModeDensities, fit_stratified_kdes
+from feature_probabilities.kde import (
+    IONIZATION_MODES,
+    ModeDensities,
+    fit_stratified_kdes,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -51,6 +61,12 @@ FOLDS = 5
 
 #: Equal-width posterior bins of the reliability table.
 RELIABILITY_BINS = 10
+
+#: |y - x| at or under which a truth point counts as on the identity line.
+IDENTITY_TOLERANCE = 1e-9
+
+#: Key of :attr:`CalibrationReport.identity_shares` pooling every Ionization mode.
+OVERALL = "overall"
 
 
 class TooFewMoleculesError(Exception):
@@ -128,6 +144,38 @@ class SiriusReport:
 
 
 @dataclass(frozen=True, slots=True)
+class TruthPoint:
+    """One held-out Feature's correct assignment under both weightings.
+
+    `x` is ln(g1 / max g1) and `y` ln(LR / max LR), LR = g1 / g0, each
+    against the Feature's own candidates. Both are <= 0, and 0 means that
+    weighting ranks the truth first. With several correct candidates, each
+    axis takes the best-weighted one under its own weighting. Non-finite when
+    a density underflowed.
+    """
+
+    x: float
+    y: float
+    ionization_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityShares:
+    """Shares of finite truth points above, on and below the identity line y = x.
+
+    `n` counts the finite points the shares are over; `n_non_finite` the
+    points left out because x or y is not finite. The shares are None when
+    `n` is 0.
+    """
+
+    n: int
+    n_non_finite: int
+    above: float | None
+    on: float | None
+    below: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """Both weightings' held-out results over the same Features and folds."""
 
@@ -138,11 +186,18 @@ class CalibrationReport:
     baseline: MethodReport
     likelihood_ratio: MethodReport
     sirius: SiriusReport
+    #: Every held-out Feature with a correct assignment, pooled in fold order.
+    truth_points: tuple[TruthPoint, ...]
 
     @property
     def unlisted_share(self) -> float:
         """Share of Features without a correct assignment: truth not in their Top-k."""
         return self.n_unlisted / self.n_features
+
+    @property
+    def identity_shares(self) -> dict[str, IdentityShares]:
+        """:func:`identity_shares` of :attr:`truth_points`."""
+        return identity_shares(self.truth_points)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +333,70 @@ _LOG_WEIGHTS = {
     "baseline": _baseline_log_weight,
     "likelihood_ratio": _likelihood_ratio_log_weight,
 }
+
+
+def _truth_points(
+    features: Sequence[EvalFeature],
+    scored: _Scored,
+    baseline: NDArray[np.float64],
+    ratio: NDArray[np.float64],
+) -> list[TruthPoint]:
+    """The :class:`TruthPoint` of every Feature of `features` with a correct assignment.
+
+    `baseline` and `ratio` are the scored candidates' log weights under each
+    weighting.
+    """
+    firsts = scored.starts[:-1]
+    sizes = np.diff(scored.starts)
+    normalized_ratio = ratio - np.repeat(np.maximum.reduceat(ratio, firsts), sizes)
+
+    def best_correct(log_weight: NDArray[np.float64]) -> NDArray[np.float64]:
+        return np.maximum.reduceat(
+            np.where(scored.correct, log_weight, -np.inf), firsts
+        )
+
+    x = best_correct(baseline)
+    y = best_correct(normalized_ratio)
+    listed = np.logical_or.reduceat(scored.correct, firsts)
+    return [
+        TruthPoint(float(x[i]), float(y[i]), feature.ionization_mode)
+        for i, feature in enumerate(features)
+        if listed[i]
+    ]
+
+
+def _shares(points: Sequence[TruthPoint]) -> IdentityShares:
+    x = np.array([point.x for point in points])
+    y = np.array([point.y for point in points])
+    finite = np.isfinite(x) & np.isfinite(y)
+    n = int(finite.sum())
+    if n == 0:
+        return IdentityShares(0, len(points), None, None, None)
+    gap = y[finite] - x[finite]
+    on = np.abs(gap) <= IDENTITY_TOLERANCE
+    return IdentityShares(
+        n=n,
+        n_non_finite=len(points) - n,
+        above=float(np.mean((gap > 0) & ~on)),
+        on=float(np.mean(on)),
+        below=float(np.mean((gap < 0) & ~on)),
+    )
+
+
+def identity_shares(points: Sequence[TruthPoint]) -> dict[str, IdentityShares]:
+    """Shares of `points` above, on and below y = x, per Ionization mode, then overall.
+
+    Keys are :data:`kde.IONIZATION_MODES` then :data:`OVERALL`. On means
+    |y - x| <= :data:`IDENTITY_TOLERANCE`; points with a non-finite x or y
+    are left out and counted.
+    """
+    shares = {
+        mode: _shares([point for point in points if point.ionization_mode == mode])
+        for mode in IONIZATION_MODES
+    }
+    shares[OVERALL] = _shares(points)
+    return shares
+
 
 #: Search range of ln c. Wide enough that the optimum is interior unless the
 #: truth is (almost) never, or (almost) always, the Unknown molecule.
@@ -420,6 +539,7 @@ def evaluate_calibration(
 
     pools = {name: _Pool() for name in _LOG_WEIGHTS}
     sirius_ranks: list[int] = []
+    truth_points: list[TruthPoint] = []
     for fold in range(FOLDS):
         training = [f for f in kept if fold_of[f.true_inchikey] != fold]
         test = [f for f in kept if fold_of[f.true_inchikey] == fold]
@@ -427,10 +547,20 @@ def evaluate_calibration(
         scored_training = _score(training, densities, progress)
         scored_test = _score(test, densities, progress)
         sirius_ranks += _truth_ranks(scored_test, scored_test.csi_score)
+        test_log_weights = {
+            name: log_weight_of(scored_test)
+            for name, log_weight_of in _LOG_WEIGHTS.items()
+        }
+        truth_points += _truth_points(
+            test,
+            scored_test,
+            test_log_weights["baseline"],
+            test_log_weights["likelihood_ratio"],
+        )
         for name, log_weight_of in _LOG_WEIGHTS.items():
             ln_c = _fit_ln_c(_weights(scored_training, log_weight_of(scored_training)))
             pools[name].add_fold(
-                scored_test, _weights(scored_test, log_weight_of(scored_test)), ln_c
+                scored_test, _weights(scored_test, test_log_weights[name]), ln_c
             )
 
     n_listed = sum(any(c.correct for c in f.candidates) for f in kept)
@@ -445,6 +575,7 @@ def evaluate_calibration(
             top_1=float(np.mean(np.array(sirius_ranks) <= 1)),
             top_5=float(np.mean(np.array(sirius_ranks) <= 5)),
         ),
+        truth_points=tuple(truth_points),
     )
 
 

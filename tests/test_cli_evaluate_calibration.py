@@ -14,7 +14,13 @@ import pytest
 from click.testing import CliRunner
 from sqlalchemy.orm import Session
 
-from feature_probabilities.cli_evaluate_calibration import main
+from feature_probabilities.calibration_eval import (
+    CalibrationReport,
+    MethodReport,
+    SiriusReport,
+    TruthPoint,
+)
+from feature_probabilities.cli_evaluate_calibration import format_report, main
 from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
@@ -141,3 +147,45 @@ def test_without_ground_truth_exits_nonzero_and_points_at_generate_groundtruth(
     assert result.exit_code != 0
     assert "generate-groundtruth" in result.output
     assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def _method_report() -> MethodReport:
+    return MethodReport(
+        top_1=0.5,
+        top_5=1.0,
+        fitted_c=(1.0,),
+        reliability=(),
+        mean_unknown_posterior=None,
+        median_unknown_posterior=None,
+        log_loss=1.0,
+    )
+
+
+def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_points() -> (
+    None
+):
+    points = (
+        TruthPoint(-1.0, 0.0, "positive"),
+        TruthPoint(0.0, 0.0, "positive"),
+        TruthPoint(float("nan"), 0.0, "positive"),
+    )
+    report = CalibrationReport(
+        n_features=3,
+        n_listed=3,
+        n_unlisted=0,
+        folds=5,
+        baseline=_method_report(),
+        likelihood_ratio=_method_report(),
+        sirius=SiriusReport(top_1=0.5, top_5=1.0),
+        truth_points=points,
+    )
+
+    lines = format_report(report, seed=0).splitlines()
+
+    def cells(label: str) -> list[str]:
+        (line,) = [line for line in lines if line.split()[:1] == [label]]
+        return line.split()[1:]
+
+    assert cells("positive") == ["2", "1", "0.5000", "0.5000", "0.0000"]
+    assert cells("negative") == ["0", "0", "n/a", "n/a", "n/a"]
+    assert cells("overall") == ["2", "1", "0.5000", "0.5000", "0.0000"]

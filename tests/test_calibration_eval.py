@@ -11,7 +11,10 @@ import numpy as np
 from feature_probabilities.calibration_eval import (
     EvalCandidate,
     EvalFeature,
+    IdentityShares,
+    TruthPoint,
     evaluate_calibration,
+    identity_shares,
 )
 
 

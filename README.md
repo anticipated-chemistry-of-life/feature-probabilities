@@ -172,7 +172,20 @@ pooled over the held-out folds, gives:
   count, mean posterior, fraction correct;
 - the mean and median Unknown-molecule posterior over Features without a
   correct assignment;
-- the held-out mean log-loss, and each fold's fitted c.
+- the held-out mean log-loss, and each fold's fitted c;
+- where the truth sits under each weighting: for every Feature with a correct
+  assignment, one point x = ln(g1 / max g1) and y = ln(LR / max LR), LR =
+  g1 / g0, both against the Feature's own candidates (with several correct
+  candidates, the best-weighted one under each weighting). Both are ≤ 0, and 0
+  means that weighting ranks the truth first. The report gives the share of
+  points above, on (|y − x| ≤ 1e-9) and below the identity line y = x, per
+  Ionization mode and overall, with n and the number of non-finite points (a
+  density that underflowed) left out; a mode with no points shows `n/a`.
+  **Above** favours the likelihood ratio: it puts the truth closer to the top
+  than the baseline does. On means both rank it equally, typically both first.
+  The shares only say how the truth ranks: the normalization by the Feature's
+  best row removes the likelihood ratio's absolute scale, which is what
+  weighs the Unknown molecule, so they say nothing about calibration.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys, or a training split left without an Ionization mode's correct or
