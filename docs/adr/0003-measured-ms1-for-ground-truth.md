@@ -37,6 +37,7 @@ Weighting each adduct's gain by its share of the 88,677-spectrum set projects ab
 - **Full MS1 scan, or the isotope window only.** Rejected on the pilot evidence above.
 - **Import the raw mzML through SIRIUS's LC-MS preprocessing, as for field runs.** Not chosen: MSnLib's flow-injection runs mix several compounds per injection, and each Ground truth spectrum is MSnLib's merge of several MS2 scans, which preprocessing would not reproduce.
 - **MassIVE MSV000094528 as the raw file source.** Rejected: it lacks the mcediv and targetmol raw files and 126 others, covering 31,754 Ground truth spectra. The Zenodo record has all of them.
+- **The MS1 scan each MS2 scan's mzML `<precursor spectrumRef>` names, instead of the MS1 scan preceding it.** Not chosen; a possible alternative. MS2 scans name the survey MS1 scan their precursor was selected from, which is often not the preceding one: in the first raw file of each of the 18 archives, all 1,138 MS2 scans had exactly one identical full-range MS1 scan between the referenced scan and themselves (about 0.25 s later). Both are full scans of the same injection, so the ±50 Da window barely differs. The preceding scan's precursor peak was as intense or more in the cases checked. A merged spectrum's MS2 scans can reference different MS1 scans, so the most-intense-precursor choice would remain. Switching changes the MS1 behind the evidence above and needs the ground truth regenerated.
 
 ## Consequences
 
