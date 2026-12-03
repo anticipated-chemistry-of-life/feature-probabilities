@@ -22,6 +22,10 @@ One feature–structure-candidate pair: a structure candidate's CSI:FingerID sco
 **Extract**:
 The physical sample (a species plus, e.g., organ) that one or more SIRIUS runs are acquired from. Purely biological/sample provenance — acquisition-specific detail (ionization mode, instrument type) lives on the SIRIUS run, not here.
 
+**Extraction method**:
+The protocol a sample was extracted with, e.g. MeOH/H2O. A property of the Extract, not of the SIRIUS run: every SIRIUS run of one Extract shares it. Free text, taken from the metadata CSV when present.
+_Avoid_: extraction protocol, solvent
+
 **SIRIUS run**:
 One execution of SIRIUS against one input spectra file (an mzML or an MGF chunk) with one fixed parameter set, identified by the rerun-avoidance caching key. A **field run** processes a real mzML tied to an Extract; a **ground truth run** processes a chunk of the ground truth set and has no Extract. Every SIRIUS run has exactly one Ionization mode. Reprocessing the same input file with different parameters produces a new, coexisting SIRIUS run — never overwrites a prior one.
 _Avoid_: job (SIRIUS's own API term for the async task that executes a run — a run is the durable record, a job is how it got produced)
