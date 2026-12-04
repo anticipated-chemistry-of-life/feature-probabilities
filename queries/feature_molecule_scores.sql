@@ -1,6 +1,6 @@
--- Every molecule assigned to every feature of every field mzML run, per
--- species and extract, with its log correct density and log incorrect
--- density.
+-- Every molecule assigned to every feature of the latest field SIRIUS run
+-- of every mzML, per species and extract, with its log correct density and
+-- log incorrect density.
 --
 -- One row per annotation (feature-molecule pair). `inchikey_2d` is the
 -- first-block (skeleton-level) InChIKey stored in `molecules`.
@@ -11,9 +11,9 @@
 --
 -- One SIRIUS run per mzML: only the most recent field run of each input
 -- file checksum is exported (latest `created_at`, ties broken by highest
--- `run_id`). Older runs of the same file (reprocessed with `--force`, new
--- SIRIUS parameters, a new Top-k or a new SIRIUS version) give no rows, so
--- one acquisition is never counted twice.
+-- `run_id`). Older runs of the same file (any rerun: a new caching key or
+-- `--force`; see README "SIRIUS run cache") give no rows, so one
+-- acquisition is never counted twice.
 --
 -- Each row also names the SIRIUS run behind it, the conditions that run was
 -- acquired under, and the Extract's Extraction method:
@@ -35,7 +35,7 @@ WITH latest_kde_model AS (
     LIMIT 1
 ),
 latest_field_runs AS (
-    SELECT *
+    SELECT run_id, extract_id, ionization_mode, instrument_type
     FROM sirius_runs
     WHERE source_kind = 'field_mzml'
     QUALIFY row_number() OVER (

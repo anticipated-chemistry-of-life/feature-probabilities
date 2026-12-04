@@ -140,6 +140,11 @@ scale (ADR 0004). An artifact missing either density for either mode, such as
 an old one-KDE-per-mode artifact, is rejected before any mzML reaches SIRIUS;
 rerun `fit-kde`.
 
+The two exports pick runs differently. `annotate --export` covers the runs the
+batch used, cached or not. `queries/feature_molecule_scores.sql` covers every
+mzML in the database, one SIRIUS run each: the most recently created field run
+of each input file checksum, so a reprocessed mzML is never counted twice.
+
 ### Evaluating the weighting
 
 `evaluate-calibration` cross-validates two ways of weighting a Feature's
