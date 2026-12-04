@@ -9,6 +9,12 @@
 -- never calibrated. Features without any assigned molecule produce no row.
 -- Ground truth (MSnLib) runs have no extract and are excluded.
 --
+-- One SIRIUS run per mzML: only the most recent field run of each input
+-- file checksum is exported (latest `created_at`, ties broken by highest
+-- `run_id`). Older runs of the same file (reprocessed with `--force`, new
+-- SIRIUS parameters, a new Top-k or a new SIRIUS version) give no rows, so
+-- one acquisition is never counted twice.
+--
 -- Each row also names the SIRIUS run behind it, the conditions that run was
 -- acquired under, and the Extract's Extraction method:
 --   run_id             the SIRIUS run's id.
@@ -27,6 +33,15 @@ WITH latest_kde_model AS (
     FROM kde_models
     ORDER BY fitted_at DESC, kde_model_id DESC
     LIMIT 1
+),
+latest_field_runs AS (
+    SELECT *
+    FROM sirius_runs
+    WHERE source_kind = 'field_mzml'
+    QUALIFY row_number() OVER (
+        PARTITION BY input_file_checksum
+        ORDER BY created_at DESC, run_id DESC
+    ) = 1
 )
 SELECT
     s.taxon_scientific_name AS species,
@@ -41,12 +56,11 @@ SELECT
     cd.log_incorrect_density
 FROM species AS s
 JOIN extracts AS e ON e.species_id = s.species_id
-JOIN sirius_runs AS r ON r.extract_id = e.extract_id
+JOIN latest_field_runs AS r ON r.extract_id = e.extract_id
 JOIN features AS f ON f.run_id = r.run_id
 JOIN annotations AS a ON a.feature_id = f.feature_id
 JOIN molecules AS m ON m.molecule_id = a.molecule_id
 LEFT JOIN calibration_densities AS cd
     ON cd.annotation_id = a.annotation_id
     AND cd.kde_model_id = (SELECT kde_model_id FROM latest_kde_model)
-WHERE r.source_kind = 'field_mzml'
 ORDER BY species, e.extract_id, r.run_id, f.feature_id, a.rank;

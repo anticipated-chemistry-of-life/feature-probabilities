@@ -1351,6 +1351,37 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
     )
 
 
+def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde-v1.pkl", points=_OTHER_KDE_POINTS)
+    first = _invoke(config_path, mzml_dir, csv_path)
+    assert first.exit_code == 0, first.output
+    _seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
+
+    second = _invoke(config_path, mzml_dir, csv_path, "--force")
+
+    assert second.exit_code == 0, second.output
+    with _open_db(db_path) as session:
+        _older_run_id, newer_run_id = session.scalars(
+            select(SiriusRun.run_id).order_by(SiriusRun.created_at, SiriusRun.run_id)
+        ).all()
+    [row] = _run_field_query(db_path).to_dict("records")
+    assert row["run_id"] == newer_run_id
+    point = (151.0, -100.0)
+    assert row["log_correct_density"] == pytest.approx(
+        float(_fitted(_KDE_POINTS).logpdf(point)[0])
+    )
+    assert row["log_incorrect_density"] == pytest.approx(
+        float(_fitted(_INCORRECT_KDE_POINTS).logpdf(point)[0])
+    )
+
+
 def test_the_field_run_query_names_the_run_its_acquisition_and_extraction_method(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
