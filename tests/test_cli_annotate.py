@@ -1349,3 +1349,62 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
     assert scored.iloc[0]["log_incorrect_density"] == pytest.approx(
         float(_fitted(_INCORRECT_KDE_POINTS).logpdf(point)[0])
     )
+
+
+def test_the_field_run_query_names_the_run_and_its_acquisition_conditions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(
+        tmp_path,
+        "sample_id,filename,taxon_scientific_name,extraction_method,ionization_mode,instrument_model\n"
+        "EX-001,EX-001.mzML,Panthera leo,ethyl acetate,positive,LC-MS QExactive Plus\n",
+    )
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+    result = _invoke(config_path, mzml_dir, csv_path)
+    assert result.exit_code == 0, result.output
+    with _open_db(db_path) as session:
+        run_id = session.scalars(select(SiriusRun.run_id)).one()
+
+    scores = _run_field_query(db_path)
+
+    assert list(scores.columns) == [
+        "species",
+        "extract_id",
+        "run_id",
+        "ionization_mode",
+        "instrument_type",
+        "extraction_method",
+        "feature_id",
+        "inchikey_2d",
+        "log_correct_density",
+        "log_incorrect_density",
+    ]
+    [row] = scores.to_dict("records")
+    assert (
+        row["run_id"],
+        row["ionization_mode"],
+        row["instrument_type"],
+        row["extraction_method"],
+    ) == (run_id, "positive", "Orbitrap", "ethyl acetate")
+
+
+def test_the_field_run_query_leaves_a_missing_extraction_method_null(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+    result = _invoke(config_path, mzml_dir, csv_path)
+    assert result.exit_code == 0, result.output
+
+    scores = _run_field_query(db_path)
+
+    [extraction_method] = scores["extraction_method"]
+    assert pd.isna(extraction_method)

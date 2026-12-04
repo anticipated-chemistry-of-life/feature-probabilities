@@ -9,8 +9,17 @@
 -- never calibrated. Features without any assigned molecule produce no row.
 -- Ground truth (MSnLib) runs have no extract and are excluded.
 --
--- Usage:
---   duckdb -readonly -csv db/smoke_test/database.duckdb \
+-- Each row names the SIRIUS run behind it and the conditions that run was
+-- acquired under:
+--   run_id             the SIRIUS run's id.
+--   ionization_mode    the run's Ionization mode (`positive` / `negative`).
+--   instrument_type    the run's Instrument type.
+--   extraction_method  the `extraction_method` key of the Extract's extra
+--                      metadata; free text, NULL when the key is missing.
+--
+-- Usage (against the configured database; swap in
+-- db/smoke_test/database.duckdb for the smoke-test database):
+--   duckdb -readonly -csv db/database.duckdb \
 --     < queries/feature_molecule_scores.sql > feature_molecule_scores.csv
 
 WITH latest_kde_model AS (
@@ -22,6 +31,10 @@ WITH latest_kde_model AS (
 SELECT
     s.taxon_scientific_name AS species,
     e.extract_id,
+    r.run_id,
+    r.ionization_mode,
+    r.instrument_type,
+    e.extra_metadata ->> 'extraction_method' AS extraction_method,
     f.feature_id,
     m.inchikey AS inchikey_2d,
     cd.log_correct_density,
