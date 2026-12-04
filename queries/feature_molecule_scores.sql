@@ -9,8 +9,8 @@
 -- never calibrated. Features without any assigned molecule produce no row.
 -- Ground truth (MSnLib) runs have no extract and are excluded.
 --
--- Each row names the SIRIUS run behind it and the conditions that run was
--- acquired under:
+-- Each row also names the SIRIUS run behind it, the conditions that run was
+-- acquired under, and the Extract's Extraction method:
 --   run_id             the SIRIUS run's id.
 --   ionization_mode    the run's Ionization mode (`positive` / `negative`).
 --   instrument_type    the run's Instrument type.

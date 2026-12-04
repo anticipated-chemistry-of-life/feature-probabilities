@@ -1351,7 +1351,7 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
     )
 
 
-def test_the_field_run_query_names_the_run_and_its_acquisition_conditions(
+def test_the_field_run_query_names_the_run_its_acquisition_and_extraction_method(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
@@ -1396,7 +1396,11 @@ def test_the_field_run_query_leaves_a_missing_extraction_method_null(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = _write_csv(tmp_path)
+    csv_path = _write_csv(
+        tmp_path,
+        "sample_id,filename,taxon_scientific_name,collector,ionization_mode,instrument_model\n"
+        "EX-001,EX-001.mzML,Panthera leo,field team A,positive,LC-MS QExactive Plus\n",
+    )
     _patch_seams(monkeypatch, fake=_fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = _write_config(tmp_path, db_path)
