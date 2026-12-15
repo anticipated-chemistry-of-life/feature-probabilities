@@ -8,8 +8,8 @@ Turns the deduplicated `CorrectAssignmentRow`s and the
   `positive` and `negative` (:data:`IONIZATION_MODES`) gets a
   :class:`ModeDensities`, a correct density (g1) and an incorrect density
   (g0). There is no pooled fallback.
-- Each density is a 2D `scipy.stats.gaussian_kde` over (ion mass, CSI:FingerID
-  score), using scipy's Scott's-rule default bandwidth with no manual
+- Each density is a 1D `scipy.stats.gaussian_kde` over CSI:FingerID score
+  alone (ADR 0006), using scipy's Scott's-rule default bandwidth with no manual
   rescaling.
 - g1 is fitted on every correct row. g0 is fitted on a seeded uniform
   subsample of at most :data:`INCORRECT_SUBSAMPLE_SIZE` incorrect rows per
@@ -64,9 +64,8 @@ class ModeDensities:
 def _fit_one(
     rows: Sequence[CorrectAssignmentRow | IncorrectAssignmentRow],
 ) -> gaussian_kde:
-    """Fit a 2D `gaussian_kde` over (ion_mass, csi_score) for `rows`."""
-    dataset = np.array([[row.ion_mass, row.csi_score] for row in rows]).T
-    return gaussian_kde(dataset)
+    """Fit a 1D `gaussian_kde` over csi_score for `rows`."""
+    return gaussian_kde(np.array([row.csi_score for row in rows]))
 
 
 def _subsample(

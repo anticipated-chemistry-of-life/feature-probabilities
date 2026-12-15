@@ -299,7 +299,7 @@ def _score(
     densities: dict[str, ModeDensities],
     progress: Callable[[int], None] | None = None,
 ) -> _Scored:
-    """Evaluate both densities at every candidate of `features`, chunk by chunk per mode.
+    """Evaluate both densities at every candidate's score of `features`, chunk by chunk per mode.
 
     `logpdf` rather than `pdf`: far from the training data a density
     underflows to 0.0, whose log is -inf.
@@ -307,7 +307,6 @@ def _score(
     sizes = [len(feature.candidates) for feature in features]
     starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.intp)
     total = int(starts[-1])
-    ion_mass = np.empty(total)
     csi_score = np.empty(total)
     correct = np.empty(total, dtype=np.bool_)
     positions_by_mode: dict[str, list[int]] = {}
@@ -315,7 +314,6 @@ def _score(
         positions = range(starts[i], starts[i + 1])
         positions_by_mode.setdefault(feature.ionization_mode, []).extend(positions)
         for position, candidate in zip(positions, feature.candidates, strict=True):
-            ion_mass[position] = candidate.ion_mass
             csi_score[position] = candidate.csi_score
             correct[position] = candidate.correct
 
@@ -324,7 +322,7 @@ def _score(
     for ionization_mode, positions in positions_by_mode.items():
         for chunk in batched(positions, EVALUATION_CHUNK_SIZE):
             index = np.array(chunk)
-            points = np.vstack([ion_mass[index], csi_score[index]])
+            points = csi_score[index]
             log_correct[index] = densities[ionization_mode].correct.logpdf(points)
             log_incorrect[index] = densities[ionization_mode].incorrect.logpdf(points)
             if progress is not None:

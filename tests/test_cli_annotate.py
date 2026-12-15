@@ -172,6 +172,12 @@ def _open_db(db_path: Path) -> Iterator[Session]:
 
 
 def _fitted(points: list[tuple[float, float]]) -> gaussian_kde:
+    """A 1D density over the points' CSI:FingerID scores."""
+    return gaussian_kde(np.array([score for _mass, score in points]))
+
+
+def _fitted_2d(points: list[tuple[float, float]]) -> gaussian_kde:
+    """An old-style density over (ion mass, score), which `annotate` refuses."""
     return gaussian_kde(np.array(points).T)
 
 
@@ -317,7 +323,7 @@ def test_one_batch_scores_each_files_features_with_its_own_modes_kde(
 
     assert result.exit_code == 0, result.output
     # `_fake_sirius_for`'s one Feature: ion mass 151.0, CSI:FingerID score -100.
-    point = (151.0, -100.0)
+    point = -100.0
     expected_correct = {
         mode: float(density.logpdf(point)[0]) for mode, density in correct.items()
     }
@@ -491,6 +497,12 @@ def _artifact_old_single_kde() -> dict[str, object]:
     return {"positive": fitted, "negative": fitted}
 
 
+def _artifact_2d_densities() -> dict[str, object]:
+    fitted = _fitted_2d(_KDE_POINTS)
+    both = ModeDensities(correct=fitted, incorrect=fitted)
+    return {"positive": both, "negative": both}
+
+
 def _artifact_missing_incorrect_density() -> dict[str, object]:
     full = _two_density(_fitted(_KDE_POINTS), _fitted(_KDE_POINTS))
     return {"positive": full["positive"], "negative": _fitted(_KDE_POINTS)}
@@ -508,12 +520,14 @@ def _artifact_missing_a_mode() -> dict[str, object]:
         _artifact_old_single_kde,
         _artifact_missing_incorrect_density,
         _artifact_missing_a_mode,
+        _artifact_2d_densities,
         lambda: dict.fromkeys(("Orbitrap", "QTOF", "__global__"), _fitted(_KDE_POINTS)),
     ],
     ids=[
         "old-single-kde",
         "missing-incorrect-density",
         "missing-negative",
+        "2d-ion-mass-and-score",
         "instrument-keyed",
     ],
 )
@@ -535,6 +549,26 @@ def test_an_artifact_lacking_either_density_for_either_mode_fails_before_any_sir
     assert "fit-kde" in result.output
     assert fake.create_project_calls == []
     assert fake.import_spectra_calls == []
+    assert fake.run_calls == []
+
+
+def test_a_2d_artifact_named_by_kde_model_is_refused_with_a_rerun_fit_kde_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    fake = _fake_sirius_for()
+    _patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    old_path = tmp_path / "old.pkl"
+    _seed_kde_artifact(db_path, old_path, _artifact_2d_densities())
+    _seed_kde_model(db_path, tmp_path / "new.pkl")
+
+    result = _invoke(config_path, mzml_dir, csv_path, "--kde-model", str(old_path))
+
+    assert result.exit_code != 0
+    assert "rerun fit-kde" in result.output
     assert fake.run_calls == []
 
 
@@ -1270,8 +1304,8 @@ def test_a_far_tail_annotation_stores_finite_log_densities(
     far_incorrect = _fitted(
         [(20.0, 900.0), (21.0, 901.0), (19.5, 899.0), (22.0, 902.0)]
     )
-    assert far_correct.pdf((151.0, -100.0))[0] == 0.0
-    assert far_incorrect.pdf((151.0, -100.0))[0] == 0.0
+    assert far_correct.pdf(-100.0)[0] == 0.0
+    assert far_incorrect.pdf(-100.0)[0] == 0.0
     densities = {
         mode: ModeDensities(correct=far_correct, incorrect=far_incorrect)
         for mode in ("positive", "negative")
@@ -1286,7 +1320,7 @@ def test_a_far_tail_annotation_stores_finite_log_densities(
     assert np.isfinite(stored.log_correct_density)
     assert np.isfinite(stored.log_incorrect_density)
     assert stored.log_correct_density == pytest.approx(
-        float(far_correct.logpdf((151.0, -100.0))[0])
+        float(far_correct.logpdf(-100.0)[0])
     )
 
 
@@ -1342,7 +1376,7 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
 
     scored = _run_field_query(db_path)
     assert len(scored) == 1
-    point = (151.0, -100.0)
+    point = -100.0
     assert scored.iloc[0]["log_correct_density"] == pytest.approx(
         float(_fitted(_KDE_POINTS).logpdf(point)[0])
     )
@@ -1373,7 +1407,7 @@ def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
         ).all()
     [row] = _run_field_query(db_path).to_dict("records")
     assert row["run_id"] == newer_run_id
-    point = (151.0, -100.0)
+    point = -100.0
     assert row["log_correct_density"] == pytest.approx(
         float(_fitted(_KDE_POINTS).logpdf(point)[0])
     )

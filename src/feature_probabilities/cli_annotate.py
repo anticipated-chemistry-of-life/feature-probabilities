@@ -89,7 +89,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.calibrate import (
-    IncompleteKdeArtifactError,
+    IncompatibleKdeArtifactError,
     apply_calibration,
     load_kdes,
 )
@@ -385,7 +385,7 @@ def annotate_batch(
     rather than aborting the whole batch. Either way `sirius` is shut down
     after the file, freeing the heap SIRIUS never releases on its own. Only
     errors raised *before* any file is processed (SIRIUS version mismatch,
-    an unresolvable `--kde-model` or incomplete KDE artifact), a file's
+    an unresolvable `--kde-model` or incompatible KDE artifact), a file's
     missing metadata row or invalid acquisition value, or a shutdown
     propagate out of this function.
     If `export_path` is given, writes the feature-probability table for
@@ -397,7 +397,8 @@ def annotate_batch(
         SiriusVersionMismatchError: the installed SIRIUS version doesn't
             match `config.required_sirius_version`.
         NoKdeModelError: `kde_model_path` doesn't resolve to a `kde_models`
-            row, or its artifact lacks a KDE for an Ionization mode.
+            row, or its artifact is incompatible (a mode lacks a KDE, or a
+            density is not over CSI:FingerID score alone).
         AnnotateError: `mzml_dir` doesn't exist or isn't a directory, or
             `export_path`'s extension is unsupported.
         MetadataError: `metadata_csv` is malformed, or an mzML file has no
@@ -411,10 +412,10 @@ def annotate_batch(
     )
     try:
         densities = load_kdes(kde_model.artifact_path)
-    except IncompleteKdeArtifactError as exc:
+    except IncompatibleKdeArtifactError as exc:
         raise NoKdeModelError(
             f"{exc} Rerun {fit_kde_command} to fit a correct and an "
-            "incorrect density per Ionization mode."
+            "incorrect density per Ionization mode over CSI:FingerID score."
         ) from exc
     export_writer_name = (
         _export_writer_name(export_path) if export_path is not None else None

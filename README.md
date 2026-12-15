@@ -110,8 +110,12 @@ every command reads: regenerate it into a fresh database, running
 `fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
 the correct density on correct assignments and the incorrect density on
 incorrect ones (a candidate whose first-block InChIKey differs from the true
-structure's). Each is a 2D Gaussian KDE over (ion mass, CSI:FingerID score)
-with Scott's-rule bandwidth. Rows come from the Features kept by the
+structure's). Each is a 1D Gaussian KDE over CSI:FingerID score, per
+Ionization mode, with Scott's-rule bandwidth (ADR 0006). Ion mass is not a
+dimension: it is the same for every candidate of a Feature, so a mass term
+would only carry Feature-level "is the truth listed" odds, and it inflated the
+log likelihood ratio at high mass (up to 252.7 nats in positive-mode field
+data, where the incorrect density had almost no rows above 1200 Da). Rows come from the Features kept by the
 (true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
 truth ranked below Top-k. Instrument type does not split calibration, and
 there is no fallback KDE (ADR 0002). The incorrect density is fitted on a
@@ -136,9 +140,15 @@ Feature-probability table exports (`annotate --export` and
 `log_incorrect_density`; the old `calibration_score` column is gone. The
 incorrect density (g0) is the one fitted on the seeded subsample above, so the
 difference of the two columns is a log likelihood ratio on the subsample's
-scale (ADR 0004). An artifact missing either density for either mode, such as
-an old one-KDE-per-mode artifact, is rejected before any mzML reaches SIRIUS;
-rerun `fit-kde`.
+scale (ADR 0004). An artifact that is incompatible, whether it lacks either
+density for either mode (an old one-KDE-per-mode artifact) or holds 2D (ion
+mass, score) densities, is rejected before any mzML reaches SIRIUS, whether it
+is named by `--kde-model` or is the newest model; rerun `fit-kde`.
+
+To migrate from an older 2D fit: rerun `fit-kde`, rerun `annotate` on the same
+inputs (SIRIUS cache hits, so SIRIUS does not rerun), then re-export. Old
+`kde_models` and `calibration_densities` rows stay in the database; the export
+columns are unchanged.
 
 The two exports pick runs differently. `annotate --export` covers the runs the
 batch used, cached or not. `queries/feature_molecule_scores.sql` covers every

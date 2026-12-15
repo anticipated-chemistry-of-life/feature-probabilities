@@ -6,6 +6,8 @@ Hand-built Feature sets drawn from known score distributions, run through
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from feature_probabilities.calibration_eval import (
@@ -171,6 +173,25 @@ def test_same_features_and_seed_give_identical_truth_points_and_shares() -> None
 
     assert first.truth_points == second.truth_points
     assert first.identity_shares == second.identity_shares
+
+
+def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
+    features = _features_with_unlisted_share(0.2)
+    moved = [
+        replace(
+            feature,
+            candidates=tuple(
+                replace(c, ion_mass=c.ion_mass + 1000.0) for c in feature.candidates
+            ),
+        )
+        for feature in features
+    ]
+
+    base = evaluate_calibration(features, seed=7)
+    shifted = evaluate_calibration(moved, seed=7)
+
+    assert base.truth_points == shifted.truth_points
+    assert base.identity_shares == shifted.identity_shares
 
 
 def test_a_mode_without_truth_points_has_no_shares() -> None:
