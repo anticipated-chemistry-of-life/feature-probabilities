@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.optimize import minimize_scalar
+from scipy.special import logsumexp
 
 from feature_probabilities.calibrate import EVALUATION_CHUNK_SIZE
 from feature_probabilities.groundtruth import (
@@ -64,6 +65,10 @@ RELIABILITY_BINS = 10
 
 #: |y - x| at or under which a truth point counts as on the identity line.
 IDENTITY_TOLERANCE = 1e-9
+
+#: Ion-mass band edges in Da of the mass-band diagnostic: <600, 600-1000, >=1000.
+#: A band's lower edge is inclusive.
+MASS_BAND_EDGES = (600.0, 1000.0)
 
 #: Key of :attr:`CalibrationReport.identity_shares` pooling every Ionization mode.
 OVERALL = "overall"
@@ -181,6 +186,26 @@ class IdentityShares:
 
 
 @dataclass(frozen=True, slots=True)
+class MassBandStats:
+    """Held-out incorrect rows of one Ionization mode in one ion-mass band.
+
+    The band is [`lower`, `upper`) in Da, `lower` None for the lowest band and
+    `upper` None for the highest. `n` counts the incorrect rows, pooled over
+    folds. `mean_ratio` is the mean of g1 / g0 over them, computed in log
+    space, and `max_log_ratio` the maximum of ln(g1 / g0). Under the identity
+    E_g0[g1 / g0] = 1 the mean is about 1. Both statistics are None when `n`
+    is 0.
+    """
+
+    ionization_mode: str
+    lower: float | None
+    upper: float | None
+    n: int
+    mean_ratio: float | None
+    max_log_ratio: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """Both weightings' held-out results over the same Features and folds."""
 
@@ -193,6 +218,8 @@ class CalibrationReport:
     sirius: SiriusReport
     #: Every held-out Feature with a correct assignment, pooled in fold order.
     truth_points: tuple[TruthPoint, ...]
+    #: One entry per Ionization mode then mass band, lowest band first.
+    mass_bands: tuple[MassBandStats, ...] = ()
 
     @property
     def unlisted_share(self) -> float:
@@ -401,6 +428,47 @@ def identity_shares(points: Sequence[TruthPoint]) -> dict[str, IdentityShares]:
     return shares
 
 
+def _incorrect_log_ratios_by_band(
+    features: Sequence[EvalFeature], scored: _Scored
+) -> dict[tuple[str, int], NDArray[np.float64]]:
+    """ln(g1 / g0) of the incorrect rows of `features`, by (Ionization mode, mass band index)."""
+    candidates = [c for feature in features for c in feature.candidates]
+    ion_mass = np.fromiter(
+        (c.ion_mass for c in candidates), np.float64, len(candidates)
+    )
+    band = np.searchsorted(MASS_BAND_EDGES, ion_mass, side="right")
+    mode = np.repeat(
+        [feature.ionization_mode for feature in features], np.diff(scored.starts)
+    )
+    log_ratio = _likelihood_ratio_log_weight(scored)
+    return {
+        (m, b): log_ratio[~scored.correct & (mode == m) & (band == b)]
+        for m in IONIZATION_MODES
+        for b in range(len(MASS_BAND_EDGES) + 1)
+    }
+
+
+def _mass_band_stats(
+    log_ratios: dict[tuple[str, int], list[NDArray[np.float64]]],
+) -> tuple[MassBandStats, ...]:
+    edges = (None, *MASS_BAND_EDGES, None)
+    stats = []
+    for (mode, b), parts in log_ratios.items():
+        values = np.concatenate(parts)
+        n = len(values)
+        stats.append(
+            MassBandStats(
+                ionization_mode=mode,
+                lower=edges[b],
+                upper=edges[b + 1],
+                n=n,
+                mean_ratio=float(np.exp(logsumexp(values) - np.log(n))) if n else None,
+                max_log_ratio=float(values.max()) if n else None,
+            )
+        )
+    return tuple(stats)
+
+
 #: Search range of ln c. Wide enough that the optimum is interior unless the
 #: truth is (almost) never, or (almost) always, the Unknown molecule.
 _LN_C_BOUNDS = (-100.0, 100.0)
@@ -543,6 +611,9 @@ def evaluate_calibration(
     pools = {name: _Pool() for name in _LOG_WEIGHTS}
     sirius_ranks: list[int] = []
     truth_points: list[TruthPoint] = []
+    band_log_ratios: dict[tuple[str, int], list[NDArray[np.float64]]] = {
+        (m, b): [] for m in IONIZATION_MODES for b in range(len(MASS_BAND_EDGES) + 1)
+    }
     for fold in range(FOLDS):
         training = [f for f in kept if fold_of[f.true_inchikey] != fold]
         test = [f for f in kept if fold_of[f.true_inchikey] == fold]
@@ -560,6 +631,8 @@ def evaluate_calibration(
             test_log_weights["baseline"],
             test_log_weights["likelihood_ratio"],
         )
+        for key, values in _incorrect_log_ratios_by_band(test, scored_test).items():
+            band_log_ratios[key].append(values)
         for name, log_weight_of in _LOG_WEIGHTS.items():
             ln_c = _fit_ln_c(_weights(scored_training, log_weight_of(scored_training)))
             pools[name].add_fold(
@@ -579,6 +652,7 @@ def evaluate_calibration(
             top_5=float(np.mean(np.array(sirius_ranks) <= 5)),
         ),
         truth_points=tuple(truth_points),
+        mass_bands=_mass_band_stats(band_log_ratios),
     )
 
 

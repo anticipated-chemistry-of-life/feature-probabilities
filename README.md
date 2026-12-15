@@ -206,6 +206,17 @@ pooled over the held-out folds, gives:
   The shares only say how the truth ranks: the normalization by the Feature's
   best row removes the likelihood ratio's absolute scale, which is what
   weighs the Unknown molecule, so they say nothing about calibration.
+- a mass-band table per Ionization mode, over the held-out incorrect rows
+  pooled over all folds, in three ion-mass bands: <600, 600–1000 and ≥1000 Da
+  (a band's lower edge is inclusive). Each band gives the number of rows, the
+  mean of g1/g0 (computed in log space, as log-sum-exp minus ln n) and the
+  maximum ln(g1/g0); a band with no incorrect rows shows `n/a`. For incorrect
+  rows E_g0[g1/g0] = 1, so a mean far from 1 means the fitted densities
+  disagree with the held-out rows in that band, and a large maximum makes a
+  tail blow-up visible at once. Under the score-only model (ADR 0006) a mean
+  of about 1.5–2.3 in the 600 Da and above bands is the accepted bias of
+  fitting on score alone; a mean far outside that, or one in the <600 Da band
+  far from 1, is a problem.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys, or a training split left without an Ionization mode's correct or
