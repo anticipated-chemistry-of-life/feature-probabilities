@@ -78,11 +78,11 @@ _Avoid_: none-of-the-above, decoy
 The step that fits the correct density and the incorrect density on the ground truth set and evaluates both at every feature–candidate pair. Split by Ionization mode and by nothing else. Names the step, not a value.
 
 **Correct density**:
-The density of correct assignments over (ion mass, CSI:FingerID score) in the pair's Ionization mode, evaluated at a feature–candidate pair. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
+The density of correct assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Ion mass is not a dimension: every candidate of a Feature shares its ion mass. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
 _Avoid_: calibration score (former name), probability, confidence
 
 **Incorrect density**:
-The density of incorrect assignments over (ion mass, CSI:FingerID score) in the pair's Ionization mode, evaluated at a feature–candidate pair.
+The density of incorrect assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair.
 _Avoid_: null density, background density, decoy density
 
 **Likelihood ratio**:
