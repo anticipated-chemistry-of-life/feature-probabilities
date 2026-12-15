@@ -4,8 +4,8 @@ Given a loaded per-Ionization-mode artifact (`fit-kde`'s pickle shape,
 `kde.fit_stratified_kdes`'s output: a correct and an incorrect density per
 mode) and an explicit set of `annotations` already in the DB, calibration
 evaluates each annotation's natural-log correct density and natural-log
-incorrect density -- `logpdf` of each density at `(ion_mass, csi_score)`
-(ADR 0002, ADR 0004) -- and upserts one `calibration_densities` row per
+incorrect density -- `logpdf` of each density at `csi_score` alone
+(ADR 0002, ADR 0004, ADR 0006) -- and upserts one `calibration_densities` row per
 `(annotation_id, kde_model_id)`.
 
 Each Ionization mode's densities are evaluated over that mode's
@@ -16,7 +16,8 @@ single point.
 
 Density selection: the owning `sirius_runs` row's Ionization mode, with no
 fallback. :func:`load_kdes` refuses an artifact lacking either mode (e.g. an
-old instrument-keyed pickle), so every SIRIUS run's mode always has both
+old instrument-keyed pickle) or holding a non-1D density (an old
+(ion mass, score) pickle), so every SIRIUS run's mode always has both
 densities.
 
 Deliberately does **not** touch the `Sirius` wrapper, and never writes
@@ -68,8 +69,8 @@ if TYPE_CHECKING:
 EVALUATION_CHUNK_SIZE = 10_000
 
 
-class IncompleteKdeArtifactError(Exception):
-    """Raised when a KDE artifact lacks a correct or incorrect density for an Ionization mode."""
+class IncompatibleKdeArtifactError(Exception):
+    """Raised when a KDE artifact cannot be used: a mode lacks a density, or a density is not 1D over score."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,14 +83,13 @@ class CalibrationSummary:
 
 @dataclass(frozen=True, slots=True)
 class CalibrationTarget:
-    """One annotation to calibrate: its id plus the `(ion_mass, csi_score)` pair.
+    """One annotation to calibrate: its id plus its CSI:FingerID score.
 
     `ionization_mode` comes from the owning `sirius_runs` row and selects
-    the correct and incorrect density that are evaluated at the pair.
+    the correct and incorrect density that are evaluated at the score.
     """
 
     annotation_id: int
-    ion_mass: float
     csi_score: float
     ionization_mode: str
 
@@ -102,9 +102,10 @@ def load_kdes(artifact_path: str | Path) -> dict[str, ModeDensities]:
     input) -- see this module's docstring.
 
     Raises:
-        IncompleteKdeArtifactError: the artifact has no pair of correct and
+        IncompatibleKdeArtifactError: the artifact has no pair of correct and
             incorrect densities for one of `kde.IONIZATION_MODES`, e.g. it
-            is an old single-KDE-per-mode artifact.
+            is an old single-KDE-per-mode artifact, or a density is not 1D
+            over CSI:FingerID score, e.g. an old (ion mass, score) artifact.
     """
     with Path(artifact_path).open("rb") as handle:
         artifact = pickle.load(handle)
@@ -114,9 +115,20 @@ def load_kdes(artifact_path: str | Path) -> dict[str, ModeDensities]:
         if not isinstance(artifact.get(mode), ModeDensities)
     ]
     if problems:
-        raise IncompleteKdeArtifactError(
+        raise IncompatibleKdeArtifactError(
             f"KDE artifact {str(artifact_path)!r} is not a two-density artifact: "
             f"Ionization mode(s) {', '.join(problems)}."
+        )
+    not_1d = [
+        mode
+        for mode in IONIZATION_MODES
+        if artifact[mode].correct.d != 1 or artifact[mode].incorrect.d != 1
+    ]
+    if not_1d:
+        raise IncompatibleKdeArtifactError(
+            f"KDE artifact {str(artifact_path)!r} has densities that are not 1D "
+            f"over CSI:FingerID score for Ionization mode(s) {', '.join(not_1d)} "
+            "(an older ion-mass-and-score fit); rerun fit-kde."
         )
     return artifact
 
@@ -124,15 +136,14 @@ def load_kdes(artifact_path: str | Path) -> dict[str, ModeDensities]:
 def _annotation_targets(
     session: Session, annotation_ids: Sequence[int]
 ) -> list[CalibrationTarget]:
-    """Every `annotation_ids` row to calibrate, joined with its feature's ion mass and Ionization mode.
+    """Every `annotation_ids` row to calibrate, joined with its run's Ionization mode.
 
     Joins `annotations` -> `features` -> `sirius_runs` to pull in the
-    feature's ion mass and owning run's Ionization mode.
+    owning run's Ionization mode.
     """
     stmt = (
         select(
             Annotation.annotation_id,
-            Feature.ion_mass,
             Annotation.csi_score,
             SiriusRun.ionization_mode,
         )
@@ -143,13 +154,10 @@ def _annotation_targets(
     return [
         CalibrationTarget(
             annotation_id=annotation_id,
-            ion_mass=ion_mass,
             csi_score=csi_score,
             ionization_mode=ionization_mode,
         )
-        for annotation_id, ion_mass, csi_score, ionization_mode in session.execute(
-            stmt
-        ).all()
+        for annotation_id, csi_score, ionization_mode in session.execute(stmt).all()
     ]
 
 
@@ -175,12 +183,7 @@ def _evaluate_in_chunks(
     for ionization_mode, mode_targets in targets_by_mode.items():
         mode_densities = densities[ionization_mode]
         for chunk in batched(mode_targets, chunk_size):
-            points = np.array(
-                [
-                    [target.ion_mass for target in chunk],
-                    [target.csi_score for target in chunk],
-                ]
-            )
+            points = np.array([target.csi_score for target in chunk])
             for target, log_correct, log_incorrect in zip(
                 chunk,
                 mode_densities.correct.logpdf(points),
@@ -202,7 +205,7 @@ def apply_calibration(
 
     Groups the targeted annotations by their SIRIUS run's Ionization mode --
     there is no fallback -- and evaluates that mode's correct and incorrect
-    density `logpdf` over each group's `(ion_mass, csi_score)` points in one
+    density `logpdf` over each group's `csi_score` points in one
     call per chunk of at most `chunk_size` annotations, never one call per
     annotation. `chunk_size` only bounds each call; it never changes a stored
     value. Then upserts one `calibration_densities` row keyed

@@ -45,9 +45,8 @@ kde_output_path = "{kde_output_path}"
 top_k = 200
 """
 
-#: Non-collinear (ion_mass, csi_score) points per Ionization mode --
-#: gaussian_kde needs a non-singular 2D covariance, which a perfectly linear
-#: point set lacks.
+#: (ion_mass, csi_score) points per Ionization mode --
+#: only the scores are fitted, but ion mass is carried to show it is ignored.
 _POINTS_BY_MODE = {
     "positive": [(200.0, 0.9), (210.0, 0.5), (225.0, 0.7)],
     "negative": [(300.0, 0.6), (310.0, 0.3), (330.0, 0.55)],
@@ -269,8 +268,14 @@ def _fit_from(tmp_path: Path, seed: Callable[[Session], None]) -> tuple[Result, 
     return result, output_path
 
 
-def _fitted_points(kde: gaussian_kde) -> set[tuple[float, float]]:
-    return {(float(point[0]), float(point[1])) for point in kde.dataset.T}
+def _fitted_points(kde: gaussian_kde) -> set[float]:
+    """The CSI:FingerID scores a 1D density was fitted on."""
+    assert kde.d == 1
+    return {float(point[0]) for point in kde.dataset.T}
+
+
+def _scores(points: list[tuple[float, float]]) -> set[float]:
+    return {score for _mass, score in points}
 
 
 def test_artifact_has_a_correct_and_an_incorrect_density_per_ionization_mode(
@@ -294,8 +299,8 @@ def test_each_density_is_fit_only_on_its_own_modes_assignments(
     assert result.exit_code == 0, result.output
     densities = load_kdes(output_path)
     for mode, points in _POINTS_BY_MODE.items():
-        assert _fitted_points(densities[mode].correct) == set(points)
-        assert _fitted_points(densities[mode].incorrect) == set(
+        assert _fitted_points(densities[mode].correct) == _scores(points)
+        assert _fitted_points(densities[mode].incorrect) == _scores(
             _INCORRECT_POINTS_BY_MODE[mode]
         )
 
@@ -337,10 +342,9 @@ def test_correct_assignments_dedup_on_true_inchikey_and_adduct_across_instrument
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].correct) == {
-        *_POINTS_BY_MODE["positive"],
-        (420.0, 0.2),
-    }
+    assert _fitted_points(load_kdes(output_path)["positive"].correct) == _scores(
+        [*_POINTS_BY_MODE["positive"], (420.0, 0.2)]
+    )
 
 
 def test_field_run_features_never_contribute_to_the_fit(tmp_path: Path) -> None:
@@ -367,7 +371,7 @@ def test_field_run_features_never_contribute_to_the_fit(tmp_path: Path) -> None:
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].correct) == set(
+    assert _fitted_points(load_kdes(output_path)["positive"].correct) == _scores(
         _POINTS_BY_MODE["positive"]
     )
 
@@ -614,11 +618,10 @@ def test_incorrect_rows_include_features_whose_truth_ranked_below_top_k(
 
     assert result.exit_code == 0, result.output
     densities = load_kdes(output_path)
-    assert _fitted_points(densities["positive"].incorrect) == {
-        *_INCORRECT_POINTS_BY_MODE["positive"],
-        (240.0, -0.7),
-    }
-    assert _fitted_points(densities["positive"].correct) == set(
+    assert _fitted_points(densities["positive"].incorrect) == _scores(
+        [*_INCORRECT_POINTS_BY_MODE["positive"], (240.0, -0.7)]
+    )
+    assert _fitted_points(densities["positive"].correct) == _scores(
         _POINTS_BY_MODE["positive"]
     )
 
@@ -654,7 +657,7 @@ def test_incorrect_rows_of_a_deduplicated_feature_never_contribute(
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == set(
+    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == _scores(
         _INCORRECT_POINTS_BY_MODE["positive"]
     )
 
@@ -687,7 +690,7 @@ def test_field_run_incorrect_candidates_never_contribute(tmp_path: Path) -> None
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == set(
+    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == _scores(
         _INCORRECT_POINTS_BY_MODE["positive"]
     )
 
@@ -911,10 +914,9 @@ def test_the_diagnostic_leaves_the_artifact_and_model_record_pooled(
 
     assert result.exit_code == 0, result.output
     densities = load_kdes(output_path)
-    assert _fitted_points(densities["positive"].incorrect) == {
-        *_INCORRECT_POINTS_BY_MODE["positive"],
-        *_UNLISTED_POINTS,
-    }
+    assert _fitted_points(densities["positive"].incorrect) == _scores(
+        [*_INCORRECT_POINTS_BY_MODE["positive"], *_UNLISTED_POINTS]
+    )
     engine = create_database(tmp_path / "database.duckdb")
     with Session(engine) as session:
         row = session.scalars(select(KdeModel)).one()

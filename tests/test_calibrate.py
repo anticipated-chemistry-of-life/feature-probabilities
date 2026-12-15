@@ -19,7 +19,11 @@ from scipy.stats import gaussian_kde
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from feature_probabilities.calibrate import apply_calibration, load_kdes
+from feature_probabilities.calibrate import (
+    IncompatibleKdeArtifactError,
+    apply_calibration,
+    load_kdes,
+)
 from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
     Annotation,
@@ -33,7 +37,8 @@ from feature_probabilities.schema import (
 
 
 def _kde(points: list[tuple[float, float]]) -> gaussian_kde:
-    return gaussian_kde(np.array(points).T)
+    """A 1D density over the points' CSI:FingerID scores."""
+    return gaussian_kde(np.array([score for _mass, score in points]))
 
 
 def _densities() -> dict[str, ModeDensities]:
@@ -163,7 +168,7 @@ def test_mixed_mode_batch_larger_than_a_chunk_matches_per_row_evaluation() -> No
             annotation_ids, batch, strict=True
         ):
             mode_densities = densities[ionization_mode]
-            point = (ion_mass, csi_score)
+            point = csi_score
             assert stored[annotation_id] == pytest.approx(
                 (
                     float(mode_densities.correct.logpdf(point)[0]),
@@ -172,6 +177,41 @@ def test_mixed_mode_batch_larger_than_a_chunk_matches_per_row_evaluation() -> No
                 rel=1e-9,
                 abs=0,
             )
+
+
+def test_equal_scores_get_equal_densities_whatever_the_ion_mass() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        annotation_ids = [
+            _insert_annotation(
+                session,
+                ionization_mode="positive",
+                ion_mass=ion_mass,
+                csi_score=0.9,
+                inchikey=f"{index:014d}",
+                run_suffix=f"mass-{index}",
+            )
+            for index, ion_mass in enumerate([150.0, 300.0, 1500.0])
+        ]
+        kde_model = KdeModel(
+            artifact_path="/artifacts/kde-v1.pkl",
+            subsample_seed=0,
+            incorrect_subsample_size=20_000,
+            positive_incorrect_rows_used=1,
+            negative_incorrect_rows_used=1,
+        )
+        session.add(kde_model)
+        session.flush()
+
+        apply_calibration(
+            session, _densities(), kde_model.kde_model_id, annotation_ids=annotation_ids
+        )
+
+        stored = {
+            (row.log_correct_density, row.log_incorrect_density)
+            for row in session.scalars(select(CalibrationDensities))
+        }
+        assert len(stored) == 1
 
 
 def test_only_requested_annotation_ids_are_scored_other_rows_untouched() -> None:
@@ -224,3 +264,20 @@ def test_load_kdes_round_trips_a_pickled_two_density_artifact(tmp_path: Path) ->
     for mode_densities in loaded.values():
         assert isinstance(mode_densities.correct, gaussian_kde)
         assert isinstance(mode_densities.incorrect, gaussian_kde)
+
+
+def test_load_kdes_refuses_a_2d_ion_mass_and_score_artifact(tmp_path: Path) -> None:
+    points = np.array([[300.0, 301.0, 299.5, 300.5], [0.9, 0.85, 0.88, 0.92]])
+    old = gaussian_kde(points)
+    artifact_path = tmp_path / "kde.pkl"
+    with artifact_path.open("wb") as handle:
+        pickle.dump(
+            {
+                mode: ModeDensities(correct=old, incorrect=old)
+                for mode in ("positive", "negative")
+            },
+            handle,
+        )
+
+    with pytest.raises(IncompatibleKdeArtifactError, match="rerun fit-kde"):
+        load_kdes(artifact_path)
