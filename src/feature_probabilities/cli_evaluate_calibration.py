@@ -30,6 +30,7 @@ from feature_probabilities.calibration_eval import (
     FOLDS,
     CalibrationReport,
     IdentityShares,
+    MassBandStats,
     MethodReport,
     TooFewMoleculesError,
     TruthPoint,
@@ -155,6 +156,43 @@ def _shares_rows(shares: dict[str, IdentityShares]) -> list[str]:
     ]
 
 
+def _band_label(band: MassBandStats) -> str:
+    if band.lower is None:
+        return f"<{band.upper:g}"
+    if band.upper is None:
+        return f">={band.lower:g}"
+    return f"{band.lower:g}-{band.upper:g}"
+
+
+def _mass_band_lines(bands: Sequence[MassBandStats]) -> list[str]:
+    """One table per Ionization mode, in the order `bands` first names them."""
+    lines: list[str] = []
+    for mode in dict.fromkeys(band.ionization_mode for band in bands):
+        lines += [
+            "",
+            f"Mass bands, {mode} mode:",
+            _row(
+                "band (Da)",
+                "n",
+                "mean g1/g0",
+                "max ln(g1/g0)",
+                width=_SHARES_COLUMN_WIDTH + 2,
+            ),
+            *(
+                _row(
+                    _band_label(band),
+                    str(band.n),
+                    _fmt(band.mean_ratio),
+                    _fmt(band.max_log_ratio),
+                    width=_SHARES_COLUMN_WIDTH + 2,
+                )
+                for band in bands
+                if band.ionization_mode == mode
+            ),
+        ]
+    return lines
+
+
 def format_report(report: CalibrationReport, *, seed: int) -> str:
     """Both methods side by side."""
     baseline, ratio = report.baseline, report.likelihood_ratio
@@ -194,6 +232,12 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
                 width=_SHARES_COLUMN_WIDTH,
             ),
             *_shares_rows(report.identity_shares),
+            "",
+            (
+                "Held-out incorrect rows by ion-mass band "
+                "(the mean of g1/g0 should be about 1):"
+            ),
+            *_mass_band_lines(report.mass_bands),
         ]
     )
 
