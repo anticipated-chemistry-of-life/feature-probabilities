@@ -219,7 +219,7 @@ class CalibrationReport:
     #: Every held-out Feature with a correct assignment, pooled in fold order.
     truth_points: tuple[TruthPoint, ...]
     #: One entry per Ionization mode then mass band, lowest band first.
-    mass_bands: tuple[MassBandStats, ...] = ()
+    mass_bands: tuple[MassBandStats, ...]
 
     @property
     def unlisted_share(self) -> float:
@@ -428,6 +428,13 @@ def identity_shares(points: Sequence[TruthPoint]) -> dict[str, IdentityShares]:
     return shares
 
 
+_MASS_BAND_GRID = tuple(
+    (mode, band)
+    for mode in IONIZATION_MODES
+    for band in range(len(MASS_BAND_EDGES) + 1)
+)
+
+
 def _incorrect_log_ratios_by_band(
     features: Sequence[EvalFeature], scored: _Scored
 ) -> dict[tuple[str, int], NDArray[np.float64]]:
@@ -443,8 +450,7 @@ def _incorrect_log_ratios_by_band(
     log_ratio = _likelihood_ratio_log_weight(scored)
     return {
         (m, b): log_ratio[~scored.correct & (mode == m) & (band == b)]
-        for m in IONIZATION_MODES
-        for b in range(len(MASS_BAND_EDGES) + 1)
+        for m, b in _MASS_BAND_GRID
     }
 
 
@@ -453,14 +459,14 @@ def _mass_band_stats(
 ) -> tuple[MassBandStats, ...]:
     edges = (None, *MASS_BAND_EDGES, None)
     stats = []
-    for (mode, b), parts in log_ratios.items():
-        values = np.concatenate(parts)
+    for (mode, band), per_fold in log_ratios.items():
+        values = np.concatenate(per_fold)
         n = len(values)
         stats.append(
             MassBandStats(
                 ionization_mode=mode,
-                lower=edges[b],
-                upper=edges[b + 1],
+                lower=edges[band],
+                upper=edges[band + 1],
                 n=n,
                 mean_ratio=float(np.exp(logsumexp(values) - np.log(n))) if n else None,
                 max_log_ratio=float(values.max()) if n else None,
@@ -612,7 +618,7 @@ def evaluate_calibration(
     sirius_ranks: list[int] = []
     truth_points: list[TruthPoint] = []
     band_log_ratios: dict[tuple[str, int], list[NDArray[np.float64]]] = {
-        (m, b): [] for m in IONIZATION_MODES for b in range(len(MASS_BAND_EDGES) + 1)
+        key: [] for key in _MASS_BAND_GRID
     }
     for fold in range(FOLDS):
         training = [f for f in kept if fold_of[f.true_inchikey] != fold]

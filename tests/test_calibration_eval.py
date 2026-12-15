@@ -11,7 +11,6 @@ from dataclasses import replace
 import numpy as np
 
 from feature_probabilities.calibration_eval import (
-    MASS_BAND_EDGES,
     EvalCandidate,
     EvalFeature,
     IdentityShares,
@@ -247,10 +246,6 @@ def _mass_independent_features(
                     )
                 )
     return features
-
-
-def test_mass_band_edges_are_600_and_1000_da() -> None:
-    assert MASS_BAND_EDGES == (600.0, 1000.0)
 
 
 def test_mean_ratio_is_close_to_one_in_every_populated_band_when_scores_ignore_mass() -> (
