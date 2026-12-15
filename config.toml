@@ -11,7 +11,7 @@ db_path = "db/database.duckdb"
 # Installed SIRIUS version the SIRIUS-touching executables require; a
 # mismatch fails fast before any SIRIUS call is made. Bump deliberately when
 # upgrading the pipeline to a newer SIRIUS release.
-required_sirius_version = "6.5.4"
+required_sirius_version = "6.6.4"
 
 # Ground truth set (GLOSSARY.md): the revision (commit SHA) of the
 # HuggingFace dataset salutmoic/msnlib-ms2-parquet whose msnlib_ms2.parquet
