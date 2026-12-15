@@ -7,6 +7,7 @@ needed since this module touches neither DuckDB nor SIRIUS.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -122,8 +123,8 @@ def _all_incorrect_rows() -> list[IncorrectAssignmentRow]:
     return _incorrect_rows("positive", 10) + _incorrect_rows("negative", 10)
 
 
-def _points(kde: gaussian_kde) -> set[tuple[float, float]]:
-    return {(point[0], point[1]) for point in kde.dataset.T}
+def _points(kde: gaussian_kde) -> set[float]:
+    return {float(point[0]) for point in kde.dataset.T}
 
 
 def test_fits_a_correct_and_an_incorrect_density_per_ionization_mode() -> None:
@@ -145,14 +146,30 @@ def test_each_density_is_fit_only_on_its_own_ionization_modes_rows() -> None:
     densities = fit_stratified_kdes(negative_rows + positive_rows, incorrect)
 
     for mode, rows in (("positive", positive_rows), ("negative", negative_rows)):
-        assert _points(densities[mode].correct) == {
-            (row.ion_mass, row.csi_score) for row in rows
-        }
+        assert _points(densities[mode].correct) == {row.csi_score for row in rows}
         assert _points(densities[mode].incorrect) == {
-            (row.ion_mass, row.csi_score)
-            for row in incorrect
-            if row.ionization_mode == mode
+            row.csi_score for row in incorrect if row.ionization_mode == mode
         }
+
+
+def test_ion_mass_does_not_affect_the_fitted_densities() -> None:
+    def shifted(rows, offset):
+        return [replace(row, ion_mass=row.ion_mass + offset) for row in rows]
+
+    correct = _positive_rows() + _negative_rows()
+    incorrect = _all_incorrect_rows()
+
+    base = fit_stratified_kdes(correct, incorrect)
+    moved = fit_stratified_kdes(shifted(correct, 900.0), shifted(incorrect, 900.0))
+
+    scores = [-310.0, -300.0, -290.0, -280.0]
+    for mode in base:
+        assert base[mode].correct.d == 1
+        assert base[mode].incorrect.d == 1
+        for name in ("correct", "incorrect"):
+            assert getattr(base[mode], name).logpdf(scores) == pytest.approx(
+                getattr(moved[mode], name).logpdf(scores)
+            )
 
 
 def test_incorrect_density_is_subsampled_to_the_size_but_correct_is_not() -> None:

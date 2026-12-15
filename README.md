@@ -110,15 +110,18 @@ every command reads: regenerate it into a fresh database, running
 `fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
 the correct density on correct assignments and the incorrect density on
 incorrect ones (a candidate whose first-block InChIKey differs from the true
-structure's). Each is a 2D Gaussian KDE over (ion mass, CSI:FingerID score)
-with Scott's-rule bandwidth. Rows come from the Features kept by the
-(true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
-truth ranked below Top-k. Instrument type does not split calibration, and
-there is no fallback KDE (ADR 0002). The incorrect density is fitted on a
-seeded uniform subsample of at most 20,000 incorrect rows per mode (ADR
-0004); the correct density is never subsampled. The seed and size are stored
-on the `kde_models` row, with the rows each mode used. If either mode has no correct or no incorrect
-assignments, `fit-kde` fails and names that mode.
+structure's). Each is a 1D Gaussian KDE over CSI:FingerID score, per
+Ionization mode, with Scott's-rule bandwidth. Ion mass is not a dimension: it
+is the same for every candidate of a Feature, so a mass term would only carry
+Feature-level "is the truth listed" odds and inflate the log likelihood ratio
+at high mass (see ADR 0006 for the evidence). Rows come from the Features kept
+by the (true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
+truth ranked below Top-k. Instrument type does not split calibration, and there
+is no fallback KDE (ADR 0002). The incorrect density is fitted on a seeded
+uniform subsample of at most 20,000 incorrect rows per mode (ADR 0004); the
+correct density is never subsampled. The seed and size are stored on the
+`kde_models` row, with the rows each mode used. If either mode has no correct
+or no incorrect assignments, `fit-kde` fails and names that mode.
 
 The summary also compares, per Ionization mode, incorrect rows of Features
 whose truth is listed with those whose truth is unlisted: row count, CSI score
@@ -136,9 +139,15 @@ Feature-probability table exports (`annotate --export` and
 `log_incorrect_density`; the old `calibration_score` column is gone. The
 incorrect density (g0) is the one fitted on the seeded subsample above, so the
 difference of the two columns is a log likelihood ratio on the subsample's
-scale (ADR 0004). An artifact missing either density for either mode, such as
-an old one-KDE-per-mode artifact, is rejected before any mzML reaches SIRIUS;
-rerun `fit-kde`.
+scale (ADR 0004). An artifact that is incompatible, whether it lacks either
+density for either mode (an old one-KDE-per-mode artifact) or holds 2D (ion
+mass, score) densities, is rejected before any mzML reaches SIRIUS, whether it
+is named by `--kde-model` or is the newest model; rerun `fit-kde`.
+
+To migrate from an older 2D fit: rerun `fit-kde`, rerun `annotate` on the same
+inputs (SIRIUS cache hits, so SIRIUS does not rerun), then re-export. Old
+`kde_models` and `calibration_densities` rows stay in the database; the export
+columns are unchanged.
 
 The two exports pick runs differently. `annotate --export` covers the runs the
 batch used, cached or not. `queries/feature_molecule_scores.sql` covers every
@@ -196,6 +205,17 @@ pooled over the held-out folds, gives:
   The shares only say how the truth ranks: the normalization by the Feature's
   best row removes the likelihood ratio's absolute scale, which is what
   weighs the Unknown molecule, so they say nothing about calibration.
+- a mass-band table per Ionization mode, over the held-out incorrect rows
+  pooled over all folds, in three ion-mass bands: <600, 600–1000 and ≥1000 Da
+  (a band's lower edge is inclusive). Each band gives the number of rows, the
+  mean of g1/g0 (computed in log space, as log-sum-exp minus ln n) and the
+  maximum ln(g1/g0); a band with no incorrect rows shows `n/a`. For incorrect
+  rows E_g0[g1/g0] = 1, so a mean far from 1 means the fitted densities
+  disagree with the held-out rows in that band, and a large maximum makes a
+  tail blow-up visible at once. Under the score-only model (ADR 0006) a mean
+  of about 1.5–2.3 in the 600 Da and above bands is the accepted bias of
+  fitting on score alone; a mean far outside that, or one in the <600 Da band
+  far from 1, is a problem.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys, or a training split left without an Ionization mode's correct or

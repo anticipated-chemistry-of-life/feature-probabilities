@@ -6,6 +6,8 @@ Hand-built Feature sets drawn from known score distributions, run through
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from feature_probabilities.calibration_eval import (
@@ -172,6 +174,25 @@ def test_same_features_and_seed_give_identical_truth_points_and_shares() -> None
     assert first.identity_shares == second.identity_shares
 
 
+def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
+    features = _features_with_unlisted_share(0.2)
+    moved = [
+        replace(
+            feature,
+            candidates=tuple(
+                replace(c, ion_mass=c.ion_mass + 1000.0) for c in feature.candidates
+            ),
+        )
+        for feature in features
+    ]
+
+    base = evaluate_calibration(features, seed=7)
+    shifted = evaluate_calibration(moved, seed=7)
+
+    assert base.truth_points == shifted.truth_points
+    assert base.identity_shares == shifted.identity_shares
+
+
 def test_a_mode_without_truth_points_has_no_shares() -> None:
     points = [
         TruthPoint(-1.0, 0.0, "positive"),
@@ -201,3 +222,74 @@ def test_non_finite_truth_points_are_left_out_of_the_shares_and_counted() -> Non
     shares = identity_shares(points)["negative"]
 
     assert shares == IdentityShares(n=4, n_non_finite=2, above=0.25, on=0.25, below=0.5)
+
+
+def _mass_independent_features(
+    masses: list[float], n_per_mode_and_mass: int = 40
+) -> list[EvalFeature]:
+    """Features at the given ion masses whose scores do not depend on mass."""
+    rng = np.random.default_rng(3)
+    features = []
+    for mode in ("positive", "negative"):
+        for mass_index, mass in enumerate(masses):
+            for i in range(n_per_mode_and_mass):
+                candidates = [EvalCandidate(mass, float(rng.normal(0.5, 1.0)), True)]
+                candidates += [
+                    EvalCandidate(mass, float(s), False)
+                    for s in rng.normal(-0.5, 1.0, size=3)
+                ]
+                features.append(
+                    EvalFeature(
+                        true_inchikey=f"{mode[0].upper()}{mass_index}{i:012d}",
+                        ionization_mode=mode,
+                        candidates=tuple(candidates),
+                    )
+                )
+    return features
+
+
+def test_mean_ratio_is_close_to_one_in_every_populated_band_when_scores_ignore_mass() -> (
+    None
+):
+    features = _mass_independent_features([300.0, 700.0, 1200.0])
+
+    report = evaluate_calibration(features, seed=0)
+
+    stats = report.mass_bands
+    assert [(s.ionization_mode, s.lower, s.upper) for s in stats] == [
+        ("positive", None, 600.0),
+        ("positive", 600.0, 1000.0),
+        ("positive", 1000.0, None),
+        ("negative", None, 600.0),
+        ("negative", 600.0, 1000.0),
+        ("negative", 1000.0, None),
+    ]
+    for s in stats:
+        assert s.n == 3 * 40
+        assert s.mean_ratio is not None
+        assert 0.7 < s.mean_ratio < 1.4
+        assert s.max_log_ratio is not None
+        assert s.max_log_ratio > np.log(s.mean_ratio)
+
+
+def test_a_band_without_incorrect_rows_has_a_zero_count_and_no_statistics() -> None:
+    report = evaluate_calibration(_mass_independent_features([300.0, 700.0]), seed=0)
+
+    (top,) = [
+        s
+        for s in report.mass_bands
+        if s.ionization_mode == "positive" and s.upper is None
+    ]
+    assert (top.n, top.mean_ratio, top.max_log_ratio) == (0, None, None)
+
+
+def test_band_lower_edges_are_inclusive() -> None:
+    features = _mass_independent_features([599.99, 600.0, 999.99, 1000.0], 10)
+
+    report = evaluate_calibration(features, seed=0)
+
+    counts = {(s.ionization_mode, s.lower): s.n for s in report.mass_bands}
+    # Each mass holds 10 Features with 3 incorrect rows each, per mode.
+    assert counts[("positive", None)] == 30
+    assert counts[("positive", 600.0)] == 2 * 30
+    assert counts[("positive", 1000.0)] == 30

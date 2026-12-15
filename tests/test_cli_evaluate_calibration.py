@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from feature_probabilities.calibration_eval import (
     CalibrationReport,
+    MassBandStats,
     MethodReport,
     SiriusReport,
     TruthPoint,
@@ -247,6 +248,7 @@ def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_point
         likelihood_ratio=_method_report(),
         sirius=SiriusReport(top_1=0.5, top_5=1.0),
         truth_points=points,
+        mass_bands=(),
     )
 
     lines = format_report(report, seed=0).splitlines()
@@ -258,3 +260,41 @@ def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_point
     assert cells("positive") == ["2", "1", "0.5000", "0.5000", "0.0000"]
     assert cells("negative") == ["0", "0", "n/a", "n/a", "n/a"]
     assert cells("overall") == ["2", "1", "0.5000", "0.5000", "0.0000"]
+
+
+def test_report_prints_the_mass_band_table_per_mode_with_n_a_for_empty_bands() -> None:
+    report = CalibrationReport(
+        n_features=3,
+        n_listed=3,
+        n_unlisted=0,
+        folds=5,
+        baseline=_method_report(),
+        likelihood_ratio=_method_report(),
+        sirius=SiriusReport(top_1=0.5, top_5=1.0),
+        truth_points=(),
+        mass_bands=(
+            MassBandStats("positive", None, 600.0, 120, 1.0, 2.5),
+            MassBandStats("positive", 600.0, 1000.0, 0, None, None),
+            MassBandStats("positive", 1000.0, None, 7, 2.0, 3.0),
+            MassBandStats("negative", None, 600.0, 0, None, None),
+            MassBandStats("negative", 600.0, 1000.0, 0, None, None),
+            MassBandStats("negative", 1000.0, None, 0, None, None),
+        ),
+    )
+
+    lines = format_report(report, seed=0).splitlines()
+
+    def rows(mode: str) -> list[list[str]]:
+        start = lines.index(f"Mass bands, {mode} mode:")
+        return [line.split() for line in lines[start + 2 : start + 5]]
+
+    assert rows("positive") == [
+        ["<600", "120", "1.0000", "2.5000"],
+        ["600-1000", "0", "n/a", "n/a"],
+        [">=1000", "7", "2.0000", "3.0000"],
+    ]
+    assert rows("negative") == [
+        ["<600", "0", "n/a", "n/a"],
+        ["600-1000", "0", "n/a", "n/a"],
+        [">=1000", "0", "n/a", "n/a"],
+    ]
