@@ -111,18 +111,17 @@ every command reads: regenerate it into a fresh database, running
 the correct density on correct assignments and the incorrect density on
 incorrect ones (a candidate whose first-block InChIKey differs from the true
 structure's). Each is a 1D Gaussian KDE over CSI:FingerID score, per
-Ionization mode, with Scott's-rule bandwidth (ADR 0006). Ion mass is not a
-dimension: it is the same for every candidate of a Feature, so a mass term
-would only carry Feature-level "is the truth listed" odds, and it inflated the
-log likelihood ratio at high mass (up to 252.7 nats in positive-mode field
-data, where the incorrect density had almost no rows above 1200 Da). Rows come from the Features kept by the
-(true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
-truth ranked below Top-k. Instrument type does not split calibration, and
-there is no fallback KDE (ADR 0002). The incorrect density is fitted on a
-seeded uniform subsample of at most 20,000 incorrect rows per mode (ADR
-0004); the correct density is never subsampled. The seed and size are stored
-on the `kde_models` row, with the rows each mode used. If either mode has no correct or no incorrect
-assignments, `fit-kde` fails and names that mode.
+Ionization mode, with Scott's-rule bandwidth. Ion mass is not a dimension: it
+is the same for every candidate of a Feature, so a mass term would only carry
+Feature-level "is the truth listed" odds and inflate the log likelihood ratio
+at high mass (see ADR 0006 for the evidence). Rows come from the Features kept
+by the (true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
+truth ranked below Top-k. Instrument type does not split calibration, and there
+is no fallback KDE (ADR 0002). The incorrect density is fitted on a seeded
+uniform subsample of at most 20,000 incorrect rows per mode (ADR 0004); the
+correct density is never subsampled. The seed and size are stored on the
+`kde_models` row, with the rows each mode used. If either mode has no correct
+or no incorrect assignments, `fit-kde` fails and names that mode.
 
 The summary also compares, per Ionization mode, incorrect rows of Features
 whose truth is listed with those whose truth is unlisted: row count, CSI score

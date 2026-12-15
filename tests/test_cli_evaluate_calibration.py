@@ -248,6 +248,7 @@ def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_point
         likelihood_ratio=_method_report(),
         sirius=SiriusReport(top_1=0.5, top_5=1.0),
         truth_points=points,
+        mass_bands=(),
     )
 
     lines = format_report(report, seed=0).splitlines()

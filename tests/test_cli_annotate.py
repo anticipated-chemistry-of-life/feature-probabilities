@@ -531,7 +531,7 @@ def _artifact_missing_a_mode() -> dict[str, object]:
         "instrument-keyed",
     ],
 )
-def test_an_artifact_lacking_either_density_for_either_mode_fails_before_any_sirius_work(
+def test_an_incompatible_artifact_fails_before_any_sirius_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: Callable[[], object]
 ) -> None:
     mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])

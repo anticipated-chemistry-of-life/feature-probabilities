@@ -17,7 +17,7 @@ The globally deduplicated, skeleton-level chemical identity a structure candidat
 _Avoid_: structure candidate (that's the per-feature, scored occurrence; a Molecule is the shared, unscored identity)
 
 **Annotation**:
-One feature–structure-candidate pair: a structure candidate's CSI:FingerID score joined to its feature's ion mass. Ion mass lives on the feature (PySirius `AlignedFeature.ionMass`), not on the structure-candidate row, so producing an Annotation requires joining the two by feature id — the row unit consumed by calibration.
+One feature–structure-candidate pair: a structure candidate's CSI:FingerID score, together with its Feature's Ionization mode. Calibration consumes only the score and Ionization mode; ion mass is not a calibration dimension (ADR 0006).
 
 **Extract**:
 The physical sample (a species plus, e.g., organ) that one or more SIRIUS runs are acquired from. Purely biological/sample provenance — acquisition-specific detail (ionization mode, instrument type) lives on the SIRIUS run, not here.
