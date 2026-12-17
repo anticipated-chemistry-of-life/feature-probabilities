@@ -27,15 +27,20 @@ from scipy.stats import gaussian_kde
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
+    SLOT_NPC_PATHWAY,
     SOURCE_KIND_FIELD_MZML,
+    SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     CalibrationDensities,
+    CompoundClass,
     Extract,
     Feature,
     KdeModel,
+    Molecule,
     SiriusRun,
     Species,
     create_database,
@@ -44,7 +49,9 @@ from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
+
+    from sqlalchemy import Engine
 
 CONFIG_TOML = """
 db_path = "{db_path}"
@@ -116,19 +123,22 @@ def _write_mzml_dir(tmp_path: Path, names: list[str]) -> Path:
 
 
 def _aligned_feature(
-    feature_id: str, quality: DataQuality = DataQuality.GOOD
+    feature_id: str,
+    quality: DataQuality = DataQuality.GOOD,
+    *,
+    adduct: str = "[M+H]+",
 ) -> AlignedFeature:
     return AlignedFeature(
         aligned_feature_id=feature_id,
         external_feature_id=feature_id,
         ion_mass=151.0,
         charge=1,
-        detected_adducts=["[M+H]+"],
+        detected_adducts=[adduct],
         quality=quality,
     )
 
 
-def _candidate(inchikey: str) -> StructureCandidateFormula:
+def _candidate(inchikey: str, *, adduct: str = "[M+H]+") -> StructureCandidateFormula:
     return StructureCandidateFormula(
         inchi_key=inchikey,
         smiles="CCO",
@@ -137,15 +147,18 @@ def _candidate(inchikey: str) -> StructureCandidateFormula:
         tanimoto_similarity=0.9,
         mces_dist_to_top_hit=0.0,
         molecular_formula="C2H6O",
-        adduct="[M+H]+",
+        adduct=adduct,
         formula_id="fake-formula-1",
         xlog_p=0.5,
     )
 
 
-def _fake_sirius_for(inchikey: str = "AAAAAAAAAAAAAA") -> FakeSirius:
-    feature = _aligned_feature("fake-feature-1")
-    candidate = _candidate(inchikey)
+def _fake_sirius_for(
+    inchikey: str = "AAAAAAAAAAAAAA", *, adduct: str = "[M+H]+"
+) -> FakeSirius:
+    """A `FakeSirius` whose one Feature and candidate both carry `adduct`, as SIRIUS spells it."""
+    feature = _aligned_feature("fake-feature-1", adduct=adduct)
+    candidate = _candidate(inchikey, adduct=adduct)
     return FakeSirius(
         default_features=[feature],
         default_results=[
@@ -192,30 +205,36 @@ def _two_density(
     }
 
 
-def _seed_kde_artifact(db_path: Path, artifact_path: Path, kdes: object) -> int:
+def _insert_kde_model(engine: Engine, artifact_path: Path, kdes: object) -> int:
     """Pickle `kdes` to `artifact_path` and insert its `kde_models` row.
 
-    Creates `db_path` if it doesn't exist yet (mirroring `main`'s own
-    idempotent `create_database` call). Returns the new row's
-    `kde_model_id`.
+    Returns the new row's `kde_model_id`.
     """
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     with artifact_path.open("wb") as handle:
         pickle.dump(kdes, handle)
 
+    with Session(engine) as session:
+        kde_model = KdeModel(
+            artifact_path=str(artifact_path),
+            subsample_seed=0,
+            incorrect_subsample_size=20_000,
+            positive_incorrect_rows_used=4,
+            negative_incorrect_rows_used=4,
+        )
+        session.add(kde_model)
+        session.commit()
+        return kde_model.kde_model_id
+
+
+def _seed_kde_artifact(db_path: Path, artifact_path: Path, kdes: object) -> int:
+    """`_insert_kde_model` into `db_path`, which is created if it doesn't exist yet.
+
+    Mirrors `main`'s own idempotent `create_database` call.
+    """
     engine = create_database(str(db_path))
     try:
-        with Session(engine) as session:
-            kde_model = KdeModel(
-                artifact_path=str(artifact_path),
-                subsample_seed=0,
-                incorrect_subsample_size=20_000,
-                positive_incorrect_rows_used=4,
-                negative_incorrect_rows_used=4,
-            )
-            session.add(kde_model)
-            session.commit()
-            return kde_model.kde_model_id
+        return _insert_kde_model(engine, artifact_path, kdes)
     finally:
         engine.dispose()
 
@@ -572,6 +591,149 @@ def test_a_2d_artifact_named_by_kde_model_is_refused_with_a_rerun_fit_kde_messag
     assert fake.run_calls == []
 
 
+def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
+    """One ground truth Feature with every adduct column set, plus its dependent rows."""
+    with Session(engine) as session:
+        run = SiriusRun(
+            source_kind=SOURCE_KIND_GROUND_TRUTH_MSNLIB,
+            input_file_checksum="a" * 64,
+            analysis_params_checksum="c" * 64,
+            sirius_version="6.0.0",
+            pysirius_client_version="1.0.0",
+            ionization_mode="positive",
+            instrument_type="Orbitrap",
+            input_file_path="/groundtruth/chunk-0.mgf",
+        )
+        molecule = Molecule(
+            inchikey="BBBBBBBBBBBBBB", smiles="CCN", molecular_formula="C2H7N"
+        )
+        session.add_all([run, molecule])
+        session.flush()
+        feature = Feature(
+            run_id=run.run_id,
+            external_feature_id="gt-1",
+            ion_mass=46.065,
+            charge=1,
+            detected_adducts=["[M+H]+", "[M+NH4]+"],
+            true_inchikey="BBBBBBBBBBBBBB",
+            true_adduct="[M+NH4]+",
+        )
+        session.add(feature)
+        session.flush()
+        annotation = Annotation(
+            feature_id=feature.feature_id,
+            molecule_id=molecule.molecule_id,
+            rank=1,
+            csi_score=-50.0,
+            tanimoto_similarity=0.8,
+            xlogp=0.1,
+            adduct="[M+H-H2O]+",
+            formula_id="gt-formula-1",
+        )
+        session.add_all(
+            [
+                annotation,
+                CompoundClass(
+                    feature_id=feature.feature_id,
+                    formula_id="gt-formula-1",
+                    slot=SLOT_NPC_PATHWAY,
+                    name="Alkaloids",
+                ),
+            ]
+        )
+        session.flush()
+        session.add(
+            CalibrationDensities(
+                annotation_id=annotation.annotation_id,
+                kde_model_id=kde_model_id,
+                log_correct_density=-3.5,
+                log_incorrect_density=-7.25,
+            )
+        )
+        session.commit()
+
+
+def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    database_with_adducts: Callable[[Path, Sequence[str]], Engine],
+) -> None:
+    new_adduct = "[2M-H]-"
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    fake = _fake_sirius_for(adduct="[2M - H]-")
+    _patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    older = database_with_adducts(
+        db_path, [adduct for adduct in ADDUCTS if adduct != new_adduct]
+    )
+    fitted = _fitted(_KDE_POINTS)
+    kde_model_id = _insert_kde_model(
+        older, tmp_path / "kde.pkl", _two_density(fitted, fitted)
+    )
+    _seed_ground_truth_graph(older, kde_model_id)
+
+    result = _invoke(config_path, mzml_dir, csv_path)
+
+    assert result.exit_code == 0, result.output
+    with _open_db(db_path) as session:
+        stored = session.scalars(
+            select(Feature).where(Feature.true_inchikey.is_not(None))
+        ).one()
+        assert stored.detected_adducts == ["[M+H]+", "[M+NH4]+"]
+        assert stored.true_adduct == "[M+NH4]+"
+        [annotation] = session.scalars(
+            select(Annotation).where(Annotation.feature_id == stored.feature_id)
+        ).all()
+        assert annotation.adduct == "[M+H-H2O]+"
+        [compound_class] = session.scalars(
+            select(CompoundClass).where(CompoundClass.feature_id == stored.feature_id)
+        ).all()
+        assert compound_class.name == "Alkaloids"
+        densities = session.get(
+            CalibrationDensities, (annotation.annotation_id, kde_model_id)
+        )
+        assert densities is not None
+        assert (densities.log_correct_density, densities.log_incorrect_density) == (
+            -3.5,
+            -7.25,
+        )
+
+        new_feature = session.scalars(
+            select(Feature).where(Feature.true_inchikey.is_(None))
+        ).one()
+        assert new_feature.detected_adducts == [new_adduct]
+        new_annotation = session.scalars(
+            select(Annotation).where(Annotation.feature_id == new_feature.feature_id)
+        ).one()
+        assert new_annotation.adduct == new_adduct
+
+
+def test_a_database_holding_an_unknown_adduct_is_refused_before_any_sirius_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    database_with_adducts: Callable[[Path, Sequence[str]], Engine],
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    fake = _fake_sirius_for()
+    _patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    newer = database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+"])
+    fitted = _fitted(_KDE_POINTS)
+    _insert_kde_model(newer, tmp_path / "kde.pkl", _two_density(fitted, fitted))
+
+    result = _invoke(config_path, mzml_dir, csv_path)
+
+    assert result.exit_code != 0
+    assert "[M+Future]+" in result.output
+    assert fake.create_project_calls == []
+    assert fake.import_spectra_calls == []
+    assert fake.run_calls == []
+
+
 def test_full_run_populates_expected_rows_through_the_fake_wrapper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -612,6 +774,25 @@ def test_full_run_populates_expected_rows_through_the_fake_wrapper(
             CalibrationDensities, (annotation.annotation_id, kde_model_id)
         )
         assert densities is not None
+
+
+def test_a_detected_dimer_adduct_in_sirius_spelling_is_stored_as_its_enum_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    fake = _fake_sirius_for(adduct="[2M - H]-")
+    _patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+
+    result = _invoke(config_path, mzml_dir, csv_path)
+
+    assert result.exit_code == 0, result.output
+    with _open_db(db_path) as session:
+        feature = session.scalars(select(Feature)).one()
+        assert feature.detected_adducts == ["[2M-H]-"]
 
 
 def test_second_run_with_unchanged_inputs_makes_zero_wrapper_calls(

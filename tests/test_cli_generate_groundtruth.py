@@ -27,6 +27,7 @@ from PySirius import AlignedFeature, StructureCandidateFormula
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_generate_groundtruth import main
 from feature_probabilities.schema import (
     Annotation,
@@ -38,7 +39,9 @@ from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator, Sequence
+
+    from sqlalchemy import Engine
 
 CONFIG_TOML = """
 db_path = "{db_path}"
@@ -906,6 +909,26 @@ def test_sirius_version_mismatch_fails_fast_with_nonzero_exit(
 
     assert result.exit_code != 0
     assert "9.9.9" in result.output
+    assert fake.import_spectra_calls == []
+    assert fake.run_calls == []
+
+
+def test_a_database_holding_an_unknown_adduct_is_refused_before_any_sirius_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    database_with_adducts: Callable[[Path, Sequence[str]], Engine],
+) -> None:
+    fake = _ContentRecordingFakeSirius()
+    _patch_seams(monkeypatch, parquet_path=_both_modes_parquet(tmp_path), fake=fake)
+    db_path = tmp_path / "db.duckdb"
+    database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+"])
+
+    result = CliRunner().invoke(
+        main, ["--config", str(_write_config(tmp_path, db_path))]
+    )
+
+    assert result.exit_code != 0
+    assert "[M+Future]+" in result.output
     assert fake.import_spectra_calls == []
     assert fake.run_calls == []
 

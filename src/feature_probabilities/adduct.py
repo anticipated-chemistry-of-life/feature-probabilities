@@ -14,10 +14,11 @@ from __future__ import annotations
 #: Spelling with whitespace removed (`_normalize`) -> enum value, matched
 #: exactly. Covers `[sirius.analysis_params]` `detectable_adducts` ∪
 #: `fallback_adducts`, the MSnLib adducts the Ground truth set keeps, the
-#: unknown adducts and `[M+O+H]+`, which SIRIUS assigns although it is in
-#: neither config list. MSnLib's `[M]+`, `[M-H2O]+` and `[M]-` are absent:
-#: their spectra are dropped before SIRIUS (ADR 0002). Adding a value means
-#: rewriting every column of the type or regenerating the database.
+#: unknown adducts and the adducts SIRIUS detects although neither config list
+#: has them (`[M+O+H]+`, `[2M-H]-`). MSnLib's `[M]+`, `[M-H2O]+` and `[M]-` are absent:
+#: their spectra are dropped before SIRIUS (ADR 0002). A value added here
+#: widens an existing database's enum in place the next time it is opened
+#: (`schema.create_database`).
 _ADDUCT_BY_NORMALIZED_SPELLING: dict[str, str] = {
     # Equal to MSnLib's label up to whitespace.
     "[M+H]+": "[M+H]+",
@@ -49,6 +50,7 @@ _ADDUCT_BY_NORMALIZED_SPELLING: dict[str, str] = {
     "[M-H+Na-H]-": "[M-H+Na-H]-",
     "[M+C2H4O2-H]-": "[M+C2H4O2-H]-",
     "[2M+H]-": "[2M+H]-",
+    "[2M-H]-": "[2M-H]-",
     "[M-H2O-H]-": "[M-H2O-H]-",
     "[M-H3N-H]-": "[M-H3N-H]-",
     "[M+Br]-": "[M+Br]-",
@@ -73,8 +75,9 @@ class UnknownAdductError(Exception):
                 f"Unknown adduct {spelling!r}: no value of the `adduct` enum is "
                 f"known for its whitespace-free spelling {_normalize(spelling)!r}. "
                 "Add that spelling to "
-                "feature_probabilities.adduct._ADDUCT_BY_NORMALIZED_SPELLING, then "
-                "regenerate the database (ADR 0005)."
+                "feature_probabilities.adduct._ADDUCT_BY_NORMALIZED_SPELLING; "
+                "reopening the database then widens its `adduct` enum in place "
+                "(ADR 0005)."
             )
         super().__init__(message)
         self.spelling = spelling

@@ -122,6 +122,7 @@ from feature_probabilities.schema import (
     KdeModel,
     Molecule,
     SiriusRun,
+    UnknownStoredAdductError,
     create_database,
 )
 from feature_probabilities.sirius import (
@@ -201,6 +202,7 @@ _CLICK_EXCEPTION_ERRORS = (
     SiriusStartupError,
     SiriusVersionMismatchError,
     SiriusVersionUnavailableError,
+    UnknownStoredAdductError,
 )
 
 

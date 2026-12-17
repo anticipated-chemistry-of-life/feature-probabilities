@@ -32,6 +32,37 @@ Set them either by:
 
 Variables already exported in your shell take precedence over `.env` values.
 
+## Real-SIRIUS tests
+
+Every test but those marked `real_sirius` uses `FakeSirius`, so plain
+`uv run pytest` needs no SIRIUS and deselects the marked ones. To run them
+locally, before pushing:
+
+1. Put `SIRIUS_USER`, `SIRIUS_PW` and (unless `sirius` is on your `PATH`)
+   `SIRIUS_EXE` in `.env`, as described above.
+2. Make sure no SIRIUS instance is running. SIRIUS allows one per user, and
+   the tests would attach to it and shut it down, so with a healthy running
+   instance they skip rather than touch it.
+3. Select the marker: `uv run pytest -m real_sirius`.
+
+With the marker selected, a missing SIRIUS executable or missing
+`SIRIUS_USER`/`SIRIUS_PW` fails the tests, naming what is missing, instead of
+skipping them.
+
+### CI
+
+The required `sirius` check (`.github/workflows/check.yml`) runs
+`pytest -m real_sirius` against the SIRIUS version in `config.toml`
+(`required_sirius_version`), downloaded from the SIRIUS GitHub release,
+checksum-verified and cached per version. It needs the repository secrets
+`SIRIUS_USER` and `SIRIUS_PW` (the same account login as above). On fork PRs
+the secrets are unavailable: the job then skips its steps with a notice and
+still passes. A same-repo PR without the secrets (Dependabot PRs, for
+instance, get only Dependabot's secrets) fails the job, by design, so CI
+never reports green without having run the tests. For fork PRs, run the real-SIRIUS tests locally as described above. Runs
+queue on one `sirius` concurrency group, since one account login may run
+SIRIUS at a time.
+
 ## Stalled SIRIUS jobs
 
 SIRIUS 6.5.4 can deadlock its job pool on lipid-heavy input, leaving a job
@@ -54,6 +85,27 @@ stored before then is a cache miss and is never reused without that data.
 An existing database is not migrated when the version number changes:
 regenerate it into a fresh database, running `generate-groundtruth`, then
 `fit-kde`, then `annotate`.
+
+## Adduct enum
+
+Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
+a version of the code adds a value, `generate-groundtruth`, `fit-kde` and
+`annotate` widen an existing database's enum in place the next time they
+open it, keeping every stored run, and there is nothing to regenerate or
+rerun. A database holding an adduct value the code doesn't know was written
+by a newer version: those commands refuse it, naming the value, before any
+SIRIUS work.
+
+Widening rewrites every table that holds an adduct (and those referencing
+them), so the database file grows (on the production database, 3.6 GB to
+5.6 GB, about 90 s) and DuckDB does not hand the freed blocks back. To
+reclaim the space, copy the database into a new file and use that one:
+
+```sql
+ATTACH 'database.duckdb' AS old (READ_ONLY);
+ATTACH 'compacted.duckdb' AS new;
+COPY FROM DATABASE old TO new;
+```
 
 ## Ground truth
 

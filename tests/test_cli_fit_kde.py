@@ -19,6 +19,7 @@ from sqlalchemy import insert as sa_insert
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.calibrate import load_kdes
 from feature_probabilities.cli_fit_kde import main
 from feature_probabilities.schema import (
@@ -33,7 +34,9 @@ from feature_probabilities.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from sqlalchemy import Engine
 
 CONFIG_TOML = """
 db_path = "{db_path}"
@@ -414,6 +417,20 @@ def test_exactly_one_kde_models_row_is_inserted_pointing_at_the_pickle(
         assert len(rows) == 1
         assert rows[0].artifact_path == str(output_path)
     engine.dispose()
+
+
+def test_a_database_holding_an_unknown_adduct_is_refused_naming_it(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], Engine],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path, tmp_path / "model.pkl")
+    database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+"])
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code != 0
+    assert "[M+Future]+" in result.output
 
 
 def test_zero_ground_truth_rows_exits_nonzero_and_tells_operator_to_run_groundtruth(
