@@ -90,6 +90,7 @@ from feature_probabilities.run_cache import (
 )
 from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
+    UnknownStoredAdductError,
     create_database,
 )
 from feature_probabilities.sirius import (
@@ -121,6 +122,7 @@ _CLICK_EXCEPTION_ERRORS = (
     SiriusStartupError,
     SiriusVersionMismatchError,
     SiriusVersionUnavailableError,
+    UnknownStoredAdductError,
 )
 
 

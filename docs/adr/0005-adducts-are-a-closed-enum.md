@@ -11,5 +11,6 @@ The values are the config's detectable and fallback adducts, the MSnLib adducts 
 
 ## Consequences
 
-- DuckDB has no `ALTER TYPE … ADD VALUE`. A new value means rewriting every column of that type, or regenerating the database.
-- An unforeseen adduct from a new SIRIUS version, or from a new MSnLib revision, stops `generate-groundtruth` or `annotate` until a value is added.
+- DuckDB has no `ALTER TYPE … ADD VALUE`, and it refuses to change a column of a table that other tables' foreign keys reference. So when `generate-groundtruth`, `fit-kde` or `annotate` opens an existing database whose `adduct` type holds a strict subset of the current values, it rebuilds the tables that hold adducts, and the tables referencing them, under the widened type. The rows are parked as text, the tables and the type are re-created from the schema, and the rows go back in, all in one transaction. Every stored value is kept and the type keeps the name `adduct`. A new value needs neither a regenerated database nor a SIRIUS rerun. A database that already holds exactly the current values is left alone.
+- A database whose `adduct` type holds a value the code doesn't know was written by newer code. It is refused, naming the value, before any SIRIUS call, and the CLIs report it as an error. `evaluate-calibration` opens the database read-only and neither widens nor refuses it.
+- An unforeseen adduct from a new SIRIUS version, or from a new MSnLib revision, stops `generate-groundtruth` or `annotate` until a value is added. Reopening a database after that widens it.

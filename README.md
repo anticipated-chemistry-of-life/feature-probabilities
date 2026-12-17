@@ -55,6 +55,16 @@ An existing database is not migrated when the version number changes:
 regenerate it into a fresh database, running `generate-groundtruth`, then
 `fit-kde`, then `annotate`.
 
+## Adduct enum
+
+Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
+a version of the code adds a value, `generate-groundtruth`, `fit-kde` and
+`annotate` widen an existing database's enum in place the next time they
+open it, keeping every stored run, and there is nothing to regenerate or
+rerun. A database holding an adduct value the code doesn't know was written
+by a newer version: those commands refuse it, naming the value, before any
+SIRIUS work.
+
 ## Ground truth
 
 `generate-groundtruth` builds the Ground truth set from MSnLib

@@ -16,8 +16,9 @@ from __future__ import annotations
 #: `fallback_adducts`, the MSnLib adducts the Ground truth set keeps, the
 #: unknown adducts and `[M+O+H]+`, which SIRIUS assigns although it is in
 #: neither config list. MSnLib's `[M]+`, `[M-H2O]+` and `[M]-` are absent:
-#: their spectra are dropped before SIRIUS (ADR 0002). Adding a value means
-#: rewriting every column of the type or regenerating the database.
+#: their spectra are dropped before SIRIUS (ADR 0002). A value added here
+#: widens an existing database's enum in place the next time it is opened
+#: (`schema.create_database`).
 _ADDUCT_BY_NORMALIZED_SPELLING: dict[str, str] = {
     # Equal to MSnLib's label up to whitespace.
     "[M+H]+": "[M+H]+",
@@ -73,8 +74,9 @@ class UnknownAdductError(Exception):
                 f"Unknown adduct {spelling!r}: no value of the `adduct` enum is "
                 f"known for its whitespace-free spelling {_normalize(spelling)!r}. "
                 "Add that spelling to "
-                "feature_probabilities.adduct._ADDUCT_BY_NORMALIZED_SPELLING, then "
-                "regenerate the database (ADR 0005)."
+                "feature_probabilities.adduct._ADDUCT_BY_NORMALIZED_SPELLING; "
+                "reopening the database then widens its `adduct` enum in place "
+                "(ADR 0005)."
             )
         super().__init__(message)
         self.spelling = spelling
