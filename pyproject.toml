@@ -48,6 +48,10 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not real_sirius'"
+markers = [
+    "real_sirius: drives a real, licensed local SIRIUS instance; deselected by default, run with `-m real_sirius`",
+]
 
 [tool.uv.sources]
 pysirius = { git = "https://github.com/sirius-ms/sirius-client-openAPI.git", subdirectory = "client-api_python/generated" }
