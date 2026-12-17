@@ -50,6 +50,7 @@ _ADDUCT_BY_NORMALIZED_SPELLING: dict[str, str] = {
     "[M-H+Na-H]-": "[M-H+Na-H]-",
     "[M+C2H4O2-H]-": "[M+C2H4O2-H]-",
     "[2M+H]-": "[2M+H]-",
+    "[2M-H]-": "[2M-H]-",
     "[M-H2O-H]-": "[M-H2O-H]-",
     "[M-H3N-H]-": "[M-H3N-H]-",
     "[M+Br]-": "[M+Br]-",
