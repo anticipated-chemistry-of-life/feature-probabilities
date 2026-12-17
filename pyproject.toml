@@ -39,6 +39,7 @@ dev = [
     "httpx>=0.28.1",
     "ipykernel>=7.3.0",
     "pytest>=8.4.2",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.15.7",
 ]
 
@@ -48,7 +49,7 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not real_sirius'"
+addopts = "-m 'not real_sirius' -n auto --dist loadgroup --durations=10"
 markers = [
     "real_sirius: drives a real, licensed local SIRIUS instance; deselected by default, run with `-m real_sirius`",
 ]

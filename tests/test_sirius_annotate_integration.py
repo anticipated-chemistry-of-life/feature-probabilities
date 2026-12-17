@@ -44,7 +44,23 @@ pytestmark = pytest.mark.real_sirius
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECKED_IN_CONFIG = REPO_ROOT / "config.toml"
-SMOKE_TEST_DIR = REPO_ROOT / "data" / "smoke_test"
+
+#: Provenance of the positive-mode fixture: the smoke-test file
+#: `data/smoke_test/20240307_EB_dbgi_001195_01_01.mzML` (positive, QExactive
+#: Plus, Geranium sibiricum, 46.4 MB) cut to retention times 60-120 s. That is
+#: 465 spectra (104 MS1 + 361 MS2) copied unchanged, with their original
+#: `index` attributes and ids; only the `spectrumList` count was rewritten, and
+#: the `indexedmzML` wrapper, offset index and chromatograms were dropped. It
+#: is cut the same way as the negative fixture below (same regeneration
+#: recipe, window 60-120 s); the metadata row is the smoke-test row with only
+#: `file_size_bytes` changed to the trimmed size. The full file stays in
+#: `data/smoke_test/` for `--smoke-test`.
+POSITIVE_FIXTURE_ZIP = (
+    REPO_ROOT / "tests" / "fixtures" / "positive_geranium_trimmed.zip"
+)
+POSITIVE_FIXTURE_METADATA = (
+    REPO_ROOT / "tests" / "fixtures" / "positive_geranium_trimmed_metadata.tsv"
+)
 
 #: Provenance of the negative-mode fixture: the Rosaceae file
 #: `202404101527_EB_dbgi_002468_01_01.mzML` (negative, LC-MS QExactive Plus,
@@ -169,11 +185,15 @@ def annotate_and_check(
     return detected
 
 
-def test_the_positive_smoke_test_mzml_annotates_end_to_end(tmp_path: Path) -> None:
+def test_a_trimmed_positive_mzml_annotates_end_to_end(tmp_path: Path) -> None:
+    mzml_dir = tmp_path / "mzml"
+    with zipfile.ZipFile(POSITIVE_FIXTURE_ZIP) as archive:
+        archive.extractall(mzml_dir)
+
     annotate_and_check(
         tmp_path,
-        SMOKE_TEST_DIR,
-        SMOKE_TEST_DIR / "metadata.tsv",
+        mzml_dir,
+        POSITIVE_FIXTURE_METADATA,
         ionization_mode="positive",
         instrument_type="Orbitrap",
     )
