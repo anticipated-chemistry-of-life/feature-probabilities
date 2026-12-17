@@ -14,8 +14,8 @@ from __future__ import annotations
 #: Spelling with whitespace removed (`_normalize`) -> enum value, matched
 #: exactly. Covers `[sirius.analysis_params]` `detectable_adducts` ∪
 #: `fallback_adducts`, the MSnLib adducts the Ground truth set keeps, the
-#: unknown adducts and `[M+O+H]+`, which SIRIUS assigns although it is in
-#: neither config list. MSnLib's `[M]+`, `[M-H2O]+` and `[M]-` are absent:
+#: unknown adducts and the adducts SIRIUS detects although neither config list
+#: has them (`[M+O+H]+`, `[2M-H]-`). MSnLib's `[M]+`, `[M-H2O]+` and `[M]-` are absent:
 #: their spectra are dropped before SIRIUS (ADR 0002). A value added here
 #: widens an existing database's enum in place the next time it is opened
 #: (`schema.create_database`).

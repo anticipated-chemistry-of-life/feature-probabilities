@@ -221,6 +221,26 @@ def _all_rows(engine: sa.Engine) -> dict[str, list[sa.Row[tuple[object, ...]]]]:
         }
 
 
+def test_widening_a_database_that_predates_a_model_table_adds_the_table(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    older = database_with_adducts(
+        db_path, [adduct for adduct in ADDUCTS if adduct != "[M+Na]+"]
+    )
+    with Session(older) as session:
+        _insert_full_graph(session)
+    stored = _all_rows(older)
+    CompoundClass.__table__.drop(older)
+    older.dispose()
+
+    engine = create_database(db_path)
+
+    assert _all_rows(engine) == {**stored, CompoundClass.__tablename__: []}
+    engine.dispose()
+
+
 def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_row(
     tmp_path: Path,
     database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],

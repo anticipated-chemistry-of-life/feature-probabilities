@@ -393,13 +393,24 @@ def _holds_adduct(column_type: sa.types.TypeEngine[object]) -> bool:
     return isinstance(value_type, sa.Enum) and value_type.name == ADDUCT_TYPE.name
 
 
-def _tables_to_rebuild() -> list[sa.Table]:
-    """Every table with an adduct column, and every table that references one of those.
+def _list_suffix(column: sa.Column[object]) -> str:
+    """`[]` for a list column, else nothing: the suffix of its SQL type name."""
+    return "[]" if isinstance(column.type, sa.ARRAY) else ""
+
+
+def _tables_to_rebuild(connection: sa.Connection) -> list[sa.Table]:
+    """Every existing table with an adduct column, and every one that references one of those.
 
     DuckDB can't change a column of a table another table's foreign key
     references, so those tables are rebuilt with it. Parents come first.
+    Tables the database file predates are left to `create_all`.
     """
-    tables = Base.metadata.sorted_tables
+    inspector = sa.inspect(connection)
+    tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if inspector.has_table(table.name)
+    ]
     rebuilt = {
         table
         for table in tables
@@ -424,15 +435,14 @@ def _rebuild_with_current_adducts(connection: sa.Connection) -> None:
     rows go back in. Sequences are separate objects and keep their position.
     """
     quote = connection.dialect.identifier_preparer.quote
-    tables = _tables_to_rebuild()
+    tables = _tables_to_rebuild(connection)
 
     def parked(table: sa.Table) -> str:
         return quote(f"{table.name}__widening")
 
     for table in tables:
         columns = ", ".join(
-            f"CAST({quote(column.name)} AS "
-            f"{'VARCHAR[]' if isinstance(column.type, sa.ARRAY) else 'VARCHAR'}) "
+            f"CAST({quote(column.name)} AS VARCHAR{_list_suffix(column)}) "
             f"AS {quote(column.name)}"
             if _holds_adduct(column.type)
             else quote(column.name)
@@ -449,7 +459,7 @@ def _rebuild_with_current_adducts(connection: sa.Connection) -> None:
     for table in tables:
         restored = ", ".join(
             f"CAST({quote(column.name)} AS "
-            f"{quote(ADDUCT_TYPE.name)}{'[]' if isinstance(column.type, sa.ARRAY) else ''})"
+            f"{quote(ADDUCT_TYPE.name)}{_list_suffix(column)})"
             if _holds_adduct(column.type)
             else quote(column.name)
             for column in table.columns
