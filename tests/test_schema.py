@@ -8,25 +8,33 @@ fast enough that mocking it would only hide bugs in the actual schema.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
+from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.schema import (
+    SLOT_NPC_PATHWAY,
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Base,
     CalibrationDensities,
+    CompoundClass,
     Extract,
     Feature,
     KdeModel,
     Molecule,
     SiriusRun,
     Species,
+    UnknownStoredAdductError,
     create_database,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 EXPECTED_TABLE_NAMES = {
     "species",
@@ -200,6 +208,84 @@ def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
     assert column_types["features.true_adduct"].endswith(")")
     assert {"[M+H]+", "[M+FA]-", "[M+NH4]+", "[M+?]+", "[M+O+H]+"} <= set(labels)
     assert "[M + CH2O2 - H]-" not in labels
+
+
+def _all_rows(engine: sa.Engine) -> dict[str, list[sa.Row[tuple[object, ...]]]]:
+    """Every row of every table, by table name, in primary-key order."""
+    with engine.connect() as connection:
+        return {
+            table.name: connection.execute(
+                sa.select(table).order_by(*table.primary_key.columns)
+            ).all()
+            for table in Base.metadata.sorted_tables
+        }
+
+
+def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_row(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+) -> None:
+    new_adduct = "[M+Na]+"
+    db_path = tmp_path / "database.duckdb"
+    older = database_with_adducts(
+        db_path, [adduct for adduct in ADDUCTS if adduct != new_adduct]
+    )
+    with Session(older) as session:
+        ids = _insert_full_graph(session)
+        session.add(
+            CompoundClass(
+                feature_id=ids["feature_id"],
+                formula_id="formula-1",
+                slot=SLOT_NPC_PATHWAY,
+                name="Alkaloids",
+            )
+        )
+        session.commit()
+    stored = _all_rows(older)
+    older.dispose()
+
+    engine = create_database(db_path)
+
+    assert _all_rows(engine) == stored
+    with Session(engine) as session:
+        feature = Feature(
+            run_id=ids["run_id"],
+            external_feature_id="feature-2",
+            ion_mass=323.1,
+            charge=1,
+            detected_adducts=[new_adduct],
+            true_adduct=new_adduct,
+        )
+        session.add(feature)
+        session.flush()
+        session.add(
+            Annotation(
+                feature_id=feature.feature_id,
+                molecule_id=ids["molecule_id"],
+                rank=1,
+                csi_score=0.7,
+                tanimoto_similarity=0.6,
+                xlogp=1.2,
+                adduct=new_adduct,
+                formula_id="formula-2",
+            )
+        )
+        session.commit()
+    engine.dispose()
+
+
+def test_opening_a_database_holding_unknown_adducts_is_refused_naming_each(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+", "[2M+Future]+"])
+
+    with pytest.raises(UnknownStoredAdductError) as refused:
+        create_database(db_path)
+
+    assert "[M+Future]+" in str(refused.value)
+    assert "[2M+Future]+" in str(refused.value)
 
 
 def test_inserting_one_valid_row_per_table_succeeds() -> None:

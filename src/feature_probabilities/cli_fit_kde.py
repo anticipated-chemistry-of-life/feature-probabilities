@@ -58,6 +58,7 @@ from feature_probabilities.schema import (
     KdeModel,
     Molecule,
     SiriusRun,
+    UnknownStoredAdductError,
     create_database,
 )
 
@@ -72,6 +73,7 @@ _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
     EmptyStratumError,
     NoGroundTruthDataError,
+    UnknownStoredAdductError,
 )
 
 

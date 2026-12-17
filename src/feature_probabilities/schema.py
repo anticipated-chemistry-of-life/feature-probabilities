@@ -33,12 +33,16 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 from sqlalchemy import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from feature_probabilities.adduct import ADDUCTS
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 #: Closed set of `sirius_runs.source_kind` values, per the DuckDB schema
 #: decision: a ground-truth run (no `extract_id`) or a field run (has one).
@@ -54,6 +58,24 @@ INCHIKEY_FIRST_BLOCK_LENGTH = 14
 #: The closed DuckDB `ENUM` type every stored adduct uses (ADR 0005); its
 #: values come from `adduct.ADDUCTS`.
 ADDUCT_TYPE = sa.Enum(*ADDUCTS, name="adduct")
+
+
+class UnknownStoredAdductError(Exception):
+    """Raised when a database's `adduct` enum holds a value this code doesn't know.
+
+    The database was written by newer code: opening it with this code would
+    mean storing and reading adducts this code can't map (ADR 0005).
+    """
+
+    def __init__(self, values: Sequence[str]) -> None:
+        self.values = tuple(values)
+        names = ", ".join(repr(value) for value in self.values)
+        super().__init__(
+            f"The database's `adduct` enum holds {names}, which this version "
+            "of feature_probabilities does not know: the database was written "
+            "by a newer version. Update the code, don't open the database "
+            "with this version (ADR 0005)."
+        )
 
 
 class Base(DeclarativeBase):
@@ -326,11 +348,18 @@ def create_database(db_path: str | Path) -> Engine:
 
     Idempotent and non-destructive: safe to call on every CLI startup to
     guarantee the schema exists before writing. Existing tables and their
-    data are left untouched; only missing tables are created. Pass the
-    literal string ``":memory:"`` for an in-memory database (used in tests).
+    data are left untouched; only missing tables are created. The one
+    exception is an existing database whose ``adduct`` enum holds a strict
+    subset of ``adduct.ADDUCTS``: it is widened in place first, keeping every
+    stored row (ADR 0005). Pass the literal string ``":memory:"`` for an
+    in-memory database (used in tests).
 
     Returns the :class:`~sqlalchemy.Engine` bound to the database, ready for
     callers to open sessions/connections against.
+
+    Raises:
+        UnknownStoredAdductError: the database's ``adduct`` enum holds a value
+            not in ``adduct.ADDUCTS``; the database is left as it was.
     """
     if str(db_path) == ":memory:":
         engine = sa.create_engine("duckdb:///:memory:")
@@ -338,5 +367,116 @@ def create_database(db_path: str | Path) -> Engine:
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         engine = sa.create_engine(f"duckdb:///{path}")
+    try:
+        _widen_adduct_enum(engine)
+    except BaseException:
+        engine.dispose()
+        raise
     Base.metadata.create_all(engine)
     return engine
+
+
+def _stored_adducts(connection: sa.Connection) -> list[str] | None:
+    """The values of the database's `adduct` enum type, or None when it has none."""
+    return connection.exec_driver_sql(
+        "SELECT labels FROM duckdb_types() "
+        "WHERE type_name = 'adduct' AND database_name = current_database() "
+        "AND schema_name = current_schema()"
+    ).scalar()
+
+
+def _holds_adduct(column_type: sa.types.TypeEngine[object]) -> bool:
+    """Whether a column of this type stores `adduct` enum values, singly or as a list."""
+    value_type = (
+        column_type.item_type if isinstance(column_type, sa.ARRAY) else column_type
+    )
+    return isinstance(value_type, sa.Enum) and value_type.name == ADDUCT_TYPE.name
+
+
+def _tables_to_rebuild() -> list[sa.Table]:
+    """Every table with an adduct column, and every table that references one of those.
+
+    DuckDB can't change a column of a table another table's foreign key
+    references, so those tables are rebuilt with it. Parents come first.
+    """
+    tables = Base.metadata.sorted_tables
+    rebuilt = {
+        table
+        for table in tables
+        if any(_holds_adduct(column.type) for column in table.columns)
+    }
+    # `sorted_tables` lists parents first, so one pass reaches every descendant.
+    for table in tables:
+        if any(
+            foreign_key.column.table in rebuilt for foreign_key in table.foreign_keys
+        ):
+            rebuilt.add(table)
+    return [table for table in tables if table in rebuilt]
+
+
+def _rebuild_with_current_adducts(connection: sa.Connection) -> None:
+    """Re-create every adduct-dependent table under a widened `adduct` type, keeping its rows.
+
+    DuckDB has no `ALTER TYPE ... ADD VALUE`, and `ALTER TABLE ... SET DATA
+    TYPE` refuses a table other tables reference. So the rows of the affected
+    tables are parked in temporary tables as text, the tables and the type are
+    dropped, `create_all` re-creates both from the current models, and the
+    rows go back in. Sequences are separate objects and keep their position.
+    """
+    quote = connection.dialect.identifier_preparer.quote
+    tables = _tables_to_rebuild()
+
+    def parked(table: sa.Table) -> str:
+        return quote(f"{table.name}__widening")
+
+    for table in tables:
+        columns = ", ".join(
+            f"CAST({quote(column.name)} AS "
+            f"{'VARCHAR[]' if isinstance(column.type, sa.ARRAY) else 'VARCHAR'}) "
+            f"AS {quote(column.name)}"
+            if _holds_adduct(column.type)
+            else quote(column.name)
+            for column in table.columns
+        )
+        connection.exec_driver_sql(
+            f"CREATE TEMP TABLE {parked(table)} AS "
+            f"SELECT {columns} FROM {quote(table.name)}"
+        )
+    for table in reversed(tables):
+        connection.execute(sa.schema.DropTable(table))
+    connection.exec_driver_sql(f"DROP TYPE {quote(ADDUCT_TYPE.name)}")
+    Base.metadata.create_all(connection, tables=tables)
+    for table in tables:
+        restored = ", ".join(
+            f"CAST({quote(column.name)} AS "
+            f"{quote(ADDUCT_TYPE.name)}{'[]' if isinstance(column.type, sa.ARRAY) else ''})"
+            if _holds_adduct(column.type)
+            else quote(column.name)
+            for column in table.columns
+        )
+        names = ", ".join(quote(column.name) for column in table.columns)
+        connection.exec_driver_sql(
+            f"INSERT INTO {quote(table.name)} ({names}) "
+            f"SELECT {restored} FROM {parked(table)}"
+        )
+        connection.exec_driver_sql(f"DROP TABLE {parked(table)}")
+
+
+def _widen_adduct_enum(engine: Engine) -> None:
+    """Bring an existing database's `adduct` enum up to `ADDUCTS`, keeping its rows.
+
+    Does nothing when the database has no `adduct` type yet or holds exactly
+    `ADDUCTS`; the whole conversion is one transaction.
+
+    Raises:
+        UnknownStoredAdductError: the stored enum holds a value not in `ADDUCTS`.
+    """
+    with engine.begin() as connection:
+        stored = _stored_adducts(connection)
+        if stored is None:
+            return
+        unknown = [value for value in stored if value not in ADDUCTS]
+        if unknown:
+            raise UnknownStoredAdductError(unknown)
+        if set(stored) != set(ADDUCTS):
+            _rebuild_with_current_adducts(connection)
