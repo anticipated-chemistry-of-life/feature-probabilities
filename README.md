@@ -57,7 +57,8 @@ The required `sirius` check (`.github/workflows/check.yml`) runs
 checksum-verified and cached per version. It needs the repository secrets
 `SIRIUS_USER` and `SIRIUS_PW` (the same account login as above). On fork PRs
 the secrets are unavailable: the job then skips its steps with a notice and
-still passes, so run the real-SIRIUS tests locally as described above. Runs
+still passes (only for fork PRs; with the secrets missing anywhere else the
+tests fail), so run the real-SIRIUS tests locally as described above. Runs
 queue on one `sirius` concurrency group, since one account login may run
 SIRIUS at a time.
 
