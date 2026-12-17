@@ -49,6 +49,19 @@ With the marker selected, a missing SIRIUS executable or missing
 `SIRIUS_USER`/`SIRIUS_PW` fails the tests, naming what is missing, instead of
 skipping them.
 
+### CI
+
+The required `sirius` check (`.github/workflows/check.yml`) runs
+`pytest -m real_sirius` against the SIRIUS version in `config.toml`
+(`required_sirius_version`), downloaded from the SIRIUS GitHub release,
+checksum-verified and cached per version. It needs the repository secrets
+`SIRIUS_USER` and `SIRIUS_PW` (the same account login as above). On fork PRs
+the secrets are unavailable: the job then skips its steps with a notice and
+still passes (only for fork PRs; with the secrets missing anywhere else the
+tests fail), so run the real-SIRIUS tests locally as described above. Runs
+queue on one `sirius` concurrency group, since one account login may run
+SIRIUS at a time.
+
 ## Stalled SIRIUS jobs
 
 SIRIUS 6.5.4 can deadlock its job pool on lipid-heavy input, leaving a job
