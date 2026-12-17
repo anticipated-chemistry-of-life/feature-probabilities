@@ -12,7 +12,9 @@ it (`pytest -m real_sirius`) makes each such test:
   long `generate-groundtruth` or `annotate` run -- and shut it down.
 
 Whatever instance the tests start themselves is killed after each module, even
-when a test fails.
+when a test fails. Under pytest-xdist (`-n auto --dist loadgroup` in
+`addopts`) every `real_sirius` test runs on one worker, one after another, so
+two modules never start SIRIUS at once.
 """
 
 from __future__ import annotations
@@ -34,6 +36,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from sqlalchemy import Engine
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Pin every `real_sirius` test to a single xdist worker."""
+    for item in items:
+        if item.get_closest_marker("real_sirius") is not None:
+            item.add_marker(pytest.mark.xdist_group("real_sirius"))
 
 
 def _missing_sirius_requirements() -> list[str]:
