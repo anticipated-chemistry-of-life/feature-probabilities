@@ -18,6 +18,7 @@ and names the Ionization mode and Instrument type the run must record.
 from __future__ import annotations
 
 import pickle
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +45,27 @@ pytestmark = pytest.mark.real_sirius
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECKED_IN_CONFIG = REPO_ROOT / "config.toml"
 SMOKE_TEST_DIR = REPO_ROOT / "data" / "smoke_test"
+
+#: Provenance of the negative-mode fixture: the Rosaceae file
+#: `202404101527_EB_dbgi_002468_01_01.mzML` (negative, LC-MS QExactive Plus,
+#: Prunus domestica subsp. insititia, 46.8 MB) cut to retention times
+#: 110-170 s. That is 546 spectra (91 MS1 + 455 MS2) copied unchanged, with
+#: their original `index` attributes and ids; only the `spectrumList` count was
+#: rewritten, and the `indexedmzML` wrapper, offset index and chromatograms were
+#: dropped. SIRIUS 6.6.4 imports the result as 417 Features, exactly one of
+#: which (ion mass 707.18, RT apex 119.7 s) is detected as `[2M - H]-`.
+#: To regenerate, re-cut the source file to the same window (copy each
+#: `<spectrum>` whose scan start time, converted from minutes, lies in
+#: 110-170 s, set the `spectrumList` count, and keep a root `<mzML>`), zip it
+#: with the member at the archive root, and update the metadata row's
+#: `file_size_bytes`. The metadata row is the source file's own row (all 59
+#: columns), with only `file_size_bytes` changed to the trimmed size.
+NEGATIVE_FIXTURE_ZIP = (
+    REPO_ROOT / "tests" / "fixtures" / "negative_rosaceae_trimmed.zip"
+)
+NEGATIVE_FIXTURE_METADATA = (
+    REPO_ROOT / "tests" / "fixtures" / "negative_rosaceae_trimmed_metadata.tsv"
+)
 
 #: CSI:FingerID scores spread widely enough that any real candidate's score
 #: gets a finite density from both KDEs. Correct assignments score higher
@@ -155,3 +177,19 @@ def test_the_positive_smoke_test_mzml_annotates_end_to_end(tmp_path: Path) -> No
         ionization_mode="positive",
         instrument_type="Orbitrap",
     )
+
+
+def test_a_negative_mzml_with_a_dimer_annotates_end_to_end(tmp_path: Path) -> None:
+    mzml_dir = tmp_path / "mzml"
+    with zipfile.ZipFile(NEGATIVE_FIXTURE_ZIP) as archive:
+        archive.extractall(mzml_dir)
+
+    detected = annotate_and_check(
+        tmp_path,
+        mzml_dir,
+        NEGATIVE_FIXTURE_METADATA,
+        ionization_mode="negative",
+        instrument_type="Orbitrap",
+    )
+
+    assert "[2M-H]-" in detected
