@@ -57,8 +57,9 @@ The required `sirius` check (`.github/workflows/check.yml`) runs
 checksum-verified and cached per version. It needs the repository secrets
 `SIRIUS_USER` and `SIRIUS_PW` (the same account login as above). On fork PRs
 the secrets are unavailable: the job then skips its steps with a notice and
-still passes (only for fork PRs; with the secrets missing anywhere else the
-tests fail), so run the real-SIRIUS tests locally as described above. Runs
+still passes. A same-repo PR without the secrets (Dependabot PRs, for
+instance, get only Dependabot's secrets) fails the job, by design, so CI
+never reports green without having run the tests. For fork PRs, run the real-SIRIUS tests locally as described above. Runs
 queue on one `sirius` concurrency group, since one account login may run
 SIRIUS at a time.
 
@@ -94,6 +95,17 @@ open it, keeping every stored run, and there is nothing to regenerate or
 rerun. A database holding an adduct value the code doesn't know was written
 by a newer version: those commands refuse it, naming the value, before any
 SIRIUS work.
+
+Widening rewrites every table that holds an adduct (and those referencing
+them), so the database file grows (on the production database, 3.6 GB to
+5.6 GB, about 90 s) and DuckDB does not hand the freed blocks back. To
+reclaim the space, copy the database into a new file and use that one:
+
+```sql
+ATTACH 'database.duckdb' AS old (READ_ONLY);
+ATTACH 'compacted.duckdb' AS new;
+COPY FROM DATABASE old TO new;
+```
 
 ## Ground truth
 

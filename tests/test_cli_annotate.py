@@ -658,10 +658,10 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
     monkeypatch: pytest.MonkeyPatch,
     database_with_adducts: Callable[[Path, Sequence[str]], Engine],
 ) -> None:
-    new_adduct = "[M+Na]+"
+    new_adduct = "[2M-H]-"
     mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = _write_csv(tmp_path)
-    fake = _fake_sirius_for(adduct="[M + Na]+")
+    fake = _fake_sirius_for(adduct="[2M - H]-")
     _patch_seams(monkeypatch, fake=fake)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = _write_config(tmp_path, db_path)
