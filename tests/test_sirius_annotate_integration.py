@@ -51,8 +51,9 @@ CHECKED_IN_CONFIG = REPO_ROOT / "config.toml"
 #: 465 spectra (104 MS1 + 361 MS2) copied unchanged, with their original
 #: `index` attributes and ids; only the `spectrumList` count was rewritten, and
 #: the `indexedmzML` wrapper, offset index and chromatograms were dropped. It
-#: is cut the same way as the negative fixture below (same regeneration
-#: recipe, window 60-120 s); the metadata row is the smoke-test row with only
+#: is cut the same way as the negative fixture below
+#: (`scripts/trim_mzml.py <source> 60 120 <out>`); the metadata row is the
+#: smoke-test row with only
 #: `file_size_bytes` changed to the trimmed size. The full file stays in
 #: `data/smoke_test/` for `--smoke-test`.
 POSITIVE_FIXTURE_ZIP = (
@@ -70,10 +71,8 @@ POSITIVE_FIXTURE_METADATA = (
 #: rewritten, and the `indexedmzML` wrapper, offset index and chromatograms were
 #: dropped. SIRIUS 6.6.4 imports the result as 417 Features, exactly one of
 #: which (ion mass 707.18, RT apex 119.7 s) is detected as `[2M - H]-`.
-#: To regenerate, re-cut the source file to the same window (copy each
-#: `<spectrum>` whose scan start time, converted from minutes, lies in
-#: 110-170 s, set the `spectrumList` count, and keep a root `<mzML>`), zip it
-#: with the member at the archive root, and update the metadata row's
+#: To regenerate, run `scripts/trim_mzml.py <source> 110 170 <out>`, zip the
+#: result with the member at the archive root, and update the metadata row's
 #: `file_size_bytes`. The metadata row is the source file's own row (all 59
 #: columns), with only `file_size_bytes` changed to the trimmed size.
 NEGATIVE_FIXTURE_ZIP = (
