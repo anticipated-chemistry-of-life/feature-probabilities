@@ -32,6 +32,23 @@ Set them either by:
 
 Variables already exported in your shell take precedence over `.env` values.
 
+## Real-SIRIUS tests
+
+Every test but those marked `real_sirius` uses `FakeSirius`, so plain
+`uv run pytest` needs no SIRIUS and deselects the marked ones. To run them
+locally, before pushing:
+
+1. Put `SIRIUS_USER`, `SIRIUS_PW` and (unless `sirius` is on your `PATH`)
+   `SIRIUS_EXE` in `.env`, as described above.
+2. Make sure no SIRIUS instance is running. SIRIUS allows one per user, and
+   the tests would attach to it and shut it down, so with a healthy running
+   instance they skip rather than touch it.
+3. Select the marker: `uv run pytest -m real_sirius`.
+
+With the marker selected, a missing SIRIUS executable or missing
+`SIRIUS_USER`/`SIRIUS_PW` fails the tests, naming what is missing, instead of
+skipping them.
+
 ## Stalled SIRIUS jobs
 
 SIRIUS 6.5.4 can deadlock its job pool on lipid-heavy input, leaving a job
