@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   check:
@@ -15,3 +16,67 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run pytest
+
+  # Required check. Runs the real_sirius tests against a real SIRIUS. The job
+  # itself always runs (so the required check reports on every PR) but skips
+  # its steps with a notice on fork PRs, where secrets are unavailable. In any
+  # other case missing secrets make the tests fail, never skip.
+  sirius:
+    runs-on: ubuntu-latest
+    # One SIRIUS login at a time across all runs of this repository.
+    concurrency:
+      group: sirius
+      cancel-in-progress: false
+    env:
+      SIRIUS_USER: ${{ secrets.SIRIUS_USER }}
+      SIRIUS_PW: ${{ secrets.SIRIUS_PW }}
+    steps:
+      - name: Skip on fork PRs only
+        id: gate
+        env:
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            msg="Fork PR: SIRIUS secrets are unavailable; real_sirius tests skipped."
+            echo "::notice title=sirius skipped::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+      - if: steps.gate.outputs.run == 'true'
+        uses: astral-sh/setup-uv@v6
+      - if: steps.gate.outputs.run == 'true'
+        name: Read required SIRIUS version
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("config.toml", "rb"))["required_sirius_version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - if: steps.gate.outputs.run == 'true'
+        name: Cache SIRIUS
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sirius-dist
+          key: sirius-${{ steps.version.outputs.version }}-linux-x64
+      - if: steps.gate.outputs.run == 'true' && steps.cache.outputs.cache-hit != 'true'
+        name: Download SIRIUS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          asset="sirius-${VERSION}-linux-x64.zip"
+          dir="$RUNNER_TEMP/sirius-dl"
+          mkdir -p "$dir"
+          gh release download "v${VERSION}" -R sirius-ms/sirius -p "$asset" -p "$asset.sha256" -D "$dir"
+          (cd "$dir" && sha256sum --check "$asset.sha256")
+          unzip -q "$dir/$asset" -d "$RUNNER_TEMP/sirius-dist"
+      - if: steps.gate.outputs.run == 'true'
+        name: Point SIRIUS_EXE at the executable
+        run: echo "SIRIUS_EXE=$RUNNER_TEMP/sirius-dist/sirius/bin/sirius" >> "$GITHUB_ENV"
+      - if: steps.gate.outputs.run == 'true'
+        run: uv sync --locked
+      - if: steps.gate.outputs.run == 'true'
+        run: uv run pytest -m real_sirius
