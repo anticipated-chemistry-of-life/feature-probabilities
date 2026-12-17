@@ -776,6 +776,25 @@ def test_full_run_populates_expected_rows_through_the_fake_wrapper(
         assert densities is not None
 
 
+def test_a_detected_dimer_adduct_in_sirius_spelling_is_stored_as_its_enum_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    fake = _fake_sirius_for(adduct="[2M - H]-")
+    _patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+
+    result = _invoke(config_path, mzml_dir, csv_path)
+
+    assert result.exit_code == 0, result.output
+    with _open_db(db_path) as session:
+        feature = session.scalars(select(Feature)).one()
+        assert feature.detected_adducts == ["[2M-H]-"]
+
+
 def test_second_run_with_unchanged_inputs_makes_zero_wrapper_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
