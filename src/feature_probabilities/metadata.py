@@ -162,6 +162,33 @@ def load_metadata_csv(csv_path: Path | str) -> pd.DataFrame:
     return df
 
 
+def _row_stem(filename: object) -> str | None:
+    """The stem a `filename` cell names its mzML file by; `None` when blank."""
+    name = _clean(filename)
+    return None if name is None else Path(name).stem
+
+
+def listed_mzml_filenames(df: pd.DataFrame) -> dict[str, str]:
+    """Every mzML file the table names: its stem to its `filename` value.
+
+    Rows with a blank `filename` name no file.
+
+    Raises:
+        MetadataError: the table has no `filename` column.
+    """
+    if FILENAME_COLUMN not in df.columns:
+        raise MetadataError(
+            f"Metadata table has no '{FILENAME_COLUMN}' column, needed to list "
+            "its mzML files"
+        )
+    return {
+        stem: name
+        for value in df[FILENAME_COLUMN]
+        if (name := _clean(value)) is not None
+        if (stem := _row_stem(name)) is not None
+    }
+
+
 def find_metadata_row_for_mzml(
     df: pd.DataFrame, mzml_filename: str | Path
 ) -> pd.Series:
@@ -183,9 +210,7 @@ def find_metadata_row_for_mzml(
             f"mzML file {str(mzml_filename)!r} to its row"
         )
     stem = Path(mzml_filename).stem
-    row_stems = df[FILENAME_COLUMN].map(
-        lambda value: None if (name := _clean(value)) is None else Path(name).stem
-    )
+    row_stems = df[FILENAME_COLUMN].map(_row_stem)
     matches = df.index[row_stems == stem]
     if len(matches) == 0:
         raise MetadataError(

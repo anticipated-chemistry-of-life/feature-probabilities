@@ -376,6 +376,17 @@ def create_database(db_path: str | Path) -> Engine:
     return engine
 
 
+def open_database_read_only(db_path: str | Path) -> Engine:
+    """Open the existing DuckDB file at ``db_path`` without being able to change it.
+
+    Unlike :func:`create_database`, creates no file or table and widens no
+    enum. The file must exist.
+    """
+    return sa.create_engine(
+        f"duckdb:///{Path(db_path)}", connect_args={"read_only": True}
+    )
+
+
 def _stored_adducts(connection: sa.Connection) -> list[str] | None:
     """The values of the database's `adduct` enum type, or None when it has none."""
     return connection.exec_driver_sql(

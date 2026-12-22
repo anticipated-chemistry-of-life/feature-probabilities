@@ -1658,3 +1658,173 @@ def test_the_field_run_query_leaves_a_missing_extraction_method_null(
 
     [extraction_method] = scores["extraction_method"]
     assert pd.isna(extraction_method)
+
+
+#: The header line of `--plan`'s output.
+_PLAN_HEADER = "filename\tstatus"
+
+
+def _forbid_sirius(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(**_kwargs: object) -> FakeSirius:
+        raise AssertionError("SIRIUS was started")
+
+    monkeypatch.setattr("feature_probabilities.cli_annotate.Sirius", refuse)
+
+
+def _listed_setup(tmp_path: Path, names: list[str]) -> tuple[Path, Path, Path, Path]:
+    """Config, DB path, mzML directory and a `TWO_EXTRACT_CSV` table, with a KDE model."""
+    db_path = tmp_path / "db.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+    return (
+        config_path,
+        db_path,
+        _write_mzml_dir(tmp_path, names),
+        _write_csv(tmp_path, TWO_EXTRACT_CSV),
+    )
+
+
+def test_files_from_metadata_ignores_an_mzml_the_table_does_not_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, db_path, mzml_dir, csv_path = _listed_setup(
+        tmp_path, ["EX-001.mzML", "EX-002.mzML", "unrelated.mzML"]
+    )
+    fake = _fake_sirius_for()
+    _patch_seams(monkeypatch, fake=fake)
+
+    result = _invoke(config_path, mzml_dir, csv_path, "--files-from-metadata")
+
+    assert result.exit_code == 0, result.output
+    assert [
+        Path(spectra_file).name for spectra_file, _ in fake.import_spectra_calls
+    ] == [
+        "EX-001.mzML",
+        "EX-002.mzML",
+    ]
+    with _open_db(db_path) as session:
+        assert len(session.scalars(select(SiriusRun)).all()) == 2
+
+
+def test_without_files_from_metadata_an_unnamed_mzml_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, _db_path, mzml_dir, csv_path = _listed_setup(
+        tmp_path, ["EX-001.mzML", "unrelated.mzML"]
+    )
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+
+    result = _invoke(config_path, mzml_dir, csv_path)
+
+    assert result.exit_code != 0
+    assert "No metadata row found" in result.output
+    assert "unrelated.mzML" in result.output
+
+
+def test_a_named_file_absent_from_the_directory_is_reported_and_the_rest_annotated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, db_path, mzml_dir, csv_path = _listed_setup(tmp_path, ["EX-001.mzML"])
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+
+    result = _invoke(config_path, mzml_dir, csv_path, "--files-from-metadata")
+
+    assert result.exit_code == 1
+    assert "processed 1 mzML file(s)" in result.output
+    assert "1 file(s) named in the metadata table MISSING" in result.output
+    assert "  - EX-002.mzML" in result.output
+    assert "FAILED" not in result.output
+    with _open_db(db_path) as session:
+        assert len(session.scalars(select(SiriusRun)).all()) == 1
+
+
+def test_plan_without_a_database_lists_every_file_and_does_not_create_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML", "unrelated.mzML"])
+    csv_path = _write_csv(tmp_path, TWO_EXTRACT_CSV)
+    _forbid_sirius(monkeypatch)
+
+    result = _invoke(config_path, mzml_dir, csv_path, "--files-from-metadata", "--plan")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"{_PLAN_HEADER}\nEX-001.mzML\tneeds_sirius\nEX-002.mzML\tmissing\n"
+    )
+    assert not db_path.parent.exists()
+
+
+def test_plan_omits_annotated_files_from_any_directory_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, db_path, mzml_dir, csv_path = _listed_setup(tmp_path, ["EX-001.mzML"])
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    assert (
+        _invoke(config_path, mzml_dir, csv_path, "--files-from-metadata").exit_code == 1
+    )
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    (other_dir / "EX-001.mzML").write_bytes((mzml_dir / "EX-001.mzML").read_bytes())
+    (other_dir / "EX-002.mzML").write_bytes(b"never annotated")
+    database_before = db_path.read_bytes()
+    _forbid_sirius(monkeypatch)
+
+    result = _invoke(
+        config_path, other_dir, csv_path, "--files-from-metadata", "--plan"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f"{_PLAN_HEADER}\nEX-002.mzML\tneeds_sirius\n"
+    assert db_path.read_bytes() == database_before
+
+
+@pytest.mark.parametrize(
+    "change", ["file contents", "instrument type", "top_k", "sirius version"]
+)
+def test_plan_lists_an_annotated_file_whose_caching_key_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    db_path = tmp_path / "db.duckdb"
+    config_path = _write_config(tmp_path, db_path)
+    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+    mzml_dir = _write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = _write_csv(tmp_path)
+    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    assert _invoke(config_path, mzml_dir, csv_path).exit_code == 0
+
+    if change == "file contents":
+        (mzml_dir / "EX-001.mzML").write_bytes(b"reacquired")
+    elif change == "instrument type":
+        _write_csv(tmp_path, BASE_CSV.replace("LC-MS QExactive Plus", "LCMS Synapt XS"))
+    elif change == "top_k":
+        config_path.write_text(config_path.read_text().replace("200", "100"))
+    else:
+        config_path.write_text(config_path.read_text().replace("6.0.0", "6.0.1"))
+    _forbid_sirius(monkeypatch)
+
+    result = _invoke(config_path, mzml_dir, csv_path, "--plan")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f"{_PLAN_HEADER}\nEX-001.mzML\tneeds_sirius\n"
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [["--force"], ["--export", "out.csv"], ["--kde-model", "kde.pkl"]],
+    ids=["force", "export", "kde-model"],
+)
+def test_plan_refuses_options_that_only_apply_to_annotating(
+    tmp_path: Path, extra_args: list[str]
+) -> None:
+    result = _invoke(
+        tmp_path / "config.toml",
+        tmp_path / "mzml",
+        tmp_path / "metadata.csv",
+        "--plan",
+        *extra_args,
+    )
+
+    assert result.exit_code == 2
+    assert f"--plan cannot be combined with {extra_args[0]}" in result.output
