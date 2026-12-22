@@ -201,8 +201,9 @@ inputs (SIRIUS cache hits, so SIRIUS does not rerun), then re-export. Old
 `kde_models` and `calibration_densities` rows stay in the database; the export
 columns are unchanged.
 
-The two exports pick runs differently. `annotate --export` covers the runs the
-batch used, cached or not. `queries/feature_molecule_scores.sql` covers every
+The exports pick runs differently. `annotate --export` covers the runs the
+batch used, cached or not. `export-scores` covers the runs of the files a
+metadata table names (see [Exporting the scores](#exporting-the-scores)). `queries/feature_molecule_scores.sql` covers every
 mzML in the database, one SIRIUS run each: the most recently created field run
 of each input file checksum, so a reprocessed mzML is never counted twice.
 
@@ -328,6 +329,47 @@ or `--kde-model`.
 ```
 annotate --mzml-dir mzml --metadata-csv metadata.tsv --files-from-metadata --plan
 ```
+
+## Exporting the scores
+
+`export-scores` writes the scores of the files a metadata table names, and
+nothing else the database holds. It takes the table and directory `annotate
+--files-from-metadata` takes, never starts SIRIUS, and opens the database
+read-only:
+
+```
+export-scores --mzml-dir mzml --metadata-csv metadata.tsv --output scores.csv
+```
+
+`--config` and `--db` work as in `annotate`. Each named file gives one SIRIUS
+run, the one `annotate` would reuse under the current settings (see [SIRIUS run
+cache](#sirius-run-cache)); files with identical bytes share that run, which is
+exported once. A named file that `--mzml-dir` lacks, or that has no such run,
+stops the export with its name and nothing is written. `--allow-missing`
+leaves those files out instead.
+
+`--output` is a comma-separated file with one row per proposed structure of
+every feature, sorted by `species`, `extract_id`, `run_id`, `feature_id`, then
+SIRIUS rank:
+
+```
+species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_correct_density,log_incorrect_density
+```
+
+`species`, `extract_id` and `extraction_method` are those stored in the
+database by the `annotate` that ran SIRIUS or last reused the run. The
+densities are those of the most recently fitted calibration model, or of the
+one `--kde-model` names by its stored path, at full precision. A structure
+that model never scored keeps its row with both cells empty; `export-scores`
+computes no densities, so run `annotate` with that model to fill them.
+
+Stdout is one JSON object:
+
+```json
+{"kde_model_id": 2, "kde_model_artifact_path": "models/kde_model.pkl", "rows": 120, "rows_without_densities": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
+```
+
+`status` is `needs_sirius` or `missing`, as in `annotate --plan`.
 
 ## Smoke test
 

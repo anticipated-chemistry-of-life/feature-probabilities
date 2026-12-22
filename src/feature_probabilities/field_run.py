@@ -15,11 +15,18 @@ import PySirius
 from PySirius import DataQuality, LcmsSubmissionParameters
 
 from feature_probabilities.instrument import analysis_params_for_instrument_type
-from feature_probabilities.metadata import listed_mzml_filenames
+from feature_probabilities.metadata import (
+    FILENAME_COLUMN,
+    find_metadata_row_for_mzml,
+    listed_mzml_filenames,
+    read_acquisition,
+)
 from feature_probabilities.run_cache import SiriusRunRequest, find_reusable_run
 from feature_probabilities.schema import SOURCE_KIND_FIELD_MZML
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     import pandas as pd
     from sqlalchemy.orm import Session
 
@@ -35,6 +42,13 @@ _MZML_SUFFIX = ".mzml"
 #: `LOWEST` features are mostly noise and rarely annotatable, and
 #: `NOT_APPLICABLE` never occurs for a peak-picked mzML import.
 ANNOTATED_QUALITIES = frozenset({DataQuality.GOOD, DataQuality.DECENT})
+
+
+#: Status of a file without a reusable SIRIUS run.
+NEEDS_SIRIUS = "needs_sirius"
+
+#: Status of a file the metadata table names that the mzML directory lacks.
+MISSING = "missing"
 
 
 class MzmlDirectoryError(Exception):
@@ -121,3 +135,29 @@ def find_reusable_field_run(
     the directory the file is in.
     """
     return find_reusable_run(session, field_run_request(config, mzml_path, acquisition))
+
+
+def reusable_field_runs(
+    session: Session | None,
+    config: Config,
+    mzml_paths: Sequence[Path],
+    metadata_df: pd.DataFrame,
+) -> Iterator[tuple[str, SiriusRun | None]]:
+    """Each file's `filename` value in the table, with the run it would reuse.
+
+    Every file's metadata row is read and validated, in `mzml_paths` order,
+    also without a `session` (no database yet), where no file has a run.
+
+    Raises:
+        MetadataError: a file has no single metadata row, or its row lacks a
+            valid `ionization_mode` or a known `instrument_model`.
+    """
+    for mzml_path in mzml_paths:
+        row = find_metadata_row_for_mzml(metadata_df, mzml_path)
+        acquisition = read_acquisition(row, mzml_path)
+        run = (
+            None
+            if session is None
+            else find_reusable_field_run(session, config, mzml_path, acquisition)
+        )
+        yield row[FILENAME_COLUMN].strip(), run
