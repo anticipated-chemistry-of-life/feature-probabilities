@@ -20,16 +20,17 @@ old instrument-keyed pickle) or holding a non-1D density (an old
 (ion mass, score) pickle), so every SIRIUS run's mode always has both
 densities.
 
+:func:`resolve_kde_model` selects the `kde_models` row a command works with:
+the one `--kde-model` names, else the most recently fitted one.
+
 Deliberately does **not** touch the `Sirius` wrapper, and never writes
 `sirius_runs`/`features`/`annotations` -- pure DB read/compute/write against
 `calibration_densities` only, as issue #24 requires. The caller always states
 which annotations to calibrate (there is no "every annotation in the DB"
 default): the whole DB includes ground-truth annotations, which are never
-meant to receive calibration densities. Selecting *which*
-pickle/`kde_model_id` to apply (`--kde-model`, defaulting to the most
-recently fitted `kde_models` row) is `annotate`'s remaining CLI surface
-(issue #25), which also relies on this module's upsert semantics to stay
-idempotent when reprocessing an unchanged, cache-hit batch.
+meant to receive calibration densities. `annotate` relies on this module's
+upsert semantics to stay idempotent when reprocessing an unchanged,
+cache-hit batch.
 
 Trust boundary: :func:`load_kdes` unpickles a `fit-kde`-produced artifact.
 Per `cli_fit_kde._pickle_kdes`'s same documented trust boundary, this never
@@ -55,6 +56,7 @@ from feature_probabilities.schema import (
     Annotation,
     CalibrationDensities,
     Feature,
+    KdeModel,
     SiriusRun,
 )
 
@@ -71,6 +73,16 @@ EVALUATION_CHUNK_SIZE = 10_000
 
 class IncompatibleKdeArtifactError(Exception):
     """Raised when a KDE artifact cannot be used: a mode lacks a density, or a density is not 1D over score."""
+
+
+class NoKdeModelError(Exception):
+    """Raised when `--kde-model` (or its default) can't be resolved to a usable model.
+
+    Either `--kde-model` names a path with no matching `kde_models` row, it
+    was omitted and the table has no rows at all -- `fit-kde` hasn't run
+    yet -- or the resolved row's artifact lacks a KDE for an Ionization mode,
+    e.g. it was fitted before calibration split by Ionization mode.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +143,42 @@ def load_kdes(artifact_path: str | Path) -> dict[str, ModeDensities]:
             "(an older ion-mass-and-score fit); rerun fit-kde."
         )
     return artifact
+
+
+def resolve_kde_model(
+    session: Session, kde_model_path: Path | None, *, fit_kde_command: str
+) -> KdeModel:
+    """The `kde_models` row `--kde-model` selects, or the most recently fitted one.
+
+    "Most recently fitted" is the highest `kde_model_id` -- the same
+    monotonic-sequence idiom `run_cache._find_matching_run` uses for "most
+    recent", rather than `fitted_at`, which two rows inserted in the same
+    test/batch can tie on at DuckDB's `now()` resolution.
+
+    Raises:
+        NoKdeModelError: `kde_model_path` matches no `kde_models.artifact_path`,
+            or (when omitted) the table has zero rows.
+    """
+    if kde_model_path is not None:
+        kde_model = session.scalars(
+            select(KdeModel).where(KdeModel.artifact_path == str(kde_model_path))
+        ).one_or_none()
+        if kde_model is None:
+            raise NoKdeModelError(
+                f"No kde_models row found with artifact_path={str(kde_model_path)!r}. "
+                "Pass the exact path a fit-kde run printed."
+            )
+        return kde_model
+
+    kde_model = session.scalars(
+        select(KdeModel).order_by(KdeModel.kde_model_id.desc())
+    ).first()
+    if kde_model is None:
+        raise NoKdeModelError(
+            f"No kde_models row found. Run {fit_kde_command} first, or pass "
+            "--kde-model explicitly."
+        )
+    return kde_model
 
 
 def _annotation_targets(

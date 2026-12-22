@@ -99,8 +99,10 @@ from sqlalchemy.orm import Session
 
 from feature_probabilities.calibrate import (
     IncompatibleKdeArtifactError,
+    NoKdeModelError,
     apply_calibration,
     load_kdes,
+    resolve_kde_model,
 )
 from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
@@ -110,14 +112,15 @@ from feature_probabilities.config import (
     load_config,
 )
 from feature_probabilities.field_run import (
+    MISSING,
+    NEEDS_SIRIUS,
     MzmlDirectoryError,
     field_run_request,
-    find_reusable_field_run,
     listed_mzml_files,
     mzml_files,
+    reusable_field_runs,
 )
 from feature_probabilities.metadata import (
-    FILENAME_COLUMN,
     MetadataError,
     find_metadata_row_for_mzml,
     load_metadata_csv,
@@ -130,7 +133,6 @@ from feature_probabilities.schema import (
     CalibrationDensities,
     Extract,
     Feature,
-    KdeModel,
     Molecule,
     SiriusRun,
     UnknownStoredAdductError,
@@ -176,25 +178,9 @@ _EXPORT_WRITERS = {".csv": "to_csv", ".parquet": "to_parquet"}
 #: The header of `--plan`'s tab-separated output.
 PLAN_COLUMNS = ("filename", "status")
 
-#: `--plan` status of a file without a reusable SIRIUS run.
-PLAN_NEEDS_SIRIUS = "needs_sirius"
-
-#: `--plan` status of a file the metadata table names that `--mzml-dir` lacks.
-PLAN_MISSING = "missing"
-
 
 class AnnotateError(Exception):
     """Raised for an unsupported `--export` file extension."""
-
-
-class NoKdeModelError(Exception):
-    """Raised when `--kde-model` (or its default) can't be resolved to a usable model.
-
-    Either `--kde-model` names a path with no matching `kde_models` row, it
-    was omitted and the table has no rows at all -- `fit-kde` hasn't run
-    yet -- or the resolved row's artifact lacks a KDE for an Ionization mode,
-    e.g. it was fitted before calibration split by Ionization mode.
-    """
 
 
 #: Every error this CLI's `main` treats as a clean, actionable failure
@@ -260,8 +246,8 @@ def plan_batch(
 ) -> list[tuple[str, str]]:
     """The `(filename, status)` rows `--plan` prints, without changing anything.
 
-    One `PLAN_NEEDS_SIRIUS` row per file `annotate_batch` would run SIRIUS
-    on, then one `PLAN_MISSING` row per file the metadata table names that
+    One `field_run.NEEDS_SIRIUS` row per file `annotate_batch` would run SIRIUS
+    on, then one `field_run.MISSING` row per file the metadata table names that
     `mzml_dir` lacks. `filename` is the file's `filename` value in the table.
 
     Raises:
@@ -277,59 +263,23 @@ def plan_batch(
         if Path(config.db_path).is_file()
         else None
     )
-    rows: list[tuple[str, str]] = []
     try:
         with Session(engine) as session:
-            for mzml_path in mzml_paths:
-                row = find_metadata_row_for_mzml(metadata_df, mzml_path)
-                acquisition = read_acquisition(row, mzml_path)
-                if (
-                    engine is None
-                    or find_reusable_field_run(session, config, mzml_path, acquisition)
-                    is None
-                ):
-                    rows.append((row[FILENAME_COLUMN].strip(), PLAN_NEEDS_SIRIUS))
+            rows = [
+                (filename, NEEDS_SIRIUS)
+                for filename, run in reusable_field_runs(
+                    session if engine is not None else None,
+                    config,
+                    mzml_paths,
+                    metadata_df,
+                )
+                if run is None
+            ]
     finally:
         if engine is not None:
             engine.dispose()
-    rows.extend((name, PLAN_MISSING) for name in missing)
+    rows.extend((name, MISSING) for name in missing)
     return rows
-
-
-def _resolve_kde_model(
-    session: Session, kde_model_path: Path | None, *, fit_kde_command: str
-) -> KdeModel:
-    """The `kde_models` row `--kde-model` selects, or the most recently fitted one.
-
-    "Most recently fitted" is the highest `kde_model_id` -- the same
-    monotonic-sequence idiom `run_cache._find_matching_run` uses for "most
-    recent", rather than `fitted_at`, which two rows inserted in the same
-    test/batch can tie on at DuckDB's `now()` resolution.
-
-    Raises:
-        NoKdeModelError: `kde_model_path` matches no `kde_models.artifact_path`,
-            or (when omitted) the table has zero rows.
-    """
-    if kde_model_path is not None:
-        kde_model = session.scalars(
-            select(KdeModel).where(KdeModel.artifact_path == str(kde_model_path))
-        ).one_or_none()
-        if kde_model is None:
-            raise NoKdeModelError(
-                f"No kde_models row found with artifact_path={str(kde_model_path)!r}. "
-                "Pass the exact path a fit-kde run printed."
-            )
-        return kde_model
-
-    kde_model = session.scalars(
-        select(KdeModel).order_by(KdeModel.kde_model_id.desc())
-    ).first()
-    if kde_model is None:
-        raise NoKdeModelError(
-            f"No kde_models row found. Run {fit_kde_command} first, or pass "
-            "--kde-model explicitly."
-        )
-    return kde_model
 
 
 def _export_rows(
@@ -417,7 +367,7 @@ def annotate_batch(
     With `files_from_metadata`, only the files `metadata_csv` names are run,
     and those `mzml_dir` lacks are returned as `missing_files`.
 
-    Resolves the `kde_models` row to apply (`_resolve_kde_model`) and loads
+    Resolves the `kde_models` row to apply (`calibrate.resolve_kde_model`) and loads
     its per-Ionization-mode KDEs once, up front. For each mzML file
     (processed in sorted-by-name order): looks up its metadata row by the
     table's `filename` column (`find_metadata_row_for_mzml`), reads its
@@ -459,7 +409,7 @@ def annotate_batch(
         SiriusShutdownError: SIRIUS didn't exit after a file.
     """
     require_matching_sirius_version(sirius, config.required_sirius_version)
-    kde_model = _resolve_kde_model(
+    kde_model = resolve_kde_model(
         session, kde_model_path, fit_kde_command=fit_kde_command
     )
     try:
