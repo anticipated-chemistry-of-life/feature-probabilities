@@ -12,26 +12,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from annotate_helpers import (
+    BASE_CSV,
+    KDE_POINTS,
+    OTHER_KDE_POINTS,
+    TWO_EXTRACT_CSV,
+    aligned_feature,
+    fake_sirius_for,
+    fitted_density,
+    forbid_sirius,
+    invoke,
+    open_db,
+    patch_seams,
+    seed_kde_model,
+    structure_candidate,
+    write_config,
+    write_csv,
+    write_mzml_dir,
+)
 from click.testing import CliRunner, Result
 from sqlalchemy import select
-from test_cli_annotate import (
-    _KDE_POINTS,
-    _OTHER_KDE_POINTS,
-    BASE_CSV,
-    TWO_EXTRACT_CSV,
-    _aligned_feature,
-    _candidate,
-    _fake_sirius_for,
-    _fitted,
-    _forbid_sirius,
-    _invoke,
-    _open_db,
-    _patch_seams,
-    _seed_kde_model,
-    _write_config,
-    _write_csv,
-    _write_mzml_dir,
-)
 
 from feature_probabilities.cli_export_scores import main
 from feature_probabilities.schema import CalibrationDensities, SiriusRun
@@ -69,18 +69,18 @@ class _Setup:
     ) -> None:
         self.tmp_path = tmp_path
         self.db_path = tmp_path / "db" / "database.duckdb"
-        self.config_path = _write_config(tmp_path, self.db_path)
+        self.config_path = write_config(tmp_path, self.db_path)
         self.model_path = tmp_path / "kde-v1.pkl"
-        self.model_id = _seed_kde_model(self.db_path, self.model_path)
-        self.mzml_dir = _write_mzml_dir(tmp_path, list(names))
-        self.table = _write_csv(tmp_path, table)
-        _patch_seams(monkeypatch, fake=fake or _fake_sirius_for())
+        self.model_id = seed_kde_model(self.db_path, self.model_path)
+        self.mzml_dir = write_mzml_dir(tmp_path, list(names))
+        self.table = write_csv(tmp_path, table)
+        patch_seams(monkeypatch, fake=fake or fake_sirius_for())
         self.annotate()
-        _forbid_sirius(monkeypatch)
+        forbid_sirius(monkeypatch)
         self.output = tmp_path / "scores.csv"
 
     def annotate(self, *extra_args: str) -> None:
-        result = _invoke(self.config_path, self.mzml_dir, self.table, *extra_args)
+        result = invoke(self.config_path, self.mzml_dir, self.table, *extra_args)
         assert result.exit_code == 0, result.output
 
     def export(self, *extra_args: str) -> Result:
@@ -106,18 +106,20 @@ class _Setup:
             return list(reader)
 
     def run_ids(self) -> list[int]:
-        with _open_db(self.db_path) as session:
+        with open_db(self.db_path) as session:
             return list(
                 session.scalars(select(SiriusRun.run_id).order_by(SiriusRun.run_id))
             )
 
 
 def _two_candidate_fake() -> FakeSirius:
-    feature = _aligned_feature("fake-feature-1")
+    feature = aligned_feature("fake-feature-1")
     return FakeSirius(
         default_features=[feature],
         default_results=[
-            FeatureStructureCandidate(feature=feature, candidate=_candidate(inchikey))
+            FeatureStructureCandidate(
+                feature=feature, candidate=structure_candidate(inchikey)
+            )
             for inchikey in ("BBBBBBBBBBBBBB", "AAAAAAAAAAAAAA")
         ],
     )
@@ -127,7 +129,7 @@ def test_only_the_files_the_table_names_are_exported_with_every_structure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     setup = _Setup(tmp_path, monkeypatch, fake=_two_candidate_fake())
-    setup.table = _write_csv(tmp_path, BASE_CSV)
+    setup.table = write_csv(tmp_path, BASE_CSV)
 
     result = setup.export()
 
@@ -141,7 +143,7 @@ def test_only_the_files_the_table_names_are_exported_with_every_structure(
         (row["ionization_mode"], row["instrument_type"], row["extraction_method"])
         for row in rows
     } == {("positive", "Orbitrap", "")}
-    with _open_db(setup.db_path) as session:
+    with open_db(setup.db_path) as session:
         stored = session.scalars(select(CalibrationDensities)).all()
     exported = {
         (float(row["log_correct_density"]), float(row["log_incorrect_density"]))
@@ -166,7 +168,7 @@ def test_a_file_with_two_runs_gives_the_one_annotate_would_reuse(
     setup = _Setup(tmp_path, monkeypatch, table=BASE_CSV, names=["EX-001.mzML"])
     current_settings = setup.config_path.read_text()
     setup.config_path.write_text(current_settings.replace("200", "100"))
-    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    patch_seams(monkeypatch, fake=fake_sirius_for())
     setup.annotate()
     setup.config_path.write_text(current_settings)
     older, newer = setup.run_ids()
@@ -176,7 +178,7 @@ def test_a_file_with_two_runs_gives_the_one_annotate_would_reuse(
     assert [row["run_id"] for row in setup.rows()] == [str(older)]
 
     # A forced rerun under the same settings is what `annotate` reuses next.
-    _patch_seams(monkeypatch, fake=_fake_sirius_for())
+    patch_seams(monkeypatch, fake=fake_sirius_for())
     setup.annotate("--force")
     newest = setup.run_ids()[-1]
     assert newest != newer
@@ -191,7 +193,7 @@ def test_the_newest_calibration_model_is_the_default_and_another_can_be_named(
 ) -> None:
     setup = _Setup(tmp_path, monkeypatch, table=BASE_CSV, names=["EX-001.mzML"])
     newest_path = tmp_path / "kde-v2.pkl"
-    newest_id = _seed_kde_model(setup.db_path, newest_path, points=_OTHER_KDE_POINTS)
+    newest_id = seed_kde_model(setup.db_path, newest_path, points=OTHER_KDE_POINTS)
 
     # Fitted but never applied: its rows stay, with empty densities.
     default = setup.export()
@@ -212,7 +214,7 @@ def test_the_newest_calibration_model_is_the_default_and_another_can_be_named(
     assert json.loads(named.stdout)["kde_model_id"] == setup.model_id
     [row] = setup.rows()
     assert float(row["log_correct_density"]) == pytest.approx(
-        float(_fitted(_KDE_POINTS).logpdf(-100.0)[0])
+        float(fitted_density(KDE_POINTS).logpdf(-100.0)[0])
     )
 
 
@@ -220,7 +222,7 @@ def test_a_named_file_without_a_reusable_run_stops_the_export_by_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     setup = _Setup(tmp_path, monkeypatch, table=BASE_CSV, names=["EX-001.mzML"])
-    setup.table = _write_csv(
+    setup.table = write_csv(
         tmp_path,
         TWO_EXTRACT_CSV
         + "EX-003,EX-003.mzML,Panthera onca,9690,Felidae,leaf,positive,LC-MS QExactive Plus\n",
@@ -272,11 +274,11 @@ def test_a_missing_database_is_an_error_and_is_not_created(tmp_path: Path) -> No
         main,
         [
             "--config",
-            str(_write_config(tmp_path, db_path)),
+            str(write_config(tmp_path, db_path)),
             "--mzml-dir",
-            str(_write_mzml_dir(tmp_path, ["EX-001.mzML"])),
+            str(write_mzml_dir(tmp_path, ["EX-001.mzML"])),
             "--metadata-csv",
-            str(_write_csv(tmp_path)),
+            str(write_csv(tmp_path)),
             "--output",
             str(tmp_path / "scores.csv"),
         ],
