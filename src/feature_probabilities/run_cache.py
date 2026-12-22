@@ -121,7 +121,7 @@ class _DuckDBConnection(Protocol):
     def execute(self, query: str) -> _DuckDBResult: ...
 
 
-#: Version number for what a run saves. Part of the cache key, never sent
+#: Version number for what a run saves. Part of the caching key, never sent
 #: to SIRIUS: a run saved under another version is a cache miss, so a run
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
@@ -192,25 +192,50 @@ def _canonical_smiles(smiles: str) -> str:
     return Chem.MolToSmiles(mol, canonical=True)
 
 
+class _Checksums(NamedTuple):
+    """The computed part of a run's caching key; the rest is `sirius_version`."""
+
+    input_file: str
+    import_params: str | None
+    analysis_params: str
+
+
+def _checksums(request: SiriusRunRequest) -> _Checksums:
+    return _Checksums(
+        input_file=input_file_checksum(request.input_file.read_bytes()),
+        import_params=import_params_checksum(request.import_params),
+        analysis_params=analysis_params_checksum(
+            request.analysis_params,
+            None
+            if request.annotated_qualities is None
+            else [quality.value for quality in request.annotated_qualities],
+            top_k=request.top_k,
+            saved_data_version=SAVED_DATA_VERSION,
+        ),
+    )
+
+
 def _find_matching_run(
-    session: Session,
-    *,
-    input_checksum: str,
-    import_checksum: str | None,
-    analysis_checksum: str,
-    sirius_version: str,
+    session: Session, checksums: _Checksums, sirius_version: str
 ) -> SiriusRun | None:
     stmt = (
         select(SiriusRun)
         .where(
-            SiriusRun.input_file_checksum == input_checksum,
-            SiriusRun.import_params_checksum.is_not_distinct_from(import_checksum),
-            SiriusRun.analysis_params_checksum == analysis_checksum,
+            SiriusRun.input_file_checksum == checksums.input_file,
+            SiriusRun.import_params_checksum.is_not_distinct_from(
+                checksums.import_params
+            ),
+            SiriusRun.analysis_params_checksum == checksums.analysis_params,
             SiriusRun.sirius_version == sirius_version,
         )
         .order_by(SiriusRun.run_id.desc())
     )
     return session.scalars(stmt).first()
+
+
+def find_reusable_run(session: Session, request: SiriusRunRequest) -> SiriusRun | None:
+    """The run `get_or_create_run` would reuse for `request`, if any. Writes nothing."""
+    return _find_matching_run(session, _checksums(request), request.sirius_version)
 
 
 def _existing_run_data(
@@ -516,9 +541,7 @@ def _run_and_persist(
     sirius: SiriusInterface,
     request: SiriusRunRequest,
     *,
-    input_checksum: str,
-    import_checksum: str | None,
-    analysis_checksum: str,
+    checksums: _Checksums,
 ) -> SiriusRunResult:
     try:
         sirius.create_project(request.project_path, request.project_name)
@@ -572,9 +595,9 @@ def _run_and_persist(
     run = SiriusRun(
         extract_id=request.extract_id,
         source_kind=request.source_kind,
-        input_file_checksum=input_checksum,
-        import_params_checksum=import_checksum,
-        analysis_params_checksum=analysis_checksum,
+        input_file_checksum=checksums.input_file,
+        import_params_checksum=checksums.import_params,
+        analysis_params_checksum=checksums.analysis_params,
         sirius_version=request.sirius_version,
         pysirius_client_version=request.pysirius_client_version,
         ionization_mode=request.ionization_mode,
@@ -639,25 +662,10 @@ def get_or_create_run(
     best-matching `compound_classes` of the formula candidates those
     `annotations` reference.
     """
-    input_checksum = input_file_checksum(request.input_file.read_bytes())
-    import_checksum = import_params_checksum(request.import_params)
-    analysis_checksum = analysis_params_checksum(
-        request.analysis_params,
-        None
-        if request.annotated_qualities is None
-        else [quality.value for quality in request.annotated_qualities],
-        top_k=request.top_k,
-        saved_data_version=SAVED_DATA_VERSION,
-    )
+    checksums = _checksums(request)
 
     if not force:
-        existing = _find_matching_run(
-            session,
-            input_checksum=input_checksum,
-            import_checksum=import_checksum,
-            analysis_checksum=analysis_checksum,
-            sirius_version=request.sirius_version,
-        )
+        existing = _find_matching_run(session, checksums, request.sirius_version)
         if existing is not None:
             features, annotations = _existing_run_data(session, existing)
             return SiriusRunResult(
@@ -667,11 +675,4 @@ def get_or_create_run(
                 from_cache=True,
             )
 
-    return _run_and_persist(
-        session,
-        sirius,
-        request,
-        input_checksum=input_checksum,
-        import_checksum=import_checksum,
-        analysis_checksum=analysis_checksum,
-    )
+    return _run_and_persist(session, sirius, request, checksums=checksums)

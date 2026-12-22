@@ -201,8 +201,9 @@ inputs (SIRIUS cache hits, so SIRIUS does not rerun), then re-export. Old
 `kde_models` and `calibration_densities` rows stay in the database; the export
 columns are unchanged.
 
-The two exports pick runs differently. `annotate --export` covers the runs the
-batch used, cached or not. `queries/feature_molecule_scores.sql` covers every
+The exports pick runs differently. `annotate --export` covers the runs the
+batch used, cached or not. `export-scores` covers the runs of the files a
+metadata table names (see [Exporting the scores](#exporting-the-scores)). `queries/feature_molecule_scores.sql` covers every
 mzML in the database, one SIRIUS run each: the most recently created field run
 of each input file checksum, so a reprocessed mzML is never counted twice.
 
@@ -293,6 +294,102 @@ column is copied into the Extract's extra metadata. A missing column, a
 blank or invalid `ionization_mode`, or an `instrument_model` with no known
 Instrument type fails the run with an error naming the file, just like an
 mzML with no metadata row.
+
+### The metadata table as the file list
+
+By default `annotate` processes every mzML file in `--mzml-dir`, and each needs
+a metadata row. With `--files-from-metadata`, the table's `filename` column is
+the file list instead: only the files it names are processed, and the other
+files in the directory are ignored. Files are matched by name without
+extension, and a row with a blank `filename` names no file. A named file the
+directory lacks is listed by name as missing; the others are still annotated.
+When the batch goes through but single files failed or were missing, `annotate`
+exits with status 3. Every other error exits with status 1, so a caller can tell
+the two apart. Without `--files-from-metadata`, failed files exit with status 1.
+
+### Planning a batch
+
+`--plan` takes the same inputs and only lists what there is left to do. It
+never starts SIRIUS and never changes the database, which it does not create
+when it is absent. It writes tab-separated lines to stdout:
+
+```
+filename	status
+run_002.mzML	needs_sirius
+run_003.mzML	missing
+```
+
+`filename` is the value of the file's `filename` cell. `needs_sirius` marks a
+file without a reusable SIRIUS run under the current settings (see [SIRIUS run
+cache](#sirius-run-cache); the directory the file is in plays no part).
+`missing` marks a named file that `--mzml-dir` lacks, and only appears with
+`--files-from-metadata`. Files with a reusable run are not listed, so a batch
+with nothing left to do prints the header alone. Metadata errors fail the plan
+as they fail `annotate`. `--plan` cannot be combined with `--force`, `--export`
+or `--kde-model`.
+
+```
+annotate --mzml-dir mzml --metadata-csv metadata.tsv --files-from-metadata --plan
+```
+
+## Exporting the scores
+
+`export-scores` writes the scores of the files a metadata table names, and
+nothing else the database holds. It takes the table and directory `annotate
+--files-from-metadata` takes, never starts SIRIUS, and opens the database
+read-only:
+
+```
+export-scores --mzml-dir mzml --metadata-csv metadata.tsv --output scores.csv
+```
+
+`--config` and `--db` work as in `annotate`. Each named file gives one SIRIUS
+run, the one `annotate` would reuse under the current settings (see [SIRIUS run
+cache](#sirius-run-cache)); files with identical bytes share that run, which is
+exported once. A named file that `--mzml-dir` lacks, or that has no such run,
+stops the export with its name and nothing is written. `--allow-missing`
+leaves those files out instead.
+
+`--output` is a comma-separated file with one row per structure candidate of
+every feature, sorted by `species`, `extract_id`, `run_id`, `feature_id`, then
+SIRIUS rank:
+
+```
+species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_correct_density,log_incorrect_density
+```
+
+`species`, `extract_id` and `extraction_method` are those stored in the
+database by the `annotate` that ran SIRIUS or last reused the run.
+
+`export-scores` compares each named file's row with what the database holds for
+its run: species name, Ionization mode, Instrument type and extraction method.
+A difference stops the export with the file, both values and the repair, also
+under `--allow-missing`, and nothing is written. The repairs are:
+
+- `extraction_method`: rerun `annotate`. It updates the Extract of the row's
+  `sample_id` without starting SIRIUS.
+- `ionization_mode`, or a `sample_id` other than the one the run was made for:
+  rerun `annotate --force`. A cached run keeps its acquisition and its Extract.
+- species: the database cannot change an Extract's species. Give the row a new
+  `sample_id` and rerun `annotate --force`.
+- files with identical bytes share one run: give their rows the same values, or
+  remove one. Rows of one `sample_id` must also agree.
+
+`--force` runs SIRIUS on every file of the table it gets, so give it a table
+with only the named rows.
+
+The densities are those of the most recently fitted calibration model, or of the
+one `--kde-model` names by its stored path, at full precision. A structure
+that model never scored keeps its row with both cells empty; `export-scores`
+computes no densities, so run `annotate` with that model to fill them.
+
+Stdout is one JSON object:
+
+```json
+{"kde_model_id": 2, "kde_model_artifact_path": "models/kde_model.pkl", "rows": 120, "rows_without_densities": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
+```
+
+`status` is `needs_sirius` or `missing`, as in `annotate --plan`.
 
 ## Smoke test
 
