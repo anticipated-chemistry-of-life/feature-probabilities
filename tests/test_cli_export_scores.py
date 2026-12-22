@@ -287,3 +287,119 @@ def test_a_missing_database_is_an_error_and_is_not_created(tmp_path: Path) -> No
     assert result.exit_code == 1
     assert f"Database not found: {db_path}" in result.stderr
     assert not db_path.parent.exists()
+
+
+def _table(*rows: tuple[str, str, str, str, str]) -> str:
+    """A metadata table of `(sample_id, filename, species, mode, extraction)` rows."""
+    lines = [
+        (
+            "sample_id,filename,taxon_scientific_name,ionization_mode,"
+            "extraction_method,instrument_model"
+        )
+    ]
+    lines.extend(",".join((*row, "LC-MS QExactive Plus")) for row in rows)
+    return "\n".join(lines) + "\n"
+
+
+_LEO = ("EX-001", "EX-001.mzML", "Panthera leo", "positive", "ethanol")
+
+
+@pytest.mark.parametrize(
+    ("column", "row", "repair", "repaired_sample_id"),
+    [
+        (
+            "extraction_method",
+            ("EX-001", "EX-001.mzML", "Panthera leo", "positive", "hexane"),
+            "rerun `annotate`",
+            "EX-001",
+        ),
+        (
+            "ionization_mode",
+            ("EX-001", "EX-001.mzML", "Panthera leo", "negative", "ethanol"),
+            "rerun `annotate --force`",
+            "EX-001",
+        ),
+        (
+            # The database cannot change an Extract's species.
+            "species",
+            ("EX-001", "EX-001.mzML", "Panthera onca", "positive", "ethanol"),
+            "give the row a new sample_id and rerun `annotate --force`",
+            "EX-009",
+        ),
+        (
+            # The run stays with the Extract it was made for.
+            "species",
+            ("EX-009", "EX-001.mzML", "Panthera onca", "positive", "ethanol"),
+            "rerun `annotate --force`",
+            "EX-009",
+        ),
+    ],
+    ids=["extraction-method", "ionization-mode", "species", "sample-id"],
+)
+def test_stored_metadata_that_differs_from_the_table_stops_the_export_until_repaired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    row: tuple[str, str, str, str, str],
+    repair: str,
+    repaired_sample_id: str,
+) -> None:
+    setup = _Setup(tmp_path, monkeypatch, table=_table(_LEO), names=["EX-001.mzML"])
+    setup.table = write_csv(tmp_path, _table(row))
+    expected = dict(
+        zip(("species", "ionization_mode", "extraction_method"), row[2:], strict=True)
+    )
+
+    stopped = setup.export("--allow-missing")
+
+    assert stopped.exit_code == 1
+    assert "EX-001.mzML" in stopped.stderr
+    assert f"{column}: table {expected[column]!r}" in stopped.stderr
+    assert repair in stopped.stderr
+    assert not setup.output.exists()
+
+    setup.table = write_csv(tmp_path, _table((repaired_sample_id, *row[1:])))
+    patch_seams(monkeypatch, fake=fake_sirius_for())
+    setup.annotate(*(["--force"] if "--force" in repair else []))
+    repaired = setup.export()
+
+    assert repaired.exit_code == 0, repaired.output
+    [exported] = setup.rows()
+    assert {name: exported[name] for name in expected} == expected
+
+
+def test_identical_files_with_different_metadata_stop_the_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tiger = ("EX-002", "EX-002.mzML", "Panthera tigris", "positive", "ethanol")
+    setup = _Setup(
+        tmp_path,
+        monkeypatch,
+        table=_table(_LEO),
+        names=["EX-001.mzML"],
+    )
+    setup.table = write_csv(tmp_path, _table(_LEO, tiger))
+    (setup.mzml_dir / "EX-002.mzML").write_bytes(
+        (setup.mzml_dir / "EX-001.mzML").read_bytes()
+    )
+
+    stopped = setup.export()
+
+    assert stopped.exit_code == 1
+    assert "EX-002.mzML" in stopped.stderr
+    assert "species: table 'Panthera tigris', database 'Panthera leo'" in stopped.stderr
+    assert "same bytes as EX-001.mzML" in stopped.stderr
+    assert not setup.output.exists()
+
+
+def test_rows_of_one_sample_that_disagree_are_named_as_the_thing_to_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hexane = ("EX-001", "EX-002.mzML", "Panthera leo", "positive", "hexane")
+    setup = _Setup(tmp_path, monkeypatch, table=_table(_LEO, hexane))
+
+    stopped = setup.export()
+
+    assert stopped.exit_code == 1
+    assert "EX-001.mzML: extraction_method: table 'ethanol'" in stopped.stderr
+    assert "rows with sample_id 'EX-001' must give the same values" in stopped.stderr

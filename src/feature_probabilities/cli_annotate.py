@@ -266,14 +266,14 @@ def plan_batch(
     try:
         with Session(engine) as session:
             rows = [
-                (filename, NEEDS_SIRIUS)
-                for filename, run in reusable_field_runs(
+                (file.filename, NEEDS_SIRIUS)
+                for file in reusable_field_runs(
                     session if engine is not None else None,
                     config,
                     mzml_paths,
                     metadata_df,
                 )
-                if run is None
+                if file.run is None
             ]
     finally:
         if engine is not None:

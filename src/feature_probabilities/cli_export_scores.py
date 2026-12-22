@@ -1,7 +1,7 @@
 """``export-scores``: the scores of the files a metadata table names, as CSV.
 
 Takes the metadata table and mzML directory `annotate --files-from-metadata`
-takes, and writes to ``--output`` every proposed structure of the one SIRIUS
+takes, and writes to ``--output`` every structure candidate of the one SIRIUS
 run `annotate` would reuse for each named file, whatever else the database
 holds. It never starts SIRIUS, computes no densities, and opens the database
 read-only; the calibration model is only looked up, never loaded.
@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import json
 import tempfile
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import click
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.calibrate import NoKdeModelError, resolve_kde_model
@@ -33,8 +35,18 @@ from feature_probabilities.field_run import (
     listed_mzml_files,
     reusable_field_runs,
 )
-from feature_probabilities.metadata import MetadataError, load_metadata_csv
-from feature_probabilities.schema import open_database_read_only
+from feature_probabilities.metadata import (
+    MetadataError,
+    load_metadata_csv,
+    row_sample_id,
+    stored_metadata,
+)
+from feature_probabilities.schema import (
+    Extract,
+    SiriusRun,
+    Species,
+    open_database_read_only,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -78,7 +90,9 @@ WHERE f.run_id IN ({run_ids}) AND cd.annotation_id IS NULL
 
 
 class ExportError(Exception):
-    """Raised when the database is absent, or a named file has no reusable run."""
+    """Raised when the database is absent, a named file has no reusable run, or
+    the database holds other metadata for it than the table gives.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +118,134 @@ class ExportReport:
     files_without_run: tuple[FileWithoutRun, ...]
 
 
+class _ReusedRun(NamedTuple):
+    """A named file with a reusable run, and what its row would store."""
+
+    filename: str
+    sample_id: str | None
+    run_id: int
+    values: dict[str, str | None]
+
+
+#: What an Extract holds. The rest of a file's metadata is on its SIRIUS run.
+_EXTRACT_VALUES = frozenset({"species", "extraction_method"})
+
+_REPAIRS_NOTE = (
+    "A rerun without --force reuses the SIRIUS run. It refreshes only the "
+    "extraction method, on the Extract of the row's sample_id. The database cannot "
+    "change the species of an Extract. --force runs SIRIUS on every file of the "
+    "table it gets, so give it a table with only these rows."
+)
+
+
+def _stored_runs(
+    session: Session, run_ids: Sequence[int]
+) -> dict[int, tuple[str, dict[str, str | None]]]:
+    """Each run's `sample_id`, and what the database holds of its file."""
+    stmt = (
+        select(
+            SiriusRun.run_id,
+            SiriusRun.ionization_mode,
+            SiriusRun.instrument_type,
+            Extract.sample_id,
+            Extract.extra_metadata,
+            Species.taxon_scientific_name,
+        )
+        .join(Extract, SiriusRun.extract_id == Extract.extract_id)
+        .join(Species, Extract.species_id == Species.species_id)
+        .where(SiriusRun.run_id.in_(run_ids))
+    )
+    return {
+        row.run_id: (
+            row.sample_id,
+            {
+                "species": row.taxon_scientific_name,
+                "ionization_mode": row.ionization_mode,
+                "instrument_type": row.instrument_type,
+                "extraction_method": (row.extra_metadata or {}).get(
+                    "extraction_method"
+                ),
+            },
+        )
+        for row in session.execute(stmt)
+    }
+
+
+def _extract_species(
+    session: Session, sample_ids: Sequence[str | None]
+) -> dict[str, str]:
+    """The species of each stored Extract among `sample_ids`."""
+    stmt = (
+        select(Extract.sample_id, Species.taxon_scientific_name)
+        .join(Species, Extract.species_id == Species.species_id)
+        .where(Extract.sample_id.in_(sample_ids))
+    )
+    return {row.sample_id: row.taxon_scientific_name for row in session.execute(stmt)}
+
+
+def _require_stored_metadata(session: Session, files: Sequence[_ReusedRun]) -> None:
+    """Refuse to export a run whose stored metadata differs from its file's row.
+
+    Raises:
+        ExportError: naming every such file, both values and the repair.
+    """
+    stored = _stored_runs(session, sorted({file.run_id for file in files}))
+    by_run: dict[int, list[_ReusedRun]] = defaultdict(list)
+    by_sample: dict[str | None, list[_ReusedRun]] = defaultdict(list)
+    for file in files:
+        by_run[file.run_id].append(file)
+        by_sample[file.sample_id].append(file)
+    species_of = _extract_species(session, [s for s in by_sample if s is not None])
+
+    lines = []
+    for file in files:
+        run_sample_id, values = stored[file.run_id]
+        differing = [
+            name for name, value in file.values.items() if value != values[name]
+        ]
+        if not differing:
+            continue
+        sharers = by_run[file.run_id]
+        other = next((s for s in sharers if s.values != file.values), None)
+        if other is not None:
+            repair = (
+                f"has the same bytes as {other.filename}, so they share one SIRIUS "
+                "run: give their rows the same values, or remove one of them"
+            )
+        elif any(
+            sibling.values[name] != file.values[name]
+            for sibling in by_sample[file.sample_id]
+            for name in _EXTRACT_VALUES.intersection(differing)
+        ):
+            repair = (
+                f"the rows with sample_id {file.sample_id!r} must give the same "
+                "values, the database holds one of each per Extract"
+            )
+        elif (
+            "species" in differing
+            and species_of.get(file.sample_id, file.values["species"])
+            != file.values["species"]
+        ):
+            repair = "give the row a new sample_id and rerun `annotate --force`"
+        elif differing == ["extraction_method"] and run_sample_id in {
+            s.sample_id for s in sharers
+        }:
+            repair = "rerun `annotate`"
+        else:
+            repair = "rerun `annotate --force`"
+        differences = ", ".join(
+            f"{name}: table {file.values[name]!r}, database {values[name]!r}"
+            for name in differing
+        )
+        lines.append(f"  - {file.filename}: {differences}; {repair}")
+    if lines:
+        header = (
+            f"The database holds other metadata than the table for {len(lines)} "
+            "file(s). Nothing was written."
+        )
+        raise ExportError("\n".join([header, *lines, _REPAIRS_NOTE]))
+
+
 def _sql_string(value: str) -> str:
     """`value` as a SQL string literal."""
     escaped = value.replace("'", "''")
@@ -121,12 +263,14 @@ def export_scores(
 ) -> ExportReport:
     """Write the scores of the files `metadata_csv` names to the CSV `output`.
 
-    Nothing is written when this raises for a file without a reusable run.
+    Nothing is written when this raises for a named file.
 
     Raises:
         ExportError: `config.db_path` doesn't exist, or, without
             `allow_missing`, a named file is absent from `mzml_dir` or has no
-            reusable SIRIUS run.
+            reusable SIRIUS run; or the database holds another species,
+            Ionization mode, Instrument type or extraction method for a reused
+            run than the file's row gives.
         MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
         MetadataError: the table is malformed, or a named file's row is.
         NoKdeModelError: `kde_model_path` (or, omitted, the database) gives
@@ -142,20 +286,29 @@ def export_scores(
             kde_model = resolve_kde_model(
                 session, kde_model_path, fit_kde_command="fit-kde"
             )
-            run_ids: set[int] = set()
+            reused: list[_ReusedRun] = []
             without_run: list[FileWithoutRun] = []
-            for filename, run in reusable_field_runs(
-                session, config, mzml_paths, metadata_df
-            ):
-                if run is None:
-                    without_run.append(FileWithoutRun(filename, NEEDS_SIRIUS))
+            for file in reusable_field_runs(session, config, mzml_paths, metadata_df):
+                if file.run is None:
+                    without_run.append(FileWithoutRun(file.filename, NEEDS_SIRIUS))
                 else:
-                    run_ids.add(run.run_id)
+                    reused.append(
+                        _ReusedRun(
+                            file.filename,
+                            row_sample_id(file.row),
+                            file.run.run_id,
+                            stored_metadata(file.row, file.acquisition),
+                        )
+                    )
             without_run.extend(FileWithoutRun(name, MISSING) for name in missing)
             if without_run and not allow_missing:
                 raise ExportError(_files_without_run_message(without_run))
+            _require_stored_metadata(session, reused)
             rows, unscored = _write_scores(
-                session, sorted(run_ids), kde_model.kde_model_id, output
+                session,
+                sorted({file.run_id for file in reused}),
+                kde_model.kde_model_id,
+                output,
             )
             return ExportReport(
                 kde_model_id=kde_model.kde_model_id,
