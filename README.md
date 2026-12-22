@@ -302,8 +302,10 @@ a metadata row. With `--files-from-metadata`, the table's `filename` column is
 the file list instead: only the files it names are processed, and the other
 files in the directory are ignored. Files are matched by name without
 extension, and a row with a blank `filename` names no file. A named file the
-directory lacks is listed by name as missing; the others are still annotated,
-and the run exits non-zero.
+directory lacks is listed by name as missing; the others are still annotated.
+When the batch goes through but single files failed or were missing, `annotate`
+exits with status 3. Every other error exits with status 1, so a caller can tell
+the two apart. Without `--files-from-metadata`, failed files exit with status 1.
 
 ### Planning a batch
 

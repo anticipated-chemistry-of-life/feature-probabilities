@@ -1015,7 +1015,7 @@ def test_one_file_failure_is_reported_others_succeed_and_exit_is_nonzero(
 
     result = invoke(config_path, mzml_dir, csv_path)
 
-    assert result.exit_code != 0
+    assert result.exit_code == 1
     assert "EX-002.mzML" in result.output
     assert "sirius blew up" in result.output
 
@@ -1548,13 +1548,42 @@ def test_a_named_file_absent_from_the_directory_is_reported_and_the_rest_annotat
 
     result = invoke(config_path, mzml_dir, csv_path, "--files-from-metadata")
 
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert "processed 1 mzML file(s)" in result.output
     assert "1 file(s) named in the metadata table MISSING" in result.output
     assert "  - EX-002.mzML" in result.output
     assert "FAILED" not in result.output
     with open_db(db_path) as session:
         assert len(session.scalars(select(SiriusRun)).all()) == 1
+
+
+def test_a_failed_file_of_a_listed_batch_has_its_own_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, _db_path, mzml_dir, csv_path = _listed_setup(
+        tmp_path, ["EX-001.mzML", "EX-002.mzML"]
+    )
+    fake = fake_sirius_for()
+    fake.fail_on_run = {"EX-002.mzML": RuntimeError("sirius blew up")}
+    patch_seams(monkeypatch, fake=fake)
+
+    result = invoke(config_path, mzml_dir, csv_path, "--files-from-metadata")
+
+    assert result.exit_code == 3
+    assert "sirius blew up" in result.output
+
+
+def test_a_listed_batch_that_cannot_start_keeps_exit_status_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, _db_path, mzml_dir, _csv_path = _listed_setup(tmp_path, [])
+    patch_seams(monkeypatch, fake=fake_sirius_for())
+
+    result = invoke(
+        config_path, mzml_dir, tmp_path / "absent.csv", "--files-from-metadata"
+    )
+
+    assert result.exit_code == 1
 
 
 def test_plan_without_a_database_lists_every_file_and_does_not_create_it(
@@ -1581,7 +1610,7 @@ def test_plan_omits_annotated_files_from_any_directory_and_writes_nothing(
     config_path, db_path, mzml_dir, csv_path = _listed_setup(tmp_path, ["EX-001.mzML"])
     patch_seams(monkeypatch, fake=fake_sirius_for())
     assert (
-        invoke(config_path, mzml_dir, csv_path, "--files-from-metadata").exit_code == 1
+        invoke(config_path, mzml_dir, csv_path, "--files-from-metadata").exit_code == 3
     )
     other_dir = tmp_path / "elsewhere"
     other_dir.mkdir()
