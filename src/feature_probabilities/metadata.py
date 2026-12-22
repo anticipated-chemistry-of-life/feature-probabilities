@@ -293,6 +293,26 @@ def read_acquisition(row: pd.Series, mzml_filename: str | Path) -> Acquisition:
     return Acquisition(ionization_mode=ionization_mode, instrument_type=instrument_type)
 
 
+def stored_metadata(row: pd.Series, acquisition: Acquisition) -> dict[str, str | None]:
+    """What the database holds of a file after `annotate` ran SIRIUS on `row`.
+
+    The keys are those of the `export-scores` columns. `upsert_metadata_row`
+    stores the species and the extraction method; the SIRIUS run stores the
+    acquisition.
+    """
+    return {
+        "species": _clean(row.get("taxon_scientific_name")),
+        "ionization_mode": acquisition.ionization_mode,
+        "instrument_type": acquisition.instrument_type,
+        "extraction_method": (_extra_metadata(row) or {}).get("extraction_method"),
+    }
+
+
+def row_sample_id(row: pd.Series) -> str | None:
+    """The `sample_id` `upsert_metadata_row` files `row`'s Extract under."""
+    return _clean(row.get(SAMPLE_ID_COLUMN))
+
+
 def _get_or_create[T: (Species, Extract)](
     session: Session, model: type[T], **filters: str
 ) -> T:
@@ -364,7 +384,7 @@ def upsert_metadata_row(
             `ncbi_taxid`.
     """
     path = Path(csv_path)
-    sample_id = _clean(row.get(SAMPLE_ID_COLUMN))
+    sample_id = row_sample_id(row)
     if sample_id is None:
         raise MetadataError(
             f"Metadata CSV {path}: row {int(row.name) + 2} is missing a "

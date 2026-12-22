@@ -62,8 +62,8 @@ surface:
   required). It rejects ``--db``.
 - ``--files-from-metadata`` makes the metadata table the file list: only the
   ``--mzml-dir`` files it names are processed, others are ignored, and every
-  named file the directory lacks is reported by name and makes ``main`` exit
-  non-zero once the rest is done.
+  named file the directory lacks is reported by name. A batch that goes through
+  with failed or missing files exits with `EXIT_FILES_LEFT_OUT`.
 - ``--plan`` writes to stdout, as tab-separated ``filename``/``status`` lines,
   the files without a reusable SIRIUS run (``needs_sirius``) and, with
   ``--files-from-metadata``, the named files the directory lacks
@@ -175,6 +175,10 @@ _EXPORT_COLUMNS = (
 #: `pandas.DataFrame` writer method name that produces them.
 _EXPORT_WRITERS = {".csv": "to_csv", ".parquet": "to_parquet"}
 
+#: Exit status of a `--files-from-metadata` batch that went through with files
+#: that failed or were missing. Every other error exits with status 1.
+EXIT_FILES_LEFT_OUT = 3
+
 #: The header of `--plan`'s tab-separated output.
 PLAN_COLUMNS = ("filename", "status")
 
@@ -266,14 +270,14 @@ def plan_batch(
     try:
         with Session(engine) as session:
             rows = [
-                (filename, NEEDS_SIRIUS)
-                for filename, run in reusable_field_runs(
+                (file.filename, NEEDS_SIRIUS)
+                for file in reusable_field_runs(
                     session if engine is not None else None,
                     config,
                     mzml_paths,
                     metadata_df,
                 )
-                if run is None
+                if file.run is None
             ]
     finally:
         if engine is not None:
@@ -627,7 +631,9 @@ def _required_inputs(
     default=False,
     help=(
         "Process only the --mzml-dir files the metadata table names, and "
-        "report every named file the directory lacks."
+        "report every named file the directory lacks. Exits with status "
+        f"{EXIT_FILES_LEFT_OUT} when the batch went through but files failed or "
+        "were missing."
     ),
 )
 @click.option(
@@ -723,7 +729,7 @@ def main(
 
     click.echo(_format_summary(summary))
     if summary.failures or summary.missing_files:
-        raise SystemExit(1)
+        raise SystemExit(EXIT_FILES_LEFT_OUT if files_from_metadata else 1)
 
 
 if __name__ == "__main__":

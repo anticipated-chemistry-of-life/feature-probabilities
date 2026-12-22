@@ -2,14 +2,14 @@
 
 Shared by every command that reads a directory of field mzML files with their
 metadata table, so that all of them agree on the file list and on the SIRIUS
-run cache key of a field run. Nothing here starts SIRIUS or writes to the
+caching key of a field run. Nothing here starts SIRIUS or writes to the
 database.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import PySirius
 from PySirius import DataQuality, LcmsSubmissionParameters
@@ -104,7 +104,7 @@ def field_run_request(
     """The SIRIUS run of one field mzML under the current settings.
 
     `work_dir`, `extract_id` and `recompute` only matter when SIRIUS runs;
-    none of them is part of the run cache key.
+    none of them is part of the caching key.
     """
     return SiriusRunRequest(
         input_file=mzml_path,
@@ -131,10 +131,19 @@ def find_reusable_field_run(
 ) -> SiriusRun | None:
     """The stored SIRIUS run `annotate` would reuse for `mzml_path`, if any.
 
-    The run cache key depends on the file's bytes and the settings, not on
+    The caching key depends on the file's bytes and the settings, not on
     the directory the file is in.
     """
     return find_reusable_run(session, field_run_request(config, mzml_path, acquisition))
+
+
+class FieldFile(NamedTuple):
+    """One mzML of a batch: its metadata row and the run it would reuse."""
+
+    filename: str
+    row: pd.Series
+    acquisition: Acquisition
+    run: SiriusRun | None
 
 
 def reusable_field_runs(
@@ -142,8 +151,10 @@ def reusable_field_runs(
     config: Config,
     mzml_paths: Sequence[Path],
     metadata_df: pd.DataFrame,
-) -> Iterator[tuple[str, SiriusRun | None]]:
-    """Each file's `filename` value in the table, with the run it would reuse.
+) -> Iterator[FieldFile]:
+    """Each file of `mzml_paths`, with its row and the run it would reuse.
+
+    `filename` is the file's `filename` value in the table.
 
     Every file's metadata row is read and validated, in `mzml_paths` order,
     also without a `session` (no database yet), where no file has a run.
@@ -160,4 +171,4 @@ def reusable_field_runs(
             if session is None
             else find_reusable_field_run(session, config, mzml_path, acquisition)
         )
-        yield row[FILENAME_COLUMN].strip(), run
+        yield FieldFile(row[FILENAME_COLUMN].strip(), row, acquisition, run)

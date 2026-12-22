@@ -121,7 +121,7 @@ class _DuckDBConnection(Protocol):
     def execute(self, query: str) -> _DuckDBResult: ...
 
 
-#: Version number for what a run saves. Part of the cache key, never sent
+#: Version number for what a run saves. Part of the caching key, never sent
 #: to SIRIUS: a run saved under another version is a cache miss, so a run
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
@@ -193,7 +193,7 @@ def _canonical_smiles(smiles: str) -> str:
 
 
 class _Checksums(NamedTuple):
-    """The computed part of a run's cache key; the rest is `sirius_version`."""
+    """The computed part of a run's caching key; the rest is `sirius_version`."""
 
     input_file: str
     import_params: str | None

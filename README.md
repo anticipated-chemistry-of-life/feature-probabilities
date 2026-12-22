@@ -302,8 +302,10 @@ a metadata row. With `--files-from-metadata`, the table's `filename` column is
 the file list instead: only the files it names are processed, and the other
 files in the directory are ignored. Files are matched by name without
 extension, and a row with a blank `filename` names no file. A named file the
-directory lacks is listed by name as missing; the others are still annotated,
-and the run exits non-zero.
+directory lacks is listed by name as missing; the others are still annotated.
+When the batch goes through but single files failed or were missing, `annotate`
+exits with status 3. Every other error exits with status 1, so a caller can tell
+the two apart. Without `--files-from-metadata`, failed files exit with status 1.
 
 ### Planning a batch
 
@@ -348,7 +350,7 @@ exported once. A named file that `--mzml-dir` lacks, or that has no such run,
 stops the export with its name and nothing is written. `--allow-missing`
 leaves those files out instead.
 
-`--output` is a comma-separated file with one row per proposed structure of
+`--output` is a comma-separated file with one row per structure candidate of
 every feature, sorted by `species`, `extract_id`, `run_id`, `feature_id`, then
 SIRIUS rank:
 
@@ -357,8 +359,26 @@ species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feat
 ```
 
 `species`, `extract_id` and `extraction_method` are those stored in the
-database by the `annotate` that ran SIRIUS or last reused the run. The
-densities are those of the most recently fitted calibration model, or of the
+database by the `annotate` that ran SIRIUS or last reused the run.
+
+`export-scores` compares each named file's row with what the database holds for
+its run: species name, Ionization mode, Instrument type and extraction method.
+A difference stops the export with the file, both values and the repair, also
+under `--allow-missing`, and nothing is written. The repairs are:
+
+- `extraction_method`: rerun `annotate`. It updates the Extract of the row's
+  `sample_id` without starting SIRIUS.
+- `ionization_mode`, or a `sample_id` other than the one the run was made for:
+  rerun `annotate --force`. A cached run keeps its acquisition and its Extract.
+- species: the database cannot change an Extract's species. Give the row a new
+  `sample_id` and rerun `annotate --force`.
+- files with identical bytes share one run: give their rows the same values, or
+  remove one. Rows of one `sample_id` must also agree.
+
+`--force` runs SIRIUS on every file of the table it gets, so give it a table
+with only the named rows.
+
+The densities are those of the most recently fitted calibration model, or of the
 one `--kde-model` names by its stored path, at full precision. A structure
 that model never scored keeps its row with both cells empty; `export-scores`
 computes no densities, so run `annotate` with that model to fill them.
