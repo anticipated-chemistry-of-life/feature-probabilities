@@ -60,6 +60,15 @@ surface:
   taking ``--mzml-dir``, ``--metadata-csv`` and ``--export`` from
   ``[smoke_test]`` unless passed explicitly (the two inputs are otherwise
   required). It rejects ``--db``.
+- ``--files-from-metadata`` makes the metadata table the file list: only the
+  ``--mzml-dir`` files it names are processed, others are ignored, and every
+  named file the directory lacks is reported by name and makes ``main`` exit
+  non-zero once the rest is done.
+- ``--plan`` writes to stdout, as tab-separated ``filename``/``status`` lines,
+  the files without a reusable SIRIUS run (``needs_sirius``) and, with
+  ``--files-from-metadata``, the named files the directory lacks
+  (``missing``). It never starts SIRIUS, and opens the database read-only,
+  or not at all when it doesn't exist yet.
 
 Each mzML's Ionization mode and Instrument type come from its own metadata
 row (`metadata.read_acquisition`), so one batch can mix polarities and
@@ -76,6 +85,8 @@ reaches SIRIUS, aborting the run just as a missing metadata row does.
 
 from __future__ import annotations
 
+import csv
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,8 +94,6 @@ from typing import TYPE_CHECKING
 
 import click
 import pandas as pd
-import PySirius
-from PySirius import DataQuality, LcmsSubmissionParameters
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -100,21 +109,23 @@ from feature_probabilities.config import (
     for_smoke_test,
     load_config,
 )
-from feature_probabilities.instrument import analysis_params_for_instrument_type
+from feature_probabilities.field_run import (
+    MzmlDirectoryError,
+    field_run_request,
+    find_reusable_field_run,
+    listed_mzml_files,
+    mzml_files,
+)
 from feature_probabilities.metadata import (
+    FILENAME_COLUMN,
     MetadataError,
     find_metadata_row_for_mzml,
     load_metadata_csv,
     read_acquisition,
     upsert_metadata_row,
 )
-from feature_probabilities.run_cache import (
-    RunCacheError,
-    SiriusRunRequest,
-    get_or_create_run,
-)
+from feature_probabilities.run_cache import RunCacheError, get_or_create_run
 from feature_probabilities.schema import (
-    SOURCE_KIND_FIELD_MZML,
     Annotation,
     CalibrationDensities,
     Extract,
@@ -124,6 +135,7 @@ from feature_probabilities.schema import (
     SiriusRun,
     UnknownStoredAdductError,
     create_database,
+    open_database_read_only,
 )
 from feature_probabilities.sirius import (
     Sirius,
@@ -139,15 +151,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from feature_probabilities.sirius import SiriusInterface
-
-#: Case-insensitive file extension identifying an mzML file in `--mzml-dir`.
-_MZML_SUFFIX = ".mzml"
-
-#: Aligned-feature qualities a field mzML run annotates. SIRIUS's own default
-#: (its GUI offers no other choice), followed by the STAR protocol: `BAD` and
-#: `LOWEST` features are mostly noise and rarely annotatable, and
-#: `NOT_APPLICABLE` never occurs for a peak-picked mzML import.
-ANNOTATED_QUALITIES = frozenset({DataQuality.GOOD, DataQuality.DECENT})
 
 #: `--export` output columns, one row per feature-structure-candidate pair.
 _EXPORT_COLUMNS = (
@@ -170,13 +173,18 @@ _EXPORT_COLUMNS = (
 #: `pandas.DataFrame` writer method name that produces them.
 _EXPORT_WRITERS = {".csv": "to_csv", ".parquet": "to_parquet"}
 
+#: The header of `--plan`'s tab-separated output.
+PLAN_COLUMNS = ("filename", "status")
+
+#: `--plan` status of a file without a reusable SIRIUS run.
+PLAN_NEEDS_SIRIUS = "needs_sirius"
+
+#: `--plan` status of a file the metadata table names that `--mzml-dir` lacks.
+PLAN_MISSING = "missing"
+
 
 class AnnotateError(Exception):
-    """Raised for a clean, actionable batch-level input problem.
-
-    Covers an unusable `--mzml-dir` and an unsupported `--export` file
-    extension.
-    """
+    """Raised for an unsupported `--export` file extension."""
 
 
 class NoKdeModelError(Exception):
@@ -195,6 +203,7 @@ _CLICK_EXCEPTION_ERRORS = (
     AnnotateError,
     ConfigError,
     MetadataError,
+    MzmlDirectoryError,
     NoKdeModelError,
     RunCacheError,
     SiriusCredentialsError,
@@ -230,24 +239,61 @@ class AnnotateSummary:
     kde_model_id: int
     calibration_results_seen: int
     failures: tuple[FileFailure, ...] = ()
+    missing_files: tuple[str, ...] = ()
 
 
-def _mzml_files(mzml_dir: Path) -> list[Path]:
-    """Every `--mzml-dir` mzML file, sorted by name for a deterministic order.
+def _batch_files(
+    mzml_dir: Path, metadata_df: pd.DataFrame, *, files_from_metadata: bool
+) -> tuple[list[Path], list[str]]:
+    """The mzML files to process, and the named files `mzml_dir` lacks."""
+    if files_from_metadata:
+        return listed_mzml_files(mzml_dir, metadata_df)
+    return mzml_files(mzml_dir), []
+
+
+def plan_batch(
+    config: Config,
+    *,
+    mzml_dir: Path,
+    metadata_csv: Path,
+    files_from_metadata: bool = False,
+) -> list[tuple[str, str]]:
+    """The `(filename, status)` rows `--plan` prints, without changing anything.
+
+    One `PLAN_NEEDS_SIRIUS` row per file `annotate_batch` would run SIRIUS
+    on, then one `PLAN_MISSING` row per file the metadata table names that
+    `mzml_dir` lacks. `filename` is the file's `filename` value in the table.
 
     Raises:
-        AnnotateError: `mzml_dir` doesn't exist or isn't a directory.
+        MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
+        MetadataError: as `annotate_batch`.
     """
-    if not mzml_dir.is_dir():
-        raise AnnotateError(f"mzML directory not found: {mzml_dir}")
-    return sorted(
-        (
-            path
-            for path in mzml_dir.iterdir()
-            if path.is_file() and path.suffix.lower() == _MZML_SUFFIX
-        ),
-        key=lambda path: path.name,
+    metadata_df = load_metadata_csv(metadata_csv)
+    mzml_paths, missing = _batch_files(
+        mzml_dir, metadata_df, files_from_metadata=files_from_metadata
     )
+    engine = (
+        open_database_read_only(config.db_path)
+        if Path(config.db_path).is_file()
+        else None
+    )
+    rows: list[tuple[str, str]] = []
+    try:
+        with Session(engine) as session:
+            for mzml_path in mzml_paths:
+                row = find_metadata_row_for_mzml(metadata_df, mzml_path)
+                acquisition = read_acquisition(row, mzml_path)
+                if (
+                    engine is None
+                    or find_reusable_field_run(session, config, mzml_path, acquisition)
+                    is None
+                ):
+                    rows.append((row[FILENAME_COLUMN].strip(), PLAN_NEEDS_SIRIUS))
+    finally:
+        if engine is not None:
+            engine.dispose()
+    rows.extend((name, PLAN_MISSING) for name in missing)
+    return rows
 
 
 def _resolve_kde_model(
@@ -364,8 +410,12 @@ def annotate_batch(
     force: bool = False,
     export_path: Path | None = None,
     fit_kde_command: str = "fit-kde",
+    files_from_metadata: bool = False,
 ) -> AnnotateSummary:
     """Upsert `metadata_csv` and run every `mzml_dir` file through cache-aware SIRIUS.
+
+    With `files_from_metadata`, only the files `metadata_csv` names are run,
+    and those `mzml_dir` lacks are returned as `missing_files`.
 
     Resolves the `kde_models` row to apply (`_resolve_kde_model`) and loads
     its per-Ionization-mode KDEs once, up front. For each mzML file
@@ -401,8 +451,8 @@ def annotate_batch(
         NoKdeModelError: `kde_model_path` doesn't resolve to a `kde_models`
             row, or its artifact is incompatible (a mode lacks a KDE, or a
             density is not over CSI:FingerID score alone).
-        AnnotateError: `mzml_dir` doesn't exist or isn't a directory, or
-            `export_path`'s extension is unsupported.
+        MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
+        AnnotateError: `export_path`'s extension is unsupported.
         MetadataError: `metadata_csv` is malformed, or an mzML file has no
             matching metadata row, or its row lacks a valid
             `ionization_mode` or a known `instrument_model`.
@@ -423,10 +473,10 @@ def annotate_batch(
         _export_writer_name(export_path) if export_path is not None else None
     )
 
-    mzml_paths = _mzml_files(mzml_dir)
     metadata_df = load_metadata_csv(metadata_csv)
-
-    import_params = LcmsSubmissionParameters(**config.sirius.import_params)
+    mzml_paths, missing_files = _batch_files(
+        mzml_dir, metadata_df, files_from_metadata=files_from_metadata
+    )
 
     files_processed = 0
     cache_hits = 0
@@ -440,23 +490,13 @@ def annotate_batch(
         acquisition = read_acquisition(row, mzml_path)
         extract = upsert_metadata_row(session, row, csv_path=metadata_csv)
 
-        request = SiriusRunRequest(
-            input_file=mzml_path,
-            project_path=work_dir / "projects" / mzml_path.stem,
-            source_kind=SOURCE_KIND_FIELD_MZML,
+        request = field_run_request(
+            config,
+            mzml_path,
+            acquisition,
+            work_dir=work_dir,
             extract_id=extract.extract_id,
-            import_params=import_params,
-            analysis_params=analysis_params_for_instrument_type(
-                config.sirius.analysis_params,
-                acquisition.instrument_type,
-                recompute=force,
-            ),
-            sirius_version=config.required_sirius_version,
-            pysirius_client_version=PySirius.__version__,
-            ionization_mode=acquisition.ionization_mode,
-            instrument_type=acquisition.instrument_type,
-            annotated_qualities=ANNOTATED_QUALITIES,
-            top_k=config.sirius.top_k,
+            recompute=force,
         )
         try:
             result = get_or_create_run(session, sirius, request, force=force)
@@ -500,6 +540,7 @@ def annotate_batch(
         kde_model_id=kde_model.kde_model_id,
         calibration_results_seen=calibration_results_seen,
         failures=tuple(failures),
+        missing_files=tuple(missing_files),
     )
 
 
@@ -520,7 +561,20 @@ def _format_summary(summary: AnnotateSummary) -> str:
             f"  - {failure.mzml_path.name}: {failure.error}"
             for failure in summary.failures
         )
+    if summary.missing_files:
+        lines.append(
+            f"{len(summary.missing_files)} file(s) named in the metadata table "
+            "MISSING from --mzml-dir:"
+        )
+        lines.extend(f"  - {name}" for name in summary.missing_files)
     return "\n".join(lines)
+
+
+def _write_plan(rows: Sequence[tuple[str, str]]) -> None:
+    """Write `--plan`'s header and rows to stdout, tab-separated."""
+    writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    writer.writerow(PLAN_COLUMNS)
+    writer.writerows(rows)
 
 
 def _required_inputs(
@@ -616,6 +670,26 @@ def _required_inputs(
         "input and the export to its [smoke_test] values."
     ),
 )
+@click.option(
+    "--files-from-metadata",
+    "files_from_metadata",
+    is_flag=True,
+    default=False,
+    help=(
+        "Process only the --mzml-dir files the metadata table names, and "
+        "report every named file the directory lacks."
+    ),
+)
+@click.option(
+    "--plan",
+    is_flag=True,
+    default=False,
+    help=(
+        "Only list, tab-separated on stdout, the files without a reusable "
+        "SIRIUS run (and, with --files-from-metadata, those missing from "
+        "--mzml-dir). Starts no SIRIUS and changes nothing."
+    ),
+)
 def main(
     config_path: Path | None,
     db_path: str | None,
@@ -625,10 +699,20 @@ def main(
     force: bool,
     export_path: Path | None,
     smoke_test: bool,
+    files_from_metadata: bool,
+    plan: bool,
 ) -> None:
     """Upsert batch metadata, run new mzML files through cache-aware SIRIUS, and calibrate."""
     if smoke_test and db_path is not None:
         raise click.UsageError("--smoke-test cannot be combined with --db.")
+    if plan:
+        for option, given in (
+            ("--force", force),
+            ("--export", export_path is not None),
+            ("--kde-model", kde_model_path is not None),
+        ):
+            if given:
+                raise click.UsageError(f"--plan cannot be combined with {option}.")
     if not smoke_test:
         # Fail on a missing input before touching the config; --smoke-test
         # can only fill its defaults in once the config is loaded.
@@ -646,6 +730,16 @@ def main(
             export_path = export_path or Path(smoke_test_config.export_path)
             fit_kde_command = "fit-kde --smoke-test"
         mzml_dir, metadata_csv = _required_inputs(mzml_dir, metadata_csv)
+        if plan:
+            _write_plan(
+                plan_batch(
+                    config,
+                    mzml_dir=mzml_dir,
+                    metadata_csv=metadata_csv,
+                    files_from_metadata=files_from_metadata,
+                )
+            )
+            return
         engine = create_database(config.db_path)
         try:
             sirius = Sirius(headless=True)
@@ -665,6 +759,7 @@ def main(
                         force=force,
                         export_path=export_path,
                         fit_kde_command=fit_kde_command,
+                        files_from_metadata=files_from_metadata,
                     )
             finally:
                 # Covers runs that end before or without a per-file
@@ -677,7 +772,7 @@ def main(
         raise click.ClickException(str(exc)) from exc
 
     click.echo(_format_summary(summary))
-    if summary.failures:
+    if summary.failures or summary.missing_files:
         raise SystemExit(1)
 
 

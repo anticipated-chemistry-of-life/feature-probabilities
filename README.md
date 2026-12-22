@@ -294,6 +294,41 @@ blank or invalid `ionization_mode`, or an `instrument_model` with no known
 Instrument type fails the run with an error naming the file, just like an
 mzML with no metadata row.
 
+### The metadata table as the file list
+
+By default `annotate` processes every mzML file in `--mzml-dir`, and each needs
+a metadata row. With `--files-from-metadata`, the table's `filename` column is
+the file list instead: only the files it names are processed, and the other
+files in the directory are ignored. Files are matched by name without
+extension, and a row with a blank `filename` names no file. A named file the
+directory lacks is listed by name as missing; the others are still annotated,
+and the run exits non-zero.
+
+### Planning a batch
+
+`--plan` takes the same inputs and only lists what there is left to do. It
+never starts SIRIUS and never changes the database, which it does not create
+when it is absent. It writes tab-separated lines to stdout:
+
+```
+filename	status
+run_002.mzML	needs_sirius
+run_003.mzML	missing
+```
+
+`filename` is the value of the file's `filename` cell. `needs_sirius` marks a
+file without a reusable SIRIUS run under the current settings (see [SIRIUS run
+cache](#sirius-run-cache); the directory the file is in plays no part).
+`missing` marks a named file that `--mzml-dir` lacks, and only appears with
+`--files-from-metadata`. Files with a reusable run are not listed, so a batch
+with nothing left to do prints the header alone. Metadata errors fail the plan
+as they fail `annotate`. `--plan` cannot be combined with `--force`, `--export`
+or `--kde-model`.
+
+```
+annotate --mzml-dir mzml --metadata-csv metadata.tsv --files-from-metadata --plan
+```
+
 ## Smoke test
 
 `--smoke-test` runs the whole pipeline on a small, isolated input so a change
