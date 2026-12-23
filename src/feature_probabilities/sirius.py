@@ -48,6 +48,7 @@ from PySirius import (
     PySiriusAPI,
     SiriusSDK,
     StructureCandidateFormula,
+    StructureCandidateOptField,
     UseHeuristic,
 )
 from PySirius.exceptions import NotFoundException
@@ -506,6 +507,7 @@ class Sirius:
                 page=0,
                 size=top_k,
                 sort=[_BEST_CSI_SCORE_FIRST],
+                opt_fields=[StructureCandidateOptField.DBLINKS],
             )
             rows.extend(
                 FeatureStructureCandidate(feature=feature, candidate=candidate)

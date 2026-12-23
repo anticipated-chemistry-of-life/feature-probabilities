@@ -37,6 +37,8 @@ from feature_probabilities.schema import (
     Feature,
     FormulaCandidate,
     KdeModel,
+    Molecule,
+    MoleculeLink,
     SiriusRun,
     create_database,
 )
@@ -179,12 +181,23 @@ def annotate_and_check(
             annotated_formula_candidate_ids = set(
                 session.scalars(select(Annotation.formula_candidate_id))
             )
+            molecules = session.scalars(select(Molecule)).all()
+            links = session.scalars(select(MoleculeLink)).all()
     finally:
         engine.dispose()
 
     assert features
     detected = [adduct for feature in features for adduct in feature.detected_adducts]
     assert set(detected) <= set(ADDUCTS)
+    assert any(molecule.name for molecule in molecules)
+    assert any(molecule.inchi for molecule in molecules)
+    assert all(
+        molecule.inchi.startswith("InChI=1S/")
+        for molecule in molecules
+        if molecule.inchi
+    )
+    assert any(link.database == "PubChem" and link.link_id for link in links)
+    assert all(link.link_id != "null" for link in links)
 
     assert formula_candidates
     assert all(

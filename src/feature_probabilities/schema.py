@@ -1,4 +1,4 @@
-"""The single-source-of-truth DuckDB schema: SQLAlchemy models for all ten tables.
+"""The single-source-of-truth DuckDB schema: SQLAlchemy models for every table.
 
 Every table the pipeline writes to is defined exactly once, here, as a
 SQLAlchemy ORM model. There is no hand-maintained SQL DDL file to drift out of
@@ -8,13 +8,14 @@ dialect.
 
 Table shape and FK-respecting insert order (species must exist before
 extracts, extracts before sirius_runs, sirius_runs before features, features
-before formula_candidates, molecules/formula_candidates before annotations,
-formula_candidates before compound_classes, annotations before
-calibration_densities):
+before formula_candidates, molecules before molecule_links,
+molecules/formula_candidates before annotations, formula_candidates before
+compound_classes, annotations before calibration_densities):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
--> ``formula_candidates`` -> ``annotations``/``compound_classes`` ->
-``kde_models`` -> ``calibration_densities``
+-> ``formula_candidates``/``molecule_links`` ->
+``annotations``/``compound_classes`` -> ``kde_models`` ->
+``calibration_densities``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
@@ -202,10 +203,11 @@ class Feature(Base):
     true_adduct: Mapped[str | None] = mapped_column(ADDUCT_TYPE)
 
 
-#: Id sequences of `molecules`, `formula_candidates`, `annotations` and
-#: `compound_classes`, exposed so ids can also be allocated in bulk (`nextval`
-#: over many rows) rather than one row at a time.
+#: Id sequences of `molecules`, `molecule_links`, `formula_candidates`,
+#: `annotations` and `compound_classes`, exposed so ids can also be allocated
+#: in bulk (`nextval` over many rows) rather than one row at a time.
 MOLECULE_ID_SEQUENCE = sa.Sequence("molecules_molecule_id_seq")
+MOLECULE_LINK_ID_SEQUENCE = sa.Sequence("molecule_links_molecule_link_id_seq")
 FORMULA_CANDIDATE_ID_SEQUENCE = sa.Sequence(
     "formula_candidates_formula_candidate_id_seq"
 )
@@ -242,7 +244,10 @@ class Molecule(Base):
     ``StructureCandidateFormula.inchiKey`` returns it -- no truncation step,
     since SIRIUS never returns a longer key. ``smiles`` is RDKit-canonicalized
     with stereochemistry stripped before insert, or stored verbatim when
-    RDKit can't parse it.
+    RDKit can't parse it. ``inchi`` is RDKit's InChI of SIRIUS's SMILES,
+    stereochemistry included, and NULL when RDKit can't produce one. ``name``
+    is SIRIUS's structure name. Every column holds what the first run that
+    stored the Molecule reported.
     """
 
     __tablename__ = "molecules"
@@ -255,6 +260,31 @@ class Molecule(Base):
     )
     smiles: Mapped[str] = mapped_column(sa.String)
     molecular_formula: Mapped[str] = mapped_column(sa.String)
+    name: Mapped[str | None] = mapped_column(sa.String)
+    inchi: Mapped[str | None] = mapped_column(sa.String)
+
+
+class MoleculeLink(Base):
+    """One entry of a Molecule in a structure database, PubChem included.
+
+    ``database`` and ``link_id`` are SIRIUS's `DBLink.name` and `DBLink.id`;
+    ``link_id`` is NULL where SIRIUS returns none, which it spells as the text
+    ``null``.
+    """
+
+    __tablename__ = "molecule_links"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "molecule_id", "database", "link_id", name="uq_molecule_links"
+        ),
+    )
+
+    molecule_link_id: Mapped[int] = mapped_column(
+        sa.Integer, MOLECULE_LINK_ID_SEQUENCE, primary_key=True
+    )
+    molecule_id: Mapped[int] = mapped_column(sa.ForeignKey("molecules.molecule_id"))
+    database: Mapped[str] = mapped_column(sa.String)
+    link_id: Mapped[str | None] = mapped_column(sa.String)
 
 
 class FormulaCandidate(Base):
@@ -409,7 +439,7 @@ class CalibrationDensities(Base):
 
 
 def create_database(db_path: str | Path) -> Engine:
-    """Open (creating if needed) the DuckDB file at ``db_path`` with all ten tables.
+    """Open (creating if needed) the DuckDB file at ``db_path`` with every table.
 
     Safe to call on every CLI startup to guarantee the schema exists before
     writing. A new or empty database gets the tables; one that already has
