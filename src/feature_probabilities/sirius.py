@@ -5,11 +5,13 @@ shutdown (and lazy restart after it), project lifecycle, importing spectra
 (both the pre-picked and mzML/peak-picking paths), submitting an analysis job
 (with a stall watchdog that kills a deadlocked SIRIUS), and reading back each
 feature's formula candidates, its Top-k structure candidates joined with its
-ion mass, and the best-matching compound classes of formula candidates. It
-deliberately does **not** know about rerun-avoidance caching or DuckDB
-persistence (`sirius_runs` cache lookups and `features`/`formula_candidates`/
-`annotations`/`molecules`/`compound_classes` row persistence): that ties this
-wrapper together with `checksums.py` and `schema.py` in a later ticket (#19).
+ion mass, and CANOPUS's predictions for formula candidates: the best-matching
+compound classes and the full ClassyFire prediction. It deliberately does
+**not** know about rerun-avoidance caching or DuckDB persistence
+(`sirius_runs` cache lookups and `features`/`formula_candidates`/
+`annotations`/`molecules`/`molecule_links`/`compound_classes` row
+persistence): that ties this wrapper together with `checksums.py` and
+`schema.py` in a later ticket (#19).
 This module never imports either.
 
 `SiriusInterface` is the structural contract (a `typing.Protocol`) both this
@@ -33,7 +35,9 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from math import isnan
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from dotenv import load_dotenv
@@ -135,6 +139,101 @@ FormulaCandidateKey = tuple[str, str]
 
 
 @dataclass(frozen=True, slots=True)
+class FormulaCandidateSummary:
+    """What is kept of one Formula candidate.
+
+    A PySirius `FormulaCandidate` also carries a fragmentation tree and an
+    annotated spectrum, tens of KB together, which only the mass errors are
+    computed from; a chunk holds thousands of candidates, so none of them
+    outlives its page. A value SIRIUS gave none for is None; `adduct` is as
+    SIRIUS spells it.
+    """
+
+    molecular_formula: str | None
+    adduct: str | None
+    rank: int | None
+    sirius_score: float | None
+    sirius_score_normalized: float | None
+    tree_score: float | None
+    isotope_score: float | None
+    explained_peaks: int | None
+    explained_intensity: float | None
+    signed_median_mass_error_ppm: float | None
+    absolute_median_mass_error_ppm: float | None
+    precursor_mass_error_ppm: float | None
+    lipid_class: str | None
+    #: The best-matching compound classes; None without a CANOPUS prediction.
+    compound_classes: CompoundClasses | None
+
+
+def _nan_to_none(number: float | None) -> float | None:
+    """`number`, or None when SIRIUS gave no value, which it spells NaN."""
+    return None if number is None or isnan(number) else number
+
+
+def _theoretical_ion_mass(candidate: FormulaCandidate) -> float | None:
+    """The monoisotopic ion mass of `candidate`, when SIRIUS gives one.
+
+    From its annotated spectrum, which only a Feature with MS2 has, else from
+    the first peak of its simulated isotope pattern.
+    """
+    spectrum = candidate.annotated_spectrum
+    if spectrum and spectrum.spectrum_annotation:
+        return _nan_to_none(spectrum.spectrum_annotation.exact_mass)
+    annotation = candidate.isotope_pattern_annotation
+    pattern = annotation.simulated_pattern if annotation else None
+    return _nan_to_none(pattern.peaks[0].mz) if pattern and pattern.peaks else None
+
+
+def summarise_formula_candidate(
+    candidate: FormulaCandidate, ion_mass: float | None
+) -> FormulaCandidateSummary:
+    """`candidate` reduced to what is kept of it, its mass errors (ADR 0007) included.
+
+    `ion_mass` is its Feature's.
+    """
+    tree = candidate.fragmentation_tree
+    fragments = (tree.fragments if tree else None) or []
+    # A fragment without intensity was not measured, and its deviation is a
+    # placeholder 0.0.
+    absolute_errors = [
+        abs(fragment.mass_deviation_ppm)
+        for fragment in fragments
+        if fragment.intensity and _nan_to_none(fragment.mass_deviation_ppm) is not None
+    ]
+    # The tree's root, its first fragment, is the precursor.
+    if fragments and fragments[0].intensity:
+        precursor_error = _nan_to_none(fragments[0].mass_deviation_ppm)
+    else:
+        exact_mass = _theoretical_ion_mass(candidate)
+        precursor_error = (
+            (ion_mass - exact_mass) / exact_mass * 1e6
+            if ion_mass is not None and exact_mass
+            else None
+        )
+    deviation = candidate.median_mass_deviation
+    lipid = candidate.lipid_annotation
+    return FormulaCandidateSummary(
+        molecular_formula=candidate.molecular_formula,
+        adduct=candidate.adduct,
+        rank=candidate.rank,
+        sirius_score=_nan_to_none(candidate.sirius_score),
+        sirius_score_normalized=_nan_to_none(candidate.sirius_score_normalized),
+        tree_score=_nan_to_none(candidate.tree_score),
+        isotope_score=_nan_to_none(candidate.isotope_score),
+        explained_peaks=candidate.num_of_explained_peaks,
+        explained_intensity=_nan_to_none(candidate.total_explained_intensity),
+        signed_median_mass_error_ppm=_nan_to_none(deviation.ppm) if deviation else None,
+        absolute_median_mass_error_ppm=median(absolute_errors)
+        if absolute_errors
+        else None,
+        precursor_mass_error_ppm=precursor_error,
+        lipid_class=lipid.lipid_species if lipid else None,
+        compound_classes=candidate.compound_classes,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CanopusClasses:
     """What CANOPUS predicted for one Formula candidate.
 
@@ -220,17 +319,15 @@ class SiriusInterface(Protocol):
 
     def get_formula_candidates(
         self, features: Sequence[AlignedFeature]
-    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+    ) -> dict[FormulaCandidateKey, FormulaCandidateSummary]:
         """Every Formula candidate of each of `features` in the current project.
 
         All of them, with or without structure candidates, keyed as
-        `get_compound_classes` takes them (CONTEXT.md's Formula candidate). A
+        `get_compound_classes` takes them (GLOSSARY.md's Formula candidate). A
         feature without any contributes no entry. Callers pass only the
         features the analysis job ran on.
 
-        Each carries its statistics, lipid annotation, fragmentation tree, the
-        annotated spectrum or, without MS2, the isotope pattern annotation,
-        and, when CANOPUS predicted it, its best-matching compound classes.
+        Each is reduced by `summarise_formula_candidate` as its page is read.
         """
         ...
 
@@ -251,7 +348,8 @@ class SiriusInterface(Protocol):
         ...
 
     def get_compound_classes(
-        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+        self,
+        formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidateSummary],
     ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         """CANOPUS's predictions for `formula_candidates` in the current project.
 
@@ -526,10 +624,10 @@ class Sirius:
 
     def get_formula_candidates(
         self, features: Sequence[AlignedFeature]
-    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+    ) -> dict[FormulaCandidateKey, FormulaCandidateSummary]:
         project_id = self._require_project_id()
         features_api = self._api.features()
-        candidates: dict[FormulaCandidateKey, FormulaCandidate] = {}
+        candidates: dict[FormulaCandidateKey, FormulaCandidateSummary] = {}
         for feature in features:
             opt_fields = [*_FORMULA_CANDIDATE_OPT_FIELDS, _ion_mass_opt_field(feature)]
             page_number, page_count = 0, 1
@@ -543,7 +641,7 @@ class Sirius:
                 )
                 for candidate in page.content or []:
                     candidates[(feature.aligned_feature_id, candidate.formula_id)] = (
-                        candidate
+                        summarise_formula_candidate(candidate, feature.ion_mass)
                     )
                 page_count = page.page.total_pages
                 page_number += 1
@@ -573,7 +671,8 @@ class Sirius:
         return rows
 
     def get_compound_classes(
-        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+        self,
+        formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidateSummary],
     ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         project_id = self._require_project_id()
         features_api = self._api.features()

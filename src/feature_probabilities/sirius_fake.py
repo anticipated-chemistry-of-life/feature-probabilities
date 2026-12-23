@@ -32,7 +32,8 @@ structure candidates (all of them, not only the Top-k) imply their formula
 candidates, ranked in order of appearance. `canned_formula_candidates`
 (falling back to `default_formula_candidates`), each a mapping from
 `(aligned_feature_id, formula_id)`, adds formula candidates without a
-structure candidate and replaces implied ones.
+structure candidate and replaces implied ones. Both come back reduced by
+`sirius.summarise_formula_candidate`, as from the real wrapper.
 
 As with the real wrapper, a feature carries its `top_annotations` only once
 `run` has succeeded on the current file: `get_features` leaves them off
@@ -44,11 +45,14 @@ each a mapping from `(aligned_feature_id, formula_id)` to that formula
 candidate's best-matching compound classes. A requested formula candidate
 missing from the mapping is one CANOPUS made no prediction for, and is
 absent from the result, as with the real wrapper.
+`canned_classy_fire_predictions`, keyed the same way, adds the full
+ClassyFire prediction of a formula candidate that has canned compound
+classes; without an entry that prediction is empty.
 
 Every call that would talk to a real SIRIUS process is recorded
-(`create_project_calls`, `import_spectra_calls`, `run_calls`,
-`compound_classes_calls`), so a test can assert a cache hit made zero such
-calls without inspecting any other internal state.
+(`create_project_calls`, `import_spectra_calls`, `run_calls`), so a test can
+assert a cache hit made zero such calls without inspecting any other internal
+state.
 
 `fail_on_run` simulates a SIRIUS analysis-job failure for one specific
 chunk/file (issue #21's batch-resilience acceptance criteria): keyed by
@@ -85,7 +89,9 @@ from .sirius import (
     CanopusClasses,
     FeatureStructureCandidate,
     FormulaCandidateKey,
+    FormulaCandidateSummary,
     NoActiveProjectError,
+    summarise_formula_candidate,
 )
 
 #: Version string `FakeSirius` reports by default; override via the
@@ -201,10 +207,6 @@ class FakeSirius:
     )
     #: Every `JobSubmission` passed to `run`, in order.
     run_calls: list[JobSubmission] = field(default_factory=list, init=False)
-    #: The formula candidate keys of every `get_compound_classes` call, in order.
-    compound_classes_calls: list[list[FormulaCandidateKey]] = field(
-        default_factory=list, init=False
-    )
     #: Number of `close_project` calls, so a test can assert a batch closed
     #: every project it created without inspecting any other state.
     close_project_calls: int = field(default=0, init=False)
@@ -273,7 +275,7 @@ class FakeSirius:
 
     def get_formula_candidates(
         self, features: Sequence[AlignedFeature]
-    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+    ) -> dict[FormulaCandidateKey, FormulaCandidateSummary]:
         self._require_project()
         explicit = self.default_formula_candidates
         if self._current_spectra_file is not None:
@@ -294,13 +296,18 @@ class FakeSirius:
                     adduct=row.candidate.adduct,
                     rank=rank,
                 )
-        requested = {feature.aligned_feature_id for feature in features}
+        ion_masses = {
+            feature.aligned_feature_id: feature.ion_mass for feature in features
+        }
         candidates.update(
             (key, candidate)
             for key, candidate in explicit.items()
-            if key[0] in requested
+            if key[0] in ion_masses
         )
-        return candidates
+        return {
+            key: summarise_formula_candidate(candidate, ion_masses[key[0]])
+            for key, candidate in candidates.items()
+        }
 
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
@@ -330,10 +337,10 @@ class FakeSirius:
         return rows_by_feature
 
     def get_compound_classes(
-        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+        self,
+        formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidateSummary],
     ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         self._require_project()
-        self.compound_classes_calls.append(list(formula_candidates))
         classes = self.default_compound_classes
         predictions: dict[FormulaCandidateKey, list[CompoundClass]] = {}
         if self._current_spectra_file is not None:

@@ -42,7 +42,8 @@ from annotate_helpers import (
     write_csv,
     write_mzml_dir,
 )
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
+from db_helpers import add_formula_candidate
 from PySirius import DataQuality
 from scipy.stats import gaussian_kde
 from sqlalchemy import select
@@ -445,15 +446,9 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
         )
         session.add(feature)
         session.flush()
-        formula_candidate = FormulaCandidate(
-            feature_id=feature.feature_id,
-            formula_id="gt-formula-1",
-            molecular_formula="C2H6O",
-            adduct="[M+H-H2O]+",
-            rank=1,
+        formula_candidate = add_formula_candidate(
+            session, feature.feature_id, adduct="[M+H-H2O]+", formula_id="gt-formula-1"
         )
-        session.add(formula_candidate)
-        session.flush()
         annotation = Annotation(
             feature_id=feature.feature_id,
             molecule_id=molecule.molecule_id,
@@ -1082,7 +1077,7 @@ def test_export_writes_one_csv_row_per_annotation(
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
+    fake = fake_sirius_for(adduct="[M + Na]+")
     patch_seams(monkeypatch, fake=fake)
 
     db_path = tmp_path / "db" / "database.duckdb"
@@ -1104,7 +1099,22 @@ def test_export_writes_one_csv_row_per_annotation(
     assert row["csi_score"] == pytest.approx(-100.0)
     assert np.isfinite(row["log_correct_density"])
     assert np.isfinite(row["log_incorrect_density"])
-    assert list(df.columns[-2:]) == ["log_correct_density", "log_incorrect_density"]
+    assert row["adduct"] == "[M+Na]+"
+    assert list(df.columns) == [
+        "annotation_id",
+        "feature_id",
+        "external_feature_id",
+        "sample_id",
+        "ion_mass",
+        "molecule_id",
+        "inchikey",
+        "smiles",
+        "csi_score",
+        "rank",
+        "adduct",
+        "log_correct_density",
+        "log_incorrect_density",
+    ]
 
 
 def test_export_writes_parquet_when_given_a_parquet_extension(
@@ -1699,7 +1709,7 @@ def test_plan_refuses_options_that_only_apply_to_annotating(
 def test_a_database_with_an_old_layout_is_refused_before_any_sirius_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    old_layout_database: Callable[[Path], bytes],
+    old_layout_database: Callable[[Path], Callable[[Result], None]],
     extra_args: list[str],
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
@@ -1707,11 +1717,8 @@ def test_a_database_with_an_old_layout_is_refused_before_any_sirius_work(
     forbid_sirius(monkeypatch)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    before = old_layout_database(db_path)
+    assert_refused = old_layout_database(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path, *extra_args)
 
-    assert result.exit_code == 1, result.output
-    assert str(db_path) in result.output
-    assert "Regenerate" in result.output
-    assert db_path.read_bytes() == before
+    assert_refused(result)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner, Result
+from db_helpers import add_formula_candidate
 from scipy.stats import gaussian_kde
 from sqlalchemy import insert as sa_insert
 from sqlalchemy import select
@@ -134,15 +135,9 @@ def _formula_candidate(
         )
     ).one_or_none()
     if formula_candidate is None:
-        formula_candidate = FormulaCandidate(
-            feature_id=feature.feature_id,
-            formula_id=formula_id,
-            molecular_formula="C2H6O",
-            adduct=adduct,
-            rank=1,
+        formula_candidate = add_formula_candidate(
+            session, feature.feature_id, adduct=adduct, formula_id=formula_id
         )
-        session.add(formula_candidate)
-        session.flush()
     return formula_candidate
 
 
@@ -968,17 +963,14 @@ def test_the_diagnostic_leaves_the_artifact_and_model_record_pooled(
 
 
 def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
-    tmp_path: Path, old_layout_database: Callable[[Path], bytes]
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
 ) -> None:
     db_path = tmp_path / "database.duckdb"
     output_path = tmp_path / "model.pkl"
     config_path = _write_config(tmp_path, db_path, output_path)
-    before = old_layout_database(db_path)
+    assert_refused = old_layout_database(db_path)
 
     result = CliRunner().invoke(main, ["--config", str(config_path)])
 
-    assert result.exit_code == 1, result.output
-    assert str(db_path) in result.output
-    assert "Regenerate" in result.output
-    assert db_path.read_bytes() == before
+    assert_refused(result)
     assert not output_path.exists()

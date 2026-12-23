@@ -1506,7 +1506,11 @@ def test_compound_classes_are_stored_for_every_predicted_formula_candidate(
 
 
 def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
-    """Probability 0.5 or more; lineage and alternatives are not stored again."""
+    """Probability 0.5 or more; lineage and alternatives are not stored again.
+
+    A lineage class and an alternative above the threshold would be stored a
+    second time if they were not left out.
+    """
     input_file = _write_input_file(tmp_path)
 
     def classy_fire(name: str, class_id: int, probability: float) -> CompoundClass:
@@ -1520,12 +1524,14 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         )
 
     kingdom = classy_fire("Organic compounds", 1, 0.3)
+    superclass = classy_fire("Organoheterocyclic compounds", 6, 0.9)
     alternative = classy_fire("Indoles", 2, 0.8)
     fake = _fake_for(input_file)
     fake.canned_compound_classes = {
         input_file: {
             ("feat-1", "formula-1"): CompoundClasses(
-                classy_fire_lineage=[kingdom], classy_fire_alternatives=[alternative]
+                classy_fire_lineage=[kingdom, superclass],
+                classy_fire_alternatives=[alternative],
             )
         }
     }
@@ -1533,6 +1539,7 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         input_file: {
             ("feat-1", "formula-1"): [
                 kingdom,
+                superclass,
                 alternative,
                 classy_fire("Just below", 3, 0.4999),
                 classy_fire("At the threshold", 4, 0.5),
@@ -1557,6 +1564,7 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         assert sorted(tuple(row) for row in stored) == [
             ("classyfire_alternative", "Indoles", 2, 0.8, None),
             ("classyfire_lineage", "Organic compounds", 1, 0.3, 0),
+            ("classyfire_lineage", "Organoheterocyclic compounds", 6, 0.9, 1),
             ("classyfire_other", "Above", 5, 0.7, None),
             ("classyfire_other", "At the threshold", 4, 0.5, None),
         ]
@@ -1640,6 +1648,50 @@ def test_confidence_scores_qualities_and_expansive_search_are_stored_on_features
     assert stored.adduct_quality == "LOWEST"
     assert stored.expansive_search_state == "APPROXIMATE"
     assert stored.expanded_databases == ["PUBCHEM"]
+
+
+class _ReadsDifferAfterTheJob(FakeSirius):
+    """Every Feature column a read gives differs once the job has run."""
+
+    def get_features(self) -> list[AlignedFeature]:
+        features = super().get_features()
+        if not self.run_calls:
+            return features
+        return [
+            feature.model_copy(
+                update={
+                    "ion_mass": 999.0,
+                    "detected_adducts": ["[M+Na]+"],
+                    "quality": DataQuality.BAD,
+                    "qualities": {"PEAK_QUALITY": DataQuality.BAD},
+                }
+            )
+            for feature in features
+        ]
+
+
+def test_only_top_annotations_are_taken_from_the_read_after_the_job(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    feature = _annotated_feature(
+        "feat-1",
+        top_annotations=FeatureAnnotations(confidence_exact_match=0.25),
+        qualities={"PEAK_QUALITY": DataQuality.GOOD},
+    )
+    feature.quality = DataQuality.DECENT
+    fake = _ReadsDifferAfterTheJob(canned_features={input_file: [feature]})
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.scalars(select(Feature)).one()
+        assert stored.confidence_score_exact == 0.25
+        assert stored.ion_mass == 301.1234
+        assert stored.detected_adducts == ["[M+H]+"]
+        assert stored.quality == "DECENT"
+        assert stored.peak_quality == "GOOD"
 
 
 def test_an_infinitely_low_and_a_missing_confidence_score_stay_distinct(
