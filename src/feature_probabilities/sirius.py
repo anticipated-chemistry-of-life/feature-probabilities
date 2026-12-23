@@ -39,6 +39,7 @@ from dotenv import load_dotenv
 from PySirius import (
     AccountCredentials,
     AlignedFeature,
+    AlignedFeatureOptField,
     CompoundClasses,
     JobProgress,
     JobState,
@@ -177,6 +178,10 @@ class SiriusInterface(Protocol):
 
     def get_features(self) -> list[AlignedFeature]:
         """Every aligned feature for the current project, independent of whether it matched any structure candidate.
+
+        Each carries its `qualities` and, once an analysis job has run on it,
+        its `top_annotations`: the Confidence scores and Expansive search
+        state.
 
         Exposed as its own seam member per issue #9's Testing Decisions (the
         Sirius wrapper's interface explicitly lists `get_aligned_features`
@@ -450,7 +455,13 @@ class Sirius:
 
     def get_features(self) -> list[AlignedFeature]:
         project_id = self._require_project_id()
-        return self._api.features().get_aligned_features(project_id)
+        return self._api.features().get_aligned_features(
+            project_id,
+            opt_fields=[
+                AlignedFeatureOptField.TOPANNOTATIONS,
+                AlignedFeatureOptField.QUALITIES,
+            ],
+        )
 
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int

@@ -179,6 +179,12 @@ class Feature(Base):
     label, the latter as an ``adduct`` enum value: the Feature's True
     adduct, GLOSSARY.md); both are NULL for field-run features, where the
     true identity is unknown.
+
+    The Confidence scores, qualities and Expansive search columns hold what
+    SIRIUS reports for the Feature, as given. A Confidence score can be
+    ``-Infinity``; NULL means SIRIUS returned none. They are different
+    cases, and an aggregate over a Confidence score must filter with
+    ``isfinite(...)``.
     """
 
     __tablename__ = "features"
@@ -199,6 +205,22 @@ class Feature(Base):
         sa.String(INCHIKEY_FIRST_BLOCK_LENGTH)
     )
     true_adduct: Mapped[str | None] = mapped_column(ADDUCT_TYPE)
+    #: SIRIUS's `confidenceExactMatch`. `-Infinity` is stored as given, NULL
+    #: means no score was returned: aggregate with `isfinite(...)`.
+    confidence_score_exact: Mapped[float | None] = mapped_column(sa.Double)
+    #: SIRIUS's `confidenceApproxMatch`, with the same `-Infinity` and NULL
+    #: meanings: aggregate with `isfinite(...)`.
+    confidence_score_approximate: Mapped[float | None] = mapped_column(sa.Double)
+    #: SIRIUS's quality per category, which `quality` sums up.
+    peak_quality: Mapped[str | None] = mapped_column(sa.String)
+    isotope_quality: Mapped[str | None] = mapped_column(sa.String)
+    ms2_quality: Mapped[str | None] = mapped_column(sa.String)
+    adduct_quality: Mapped[str | None] = mapped_column(sa.String)
+    #: SIRIUS's `expansiveSearchState`: the Confidence score mode under which
+    #: Expansive search widened the Feature's search, or `OFF`.
+    expansive_search_state: Mapped[str | None] = mapped_column(sa.String)
+    #: SIRIUS's `expandedDatabases`: the databases the search was widened to.
+    expanded_databases: Mapped[list[str] | None] = mapped_column(sa.ARRAY(sa.String))
 
 
 #: Id sequences of `molecules`, `molecule_links`, `annotations` and

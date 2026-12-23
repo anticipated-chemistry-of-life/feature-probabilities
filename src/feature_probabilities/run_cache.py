@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import pyarrow as pa
+from PySirius import FeatureAnnotations
 from rdkit import Chem, rdBase
 from sqlalchemy import func, select
 
@@ -88,7 +89,7 @@ from feature_probabilities.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
     from PySirius import CompoundClass as SiriusCompoundClass
     from PySirius import (
@@ -133,6 +134,13 @@ class _DuckDBConnection(Protocol):
 #: whenever what a run saves changes. Existing databases are not migrated;
 #: regenerate them (README).
 SAVED_DATA_VERSION = 5
+
+
+#: The keys of `AlignedFeature.qualities`, SIRIUS's quality categories.
+_PEAK_CATEGORY = "PEAK_QUALITY"
+_ISOTOPE_CATEGORY = "ISOTOPE_QUALITY"
+_MS2_CATEGORY = "MS2_QUALITY"
+_ADDUCT_CATEGORY = "ADDUCT_QUALITY"
 
 
 class RunCacheError(Exception):
@@ -231,6 +239,12 @@ def _checksums(request: SiriusRunRequest) -> _Checksums:
             saved_data_version=SAVED_DATA_VERSION,
         ),
     )
+
+
+def _quality(qualities: Mapping[str, DataQuality | None], category: str) -> str | None:
+    """The value of `category` in a Feature's qualities, if SIRIUS gave one."""
+    quality = qualities.get(category)
+    return quality.value if quality else None
 
 
 def _find_matching_run(
@@ -630,6 +644,15 @@ def _run_and_persist(
         # the filter, there is nothing to run.
         if aligned_features:
             sirius.run(job_submission)
+            # Read again: a Feature has its `top_annotations` only now.
+            analysed = {
+                aligned_feature.aligned_feature_id: aligned_feature
+                for aligned_feature in sirius.get_features()
+            }
+            aligned_features = [
+                analysed[aligned_feature.aligned_feature_id]
+                for aligned_feature in aligned_features
+            ]
         candidate_rows = sirius.get_structure_candidates(
             aligned_features, top_k=request.top_k
         )
@@ -672,6 +695,8 @@ def _run_and_persist(
     for aligned_feature, adducts in zip(
         aligned_features, detected_adducts, strict=True
     ):
+        summary = aligned_feature.top_annotations or FeatureAnnotations()
+        qualities = aligned_feature.qualities or {}
         feature = Feature(
             run_id=run.run_id,
             external_feature_id=aligned_feature.external_feature_id,
@@ -682,6 +707,16 @@ def _run_and_persist(
             rt_apex_seconds=aligned_feature.rt_apex_seconds,
             quality=aligned_feature.quality.value if aligned_feature.quality else None,
             detected_adducts=adducts,
+            confidence_score_exact=summary.confidence_exact_match,
+            confidence_score_approximate=summary.confidence_approx_match,
+            peak_quality=_quality(qualities, _PEAK_CATEGORY),
+            isotope_quality=_quality(qualities, _ISOTOPE_CATEGORY),
+            ms2_quality=_quality(qualities, _MS2_CATEGORY),
+            adduct_quality=_quality(qualities, _ADDUCT_CATEGORY),
+            expansive_search_state=summary.expansive_search_state.value
+            if summary.expansive_search_state
+            else None,
+            expanded_databases=summary.expanded_databases,
         )
         session.add(feature)
         feature_by_aligned_id[aligned_feature.aligned_feature_id] = feature
