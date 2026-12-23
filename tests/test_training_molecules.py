@@ -139,6 +139,13 @@ def test_a_download_cut_short_is_reported_and_leaves_no_file(
     assert _files(tmp_path) == []
 
 
+def test_an_unusable_cache_directory_is_reported(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("not a directory")
+
+    with pytest.raises(TrainingStructuresError, match="Cannot use"):
+        fetch_training_molecules(_checksums(b"", b""), tmp_path / "file" / "cache")
+
+
 def test_a_line_that_is_not_an_inchi_is_an_error_naming_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

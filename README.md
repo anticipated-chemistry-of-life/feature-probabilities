@@ -255,7 +255,7 @@ fails and points at `generate-groundtruth`.
 
 A Feature is **seen** when its true structure is a Training molecule, one of the
 structures SIRIUS trained CSI:FingerID on, and **unseen** otherwise. Training
-molecules appearing as wrong candidates do not make a Feature seen. SIRIUS
+molecules among its incorrect assignments do not make a Feature seen. SIRIUS
 publishes one list of training structures per CSI:FingerID predictor (1 and 2);
 a structure on either counts in both Ionization modes, compared by InChIKey first
 block. It is not confirmed that the lists match the models of the installed

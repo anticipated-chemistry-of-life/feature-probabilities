@@ -9,8 +9,9 @@ against the likelihood ratio (`calibration_eval.evaluate_calibration`, issues
 for seen and unseen Features apart, with the fitted rho (the likelihood ratio's
 unknown weight per candidate) and where each unseen held-out truth sits under
 the two weightings (above, on or below y = x). Everything is fitted on unseen
-Features only. The DB is opened read-only, and beyond the cached training
-structures no artifact, `kde_models` row or file is written. Only `--plot PATH` writes, and only that one file: the truth points
+Features only. The DB is opened read-only, and no artifact or `kde_models` row
+is written. The only files written are the cached training structures and, with
+`--plot PATH`, that one file: the truth points
 of each Ionization mode against the identity line, in the format named by the
 file extension (:func:`truth_points_figure`).
 

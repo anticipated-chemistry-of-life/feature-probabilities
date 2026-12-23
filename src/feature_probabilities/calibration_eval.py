@@ -403,11 +403,11 @@ def _mode_log_density(kde: gaussian_kde, rows: _ModeRows) -> NDArray[np.float64]
     shared one, the seen scores would set the points the unseen ones are
     interpolated from.
     """
-    seen = rows.seen[rows.feature]
+    of_seen = rows.seen[rows.feature]
     log_density = np.empty(len(rows.csi_score))
-    for population in (seen, ~seen):
-        if population.any():
-            log_density[population] = _log_density(kde, rows.csi_score[population])
+    for candidates in (of_seen, ~of_seen):
+        if candidates.any():
+            log_density[candidates] = _log_density(kde, rows.csi_score[candidates])
     return log_density
 
 

@@ -50,14 +50,21 @@ def fetch_training_molecules(
     downloaded one is only moved there once it matches.
 
     Raises:
-        TrainingStructuresError: a download failed, its SHA-256 does not
-            match, or RDKit cannot convert one of its InChIs.
+        TrainingStructuresError: the cache cannot be used, a download failed,
+            its SHA-256 does not match, or RDKit cannot convert one of its
+            InChIs.
     """
-    cache_dir.mkdir(parents=True, exist_ok=True)
     skeletons: set[str] = set()
     for predictor, sha256 in checksums.items():
         path = cache_dir / f"predictor-{predictor}.txt"
-        content = path.read_bytes() if path.exists() else None
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            content = path.read_bytes() if path.exists() else None
+        except OSError as exc:
+            raise TrainingStructuresError(
+                f"Cannot use the training structures cache {cache_dir} "
+                f"(original error: {exc})."
+            ) from exc
         if content is None or hashlib.sha256(content).hexdigest() != sha256:
             content = _download(predictor, path, sha256)
         skeletons |= _skeletons(content.decode(), predictor)
@@ -86,17 +93,23 @@ def _download(predictor: int, path: Path, sha256: str) -> bytes:
         partial.write_bytes(content)
         partial.replace(path)
     except (OSError, EOFError, HTTPException, zlib.error) as exc:
-        partial.unlink(missing_ok=True)
         raise TrainingStructuresError(
             f"Could not download the training structures of predictor {predictor} "
             f"from {url} to {path} (original error: {exc}). Rerun with a network "
             "connection; later runs use the cached list."
         ) from exc
+    finally:
+        partial.unlink(missing_ok=True)
     return content
 
 
 def _skeletons(content: str, predictor: int) -> set[str]:
-    """The InChIKey first block of every line of `content`."""
+    """The InChIKey first block of every line of `content`.
+
+    RDKit hashes each InChI as published. Parsing it into a molecule first
+    would also reject a malformed InChI body, but takes 20 s and changes a few
+    keys; the pinned checksum already rules out a damaged list.
+    """
     skeletons: set[str] = set()
     with rdBase.BlockLogs():
         for number, inchi in enumerate(content.splitlines(), start=1):
