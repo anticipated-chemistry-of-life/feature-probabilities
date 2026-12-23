@@ -44,6 +44,9 @@ each a mapping from `(aligned_feature_id, formula_id)` to that formula
 candidate's best-matching compound classes. A requested formula candidate
 missing from the mapping is one CANOPUS made no prediction for, and is
 absent from the result, as with the real wrapper.
+`canned_classy_fire_predictions`, keyed the same way, adds the full
+ClassyFire prediction of a formula candidate that has canned compound
+classes; without an entry that prediction is empty.
 
 Every call that would talk to a real SIRIUS process is recorded
 (`create_project_calls`, `import_spectra_calls`, `run_calls`,

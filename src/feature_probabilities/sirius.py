@@ -5,11 +5,13 @@ shutdown (and lazy restart after it), project lifecycle, importing spectra
 (both the pre-picked and mzML/peak-picking paths), submitting an analysis job
 (with a stall watchdog that kills a deadlocked SIRIUS), and reading back each
 feature's formula candidates, its Top-k structure candidates joined with its
-ion mass, and the best-matching compound classes of formula candidates. It
-deliberately does **not** know about rerun-avoidance caching or DuckDB
-persistence (`sirius_runs` cache lookups and `features`/`formula_candidates`/
-`annotations`/`molecules`/`compound_classes` row persistence): that ties this
-wrapper together with `checksums.py` and `schema.py` in a later ticket (#19).
+ion mass, and CANOPUS's predictions for formula candidates: the best-matching
+compound classes and the full ClassyFire prediction. It deliberately does
+**not** know about rerun-avoidance caching or DuckDB persistence
+(`sirius_runs` cache lookups and `features`/`formula_candidates`/
+`annotations`/`molecules`/`molecule_links`/`compound_classes` row
+persistence): that ties this wrapper together with `checksums.py` and
+`schema.py` in a later ticket (#19).
 This module never imports either.
 
 `SiriusInterface` is the structural contract (a `typing.Protocol`) both this
@@ -224,7 +226,7 @@ class SiriusInterface(Protocol):
         """Every Formula candidate of each of `features` in the current project.
 
         All of them, with or without structure candidates, keyed as
-        `get_compound_classes` takes them (CONTEXT.md's Formula candidate). A
+        `get_compound_classes` takes them (GLOSSARY.md's Formula candidate). A
         feature without any contributes no entry. Callers pass only the
         features the analysis job ran on.
 

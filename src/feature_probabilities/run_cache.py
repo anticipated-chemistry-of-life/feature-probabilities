@@ -16,7 +16,7 @@ actual rerun-avoidance behavior both `generate-groundtruth` and
   imported features passing the request's `annotated_qualities` filter (if
   any), and run it, then persist a new `sirius_runs` row plus those
   `features`, every one of their `formula_candidates`, the annotations of each
-  one's `top_k` best-ranked structure candidates (CONTEXT.md's Top-k),
+  one's `top_k` best-ranked structure candidates (GLOSSARY.md's Top-k),
   (deduplicated globally by `inchikey`) `molecules` rows with each new one's
   `molecule_links`, and the
   `compound_classes` of every formula candidate CANOPUS made a prediction for:
