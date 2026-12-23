@@ -83,8 +83,46 @@ to SIRIUS; it is raised whenever a run starts saving new data, so a run
 stored before then is a cache miss and is never reused without that data.
 
 An existing database is not migrated when the version number changes:
-regenerate it into a fresh database, running `generate-groundtruth`, then
-`fit-kde`, then `annotate`.
+[regenerate it](#database-layout) into a fresh database.
+
+## Database layout
+
+Every command that opens a database (`generate-groundtruth`, `fit-kde`,
+`evaluate-calibration`, `annotate` and `export-scores`) first compares its
+columns and closed enums with the current schema. A database written by a
+version of the code with another layout is refused, before any SIRIUS work,
+with an error that names it and the columns that differ. It is left unchanged,
+so it can still be queried, and it is not migrated (ADR 0007): regenerate it
+into a new database. A new or empty database is created normally by the
+commands that write one. The one difference that is not refused is a narrower
+`adduct` enum (below).
+
+To regenerate, move the old file away from `db_path` (or give all three
+commands the same `--db` with a new path), then run, in this order:
+
+```
+generate-groundtruth
+fit-kde
+annotate --mzml-dir mzml --metadata-csv metadata.tsv
+```
+
+## Confidence scores on Features
+
+Each row of `features` holds SIRIUS's exact and approximate Confidence score
+(`confidence_score_exact`, `confidence_score_approximate`), its peak, isotope,
+MS2 and adduct quality, and its Expansive search state with the databases the
+search was expanded to, all as SIRIUS returns them.
+
+A Confidence score can be `-Infinity`, which SIRIUS returns and which is stored
+as given. NULL means SIRIUS returned no Confidence score: the two are different
+cases. A single `-Infinity` ruins an average or a sum, so every aggregate has
+to filter with `isfinite(...)`:
+
+```sql
+SELECT avg(confidence_score_exact)
+FROM features
+WHERE isfinite(confidence_score_exact);
+```
 
 ## Adduct enum
 
@@ -149,14 +187,6 @@ answer instead: the first block of MSnLib's InChIKey and its True adduct,
 MSnLib's adduct label as an `adduct` enum value (`[M+FA]-`, which SIRIUS
 spells `[M + CH2O2 - H]-`).
 
-A database created before MSnLib ground truth is not migrated: delete it
-and rerun `generate-groundtruth` and `annotate` (ADR 0002). Ground truth
-runs from before measured MS1 are not replaced by a rerun, and `fit-kde`
-reads every ground truth run: regenerate into a fresh database (ADR 0003).
-A database created before True adducts lacks `features.true_adduct`, which
-every command reads: regenerate it into a fresh database, running
-`generate-groundtruth`, then `fit-kde`, then `annotate`.
-
 ## Calibration
 
 `fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
@@ -195,11 +225,6 @@ scale (ADR 0004). An artifact that is incompatible, whether it lacks either
 density for either mode (an old one-KDE-per-mode artifact) or holds 2D (ion
 mass, score) densities, is rejected before any mzML reaches SIRIUS, whether it
 is named by `--kde-model` or is the newest model; rerun `fit-kde`.
-
-To migrate from an older 2D fit: rerun `fit-kde`, rerun `annotate` on the same
-inputs (SIRIUS cache hits, so SIRIUS does not rerun), then re-export. Old
-`kde_models` and `calibration_densities` rows stay in the database; the export
-columns are unchanged.
 
 The exports pick runs differently. `annotate --export` covers the runs the
 batch used, cached or not. `export-scores` covers the runs of the files a

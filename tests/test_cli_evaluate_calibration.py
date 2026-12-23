@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
+from db_helpers import add_formula_candidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.calibration_eval import (
@@ -35,6 +37,9 @@ from feature_probabilities.schema import (
     SiriusRun,
     create_database,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ADDUCT_BY_MODE = {"positive": "[M+H]+", "negative": "[M-H]-"}
 
@@ -85,6 +90,9 @@ def _seed_ground_truth(session: Session) -> None:
             )
             session.add(feature)
             session.flush()
+            formula_candidate = add_formula_candidate(
+                session, feature.feature_id, adduct=adduct
+            )
             candidates = [(f"{mode[0].upper()}X{j}{i:011d}", 0.2) for j in range(2)]
             if i >= 3:
                 candidates.append((true_inchikey, 0.8))
@@ -103,8 +111,7 @@ def _seed_ground_truth(session: Session) -> None:
                         tanimoto_similarity=1.0,
                         mces_dist_to_top_hit=0.0,
                         xlogp=1.0,
-                        adduct=adduct,
-                        formula_id="formula-1",
+                        formula_candidate_id=formula_candidate.formula_candidate_id,
                     )
                 )
     session.commit()
@@ -298,3 +305,15 @@ def test_report_prints_the_mass_band_table_per_mode_with_n_a_for_empty_bands() -
         ["600-1000", "0", "n/a", "n/a"],
         [">=1000", "0", "n/a", "n/a"],
     ]
+
+
+def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    assert_refused = old_layout_database(db_path)
+    config_path = _write_config(tmp_path, db_path)
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert_refused(result)

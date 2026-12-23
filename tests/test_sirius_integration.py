@@ -47,6 +47,7 @@ from feature_probabilities.cli_generate_groundtruth import main
 from feature_probabilities.schema import (
     Annotation,
     Feature,
+    FormulaCandidate,
     SiriusRun,
     create_database,
 )
@@ -195,9 +196,16 @@ def test_single_negative_msnlib_spectrum_runs_through_real_sirius(
         assert {annotation.feature_id for annotation in annotations} == {
             feature.feature_id
         }
-        detected_adducts = {annotation.adduct for annotation in annotations}
-        assert all(adduct.endswith("-") for adduct in detected_adducts), (
-            detected_adducts
+        formula_candidates = {
+            candidate.formula_candidate_id: candidate
+            for candidate in session.scalars(select(FormulaCandidate))
+        }
+        candidate_adducts = {
+            formula_candidates[annotation.formula_candidate_id].adduct
+            for annotation in annotations
+        }
+        assert all(adduct.endswith("-") for adduct in candidate_adducts), (
+            candidate_adducts
         )
         ranked = sorted(
             (annotation.rank, annotation.csi_score) for annotation in annotations

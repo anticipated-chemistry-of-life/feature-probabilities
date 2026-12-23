@@ -16,11 +16,26 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    ConfidenceMode,
     DataQuality,
+    DBLink,
+    FeatureAnnotations,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
 )
+from PySirius import (
+    FormulaCandidate as SiriusFormulaCandidate,
+)
+from PySirius.models.annotated_spectrum import AnnotatedSpectrum
+from PySirius.models.basic_spectrum import BasicSpectrum
+from PySirius.models.deviation import Deviation
+from PySirius.models.fragment_node import FragmentNode
+from PySirius.models.fragmentation_tree import FragmentationTree
+from PySirius.models.isotope_pattern_annotation import IsotopePatternAnnotation
+from PySirius.models.lipid_annotation import LipidAnnotation
+from PySirius.models.simple_peak import SimplePeak
+from PySirius.models.spectrum_annotation import SpectrumAnnotation
 from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,8 +49,11 @@ from feature_probabilities.run_cache import (
 from feature_probabilities.schema import (
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
+    Annotation,
     Feature,
+    FormulaCandidate,
     Molecule,
+    MoleculeLink,
     SiriusRun,
     create_database,
 )
@@ -427,7 +445,11 @@ def _fake_with_candidate_adducts(input_file: Path, *adducts: str) -> FakeSirius:
             input_file: [
                 FeatureStructureCandidate(
                     feature=feature,
-                    candidate=_candidate(f"ADDUCTKEY{index:05d}", adduct=adduct),
+                    candidate=_candidate(
+                        f"ADDUCTKEY{index:05d}",
+                        adduct=adduct,
+                        formula_id=f"formula-{index}",
+                    ),
                 )
                 for index, adduct in enumerate(adducts)
             ]
@@ -445,10 +467,19 @@ def test_sirius_candidate_adduct_spellings_are_stored_as_adduct_enum_values(
     )
     engine = create_database(":memory:")
     with Session(engine) as session:
-        result = get_or_create_run(session, fake, _request(tmp_path, input_file))
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
         session.commit()
 
-        assert [annotation.adduct for annotation in result.annotations] == [
+        adducts = session.scalars(
+            select(FormulaCandidate.adduct)
+            .join(
+                Annotation,
+                Annotation.formula_candidate_id
+                == FormulaCandidate.formula_candidate_id,
+            )
+            .order_by(Annotation.annotation_id)
+        ).all()
+        assert adducts == [
             "[M+FA]-",
             "[M+H]+",
             "[M+NH4]+",
@@ -810,12 +841,427 @@ def test_unparseable_smiles_is_stored_verbatim_without_failing_the_run(
         session.commit()
 
         assert len(result.annotations) == 2
-        smiles_by_inchikey = {
-            molecule.inchikey: molecule.smiles
+        molecules = {
+            molecule.inchikey: molecule
             for molecule in session.scalars(select(Molecule))
         }
-        assert smiles_by_inchikey["BADSMILESKEY01"] == bad_smiles
-        assert smiles_by_inchikey["ALANINEKEY0001"] == "CC(N)C(=O)O"
+        assert molecules["BADSMILESKEY01"].smiles == bad_smiles
+        assert molecules["BADSMILESKEY01"].inchi is None
+        assert molecules["ALANINEKEY0001"].smiles == "CC(N)C(=O)O"
+        # Computed before stereochemistry is stripped.
+        assert molecules["ALANINEKEY0001"].inchi == (
+            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1"
+        )
+
+
+def _stored_links(session: Session) -> list[tuple[str, str, str | None]]:
+    """(InChIKey, database, id) of every stored link, one per row."""
+    rows = session.execute(
+        select(Molecule.inchikey, MoleculeLink.database, MoleculeLink.link_id).join(
+            MoleculeLink, MoleculeLink.molecule_id == Molecule.molecule_id
+        )
+    )
+    return sorted(rows.tuples().all(), key=repr)
+
+
+def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_it(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    feature_a = _feature("feat-a", ion_mass=100.0)
+    feature_b = _feature("feat-b", ion_mass=200.0)
+    candidate = _candidate(
+        "SAMEINCHIKEY01",
+        structure_name="ethanol",
+        db_links=[
+            DBLink(name="PUBCHEM", id="702"),
+            DBLink(name="PUBCHEM", id="10129899"),
+            DBLink(name="PUBCHEM", id="702"),
+            DBLink(name="KEGG", id="null"),
+        ],
+    )
+    fake = FakeSirius(
+        canned_features={input_file: [feature_a, feature_b]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(feature=feature_a, candidate=candidate),
+                FeatureStructureCandidate(feature=feature_b, candidate=candidate),
+            ]
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        molecule = session.scalars(select(Molecule)).one()
+        assert molecule.name == "ethanol"
+        assert molecule.inchi == "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"
+        assert _stored_links(session) == [
+            ("SAMEINCHIKEY01", "KEGG", None),
+            ("SAMEINCHIKEY01", "PUBCHEM", "10129899"),
+            ("SAMEINCHIKEY01", "PUBCHEM", "702"),
+        ]
+
+
+def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
+    tmp_path: Path,
+) -> None:
+    input_file_a = _write_input_file(tmp_path, name="a.mzml", content=b"aaa")
+    input_file_b = _write_input_file(tmp_path, name="b.mzml", content=b"bbb")
+    feature = _feature("feat-1", ion_mass=100.0)
+
+    def results(name: str, pubchem_id: str) -> list[FeatureStructureCandidate]:
+        candidate = _candidate(
+            "SAMEINCHIKEY01",
+            structure_name=name,
+            db_links=[DBLink(name="PUBCHEM", id=pubchem_id)],
+        )
+        return [FeatureStructureCandidate(feature=feature, candidate=candidate)]
+
+    fake = FakeSirius(
+        canned_features={input_file_a: [feature], input_file_b: [feature]},
+        canned_results={
+            input_file_a: results("ethanol", "702"),
+            input_file_b: results("ethyl alcohol", "999"),
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file_a))
+        session.commit()
+        get_or_create_run(session, fake, _request(tmp_path, input_file_b))
+        session.commit()
+
+        assert session.scalars(select(Molecule.name)).all() == ["ethanol"]
+        assert _stored_links(session) == [("SAMEINCHIKEY01", "PUBCHEM", "702")]
+
+
+def test_molecules_and_links_are_dropped_with_the_callers_transaction(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, FakeSirius(), _request(tmp_path, input_file))
+        assert _stored_links(session)
+        session.rollback()
+
+        assert session.scalars(select(Molecule)).all() == []
+        assert session.scalars(select(MoleculeLink)).all() == []
+
+
+def _sirius_formula_candidate(
+    formula_id: str, molecular_formula: str, *, adduct: str = "[M + H]+", rank: int
+) -> SiriusFormulaCandidate:
+    return SiriusFormulaCandidate(
+        formula_id=formula_id,
+        molecular_formula=molecular_formula,
+        adduct=adduct,
+        rank=rank,
+    )
+
+
+def test_every_formula_candidate_is_stored_once_and_each_annotation_points_to_its_own(
+    tmp_path: Path,
+) -> None:
+    """With or without a structure candidate, shared or not, on the right Feature.
+
+    Both Features use the same SIRIUS formula id, which is unique only within
+    a Feature.
+    """
+    input_file = _write_input_file(tmp_path)
+    first = _feature("feat-1", ion_mass=301.1)
+    second = _feature("feat-2", ion_mass=302.2)
+    fake = FakeSirius(
+        canned_features={input_file: [first, second]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(
+                    feature=first,
+                    candidate=_candidate("FIRSTKEY000001", formula_id="formula-a"),
+                ),
+                FeatureStructureCandidate(
+                    feature=first,
+                    candidate=_candidate(
+                        "FIRSTKEY000002",
+                        rank=2,
+                        csi_score=-200.0,
+                        formula_id="formula-a",
+                    ),
+                ),
+                FeatureStructureCandidate(
+                    feature=second,
+                    candidate=_candidate("SECONDKEY00001", formula_id="formula-a"),
+                ),
+            ]
+        },
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", "formula-a"): _sirius_formula_candidate(
+                    "formula-a", "C2H6O", rank=1
+                ),
+                ("feat-1", "formula-b"): _sirius_formula_candidate(
+                    "formula-b", "C3H8", adduct="[M + Na]+", rank=2
+                ),
+                ("feat-2", "formula-a"): _sirius_formula_candidate(
+                    "formula-a", "C4H10", adduct="[M + K]+", rank=1
+                ),
+            }
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.execute(
+            select(
+                Feature.external_feature_id,
+                FormulaCandidate.formula_id,
+                FormulaCandidate.molecular_formula,
+                FormulaCandidate.adduct,
+                FormulaCandidate.rank,
+            ).join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
+        ).all()
+        assert sorted(tuple(row) for row in stored) == [
+            ("feat-1", "formula-a", "C2H6O", "[M+H]+", 1),
+            ("feat-1", "formula-b", "C3H8", "[M+Na]+", 2),
+            ("feat-2", "formula-a", "C4H10", "[M+K]+", 1),
+        ]
+        linked = session.execute(
+            select(
+                Molecule.inchikey,
+                Feature.external_feature_id,
+                FormulaCandidate.molecular_formula,
+            )
+            .select_from(Annotation)
+            .join(Molecule, Molecule.molecule_id == Annotation.molecule_id)
+            .join(
+                FormulaCandidate,
+                FormulaCandidate.formula_candidate_id
+                == Annotation.formula_candidate_id,
+            )
+            .join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
+        ).all()
+        assert sorted(tuple(row) for row in linked) == [
+            ("FIRSTKEY000001", "feat-1", "C2H6O"),
+            ("FIRSTKEY000002", "feat-1", "C2H6O"),
+            ("SECONDKEY00001", "feat-2", "C4H10"),
+        ]
+
+
+def _scored_candidate(
+    formula_id: str,
+    *,
+    fragments: list[tuple[float, float]],
+    exact_mass: float = 300.0,
+    **fields: object,
+) -> SiriusFormulaCandidate:
+    """A formula candidate whose tree has `(intensity, ppm)` fragments, root first."""
+    return SiriusFormulaCandidate(
+        formula_id=formula_id,
+        molecular_formula="C2H6O",
+        adduct="[M + H]+",
+        rank=1,
+        fragmentation_tree=FragmentationTree(
+            fragments=[
+                FragmentNode(intensity=intensity, mass_deviation_ppm=ppm)
+                for intensity, ppm in fragments
+            ]
+        ),
+        annotated_spectrum=AnnotatedSpectrum(
+            cosine_query=False,
+            peaks=[],
+            spectrum_annotation=SpectrumAnnotation(exact_mass=exact_mass),
+        ),
+        **fields,
+    )
+
+
+def _stored_formula_candidates(
+    tmp_path: Path, *candidates: SiriusFormulaCandidate
+) -> dict[str, FormulaCandidate]:
+    """The rows stored for `candidates` of one Feature of ion mass 300.003, by formula id."""
+    input_file = _write_input_file(tmp_path)
+    fake = FakeSirius(
+        canned_features={input_file: [_feature("feat-1", ion_mass=300.003)]},
+        canned_results={input_file: []},
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", candidate.formula_id): candidate for candidate in candidates
+            }
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine, expire_on_commit=False) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+        return {
+            row.formula_id: row for row in session.scalars(select(FormulaCandidate))
+        }
+
+
+def test_formula_candidate_scores_and_lipid_class_are_stored(tmp_path: Path) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "lipid",
+            fragments=[(1.0, 1.0)],
+            sirius_score=61.5,
+            sirius_score_normalized=0.98,
+            tree_score=60.25,
+            isotope_score=1.25,
+            num_of_explained_peaks=10,
+            total_explained_intensity=0.85,
+            median_mass_deviation=Deviation(ppm=-3.5, absolute=-0.001),
+            lipid_annotation=LipidAnnotation(
+                lipid_species="MG(16:0)",
+                lipid_maps_id="LMGL01010000",
+                lipid_class_name="Monoradylglycerol",
+            ),
+        ),
+    )["lipid"]
+
+    assert stored.sirius_score == 61.5
+    assert stored.sirius_score_normalized == 0.98
+    assert stored.tree_score == 60.25
+    assert stored.isotope_score == 1.25
+    assert stored.explained_peaks == 10
+    assert stored.explained_intensity == 0.85
+    assert stored.signed_median_mass_error_ppm == -3.5
+    assert stored.lipid_class == "MG(16:0)"
+
+
+def test_values_sirius_does_not_give_are_stored_as_null(tmp_path: Path) -> None:
+    """SIRIUS reports NaN where it has no value, and no species for a non-lipid."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "no-values",
+            fragments=[(0.0, 0.0)],
+            total_explained_intensity=float("nan"),
+            median_mass_deviation=Deviation(ppm=float("nan")),
+            lipid_annotation=LipidAnnotation(),
+        ),
+        SiriusFormulaCandidate(
+            formula_id="bare", molecular_formula="C3H8", adduct="[M + H]+", rank=2
+        ),
+    )
+
+    for row in stored.values():
+        assert [
+            row.sirius_score,
+            row.sirius_score_normalized,
+            row.tree_score,
+            row.isotope_score,
+            row.explained_peaks,
+            row.explained_intensity,
+            row.signed_median_mass_error_ppm,
+            row.absolute_median_mass_error_ppm,
+            row.lipid_class,
+        ] == [None] * 9
+    assert stored["bare"].precursor_mass_error_ppm is None
+
+
+def test_mass_errors_with_a_measured_precursor_use_the_tree(tmp_path: Path) -> None:
+    """The precursor is the tree root; unmeasured fragments do not count."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "measured",
+            fragments=[(0.5, -2.0), (1.0, 6.0), (0.2, -3.0), (0.0, 90.0)],
+        ),
+    )["measured"]
+
+    assert stored.precursor_mass_error_ppm == -2.0
+    assert stored.absolute_median_mass_error_ppm == 3.0
+
+
+def test_an_unmeasured_precursors_mass_error_comes_from_the_ion_mass(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate("unmeasured", fragments=[(0.0, 0.0), (1.0, -4.0)]),
+    )["unmeasured"]
+
+    # (300.003 - 300.0) / 300.0
+    assert stored.precursor_mass_error_ppm == pytest.approx(10.0)
+    assert stored.absolute_median_mass_error_ppm == 4.0
+
+
+def test_without_an_annotated_spectrum_the_ion_mass_comes_from_the_isotope_pattern(
+    tmp_path: Path,
+) -> None:
+    """SIRIUS has no annotated spectrum for a Feature without MS2."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        SiriusFormulaCandidate(
+            formula_id="ms1-only",
+            molecular_formula="C2H6O",
+            adduct="[M + H]+",
+            rank=1,
+            fragmentation_tree=FragmentationTree(
+                fragments=[FragmentNode(intensity=0.0, mass_deviation_ppm=0.0)]
+            ),
+            isotope_pattern_annotation=IsotopePatternAnnotation(
+                simulated_pattern=BasicSpectrum(
+                    cosine_query=False,
+                    peaks=[
+                        SimplePeak(mz=300.0, intensity=1.0),
+                        SimplePeak(mz=301.0, intensity=0.1),
+                    ],
+                )
+            ),
+        ),
+        SiriusFormulaCandidate(
+            formula_id="no-theoretical-mass",
+            molecular_formula="C3H8",
+            adduct="[M + H]+",
+            rank=2,
+            isotope_pattern_annotation=IsotopePatternAnnotation(
+                simulated_pattern=BasicSpectrum(cosine_query=False, peaks=[])
+            ),
+        ),
+    )
+
+    assert stored["ms1-only"].precursor_mass_error_ppm == pytest.approx(10.0)
+    assert stored["no-theoretical-mass"].precursor_mass_error_ppm is None
+
+
+def test_a_tree_without_measured_fragments_has_no_absolute_median_mass_error(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate("unexplained", fragments=[(0.0, 0.0)]),
+    )["unexplained"]
+
+    assert stored.absolute_median_mass_error_ppm is None
+    assert stored.precursor_mass_error_ppm == pytest.approx(10.0)
+
+
+def test_an_unknown_adduct_on_a_formula_candidate_without_a_structure_stores_nothing(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_for(input_file)
+    fake.canned_formula_candidates = {
+        input_file: {
+            ("feat-1", "formula-lonely"): _sirius_formula_candidate(
+                "formula-lonely", "C3H8", adduct="[M + Li]+", rank=2
+            )
+        }
+    }
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        with pytest.raises(UnknownAdductError, match=re.escape("'[M + Li]+'")):
+            get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        for model in (SiriusRun, Feature, FormulaCandidate, Annotation, Molecule):
+            assert session.scalars(select(model)).all() == []
 
 
 def _class(
@@ -843,7 +1289,7 @@ def _stored_classes(session: Session) -> set[tuple[object, ...]]:
     rows = session.execute(
         select(
             Feature.external_feature_id,
-            StoredCompoundClass.formula_id,
+            FormulaCandidate.formula_id,
             StoredCompoundClass.ontology,
             StoredCompoundClass.slot,
             StoredCompoundClass.lineage_position,
@@ -852,15 +1298,21 @@ def _stored_classes(session: Session) -> set[tuple[object, ...]]:
             StoredCompoundClass.level_index,
             StoredCompoundClass.class_id,
             StoredCompoundClass.probability,
-        ).join(Feature, Feature.feature_id == StoredCompoundClass.feature_id)
+        )
+        .join(
+            FormulaCandidate,
+            FormulaCandidate.formula_candidate_id
+            == StoredCompoundClass.formula_candidate_id,
+        )
+        .join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
     )
     return {tuple(row) for row in rows}
 
 
-def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidates(
+def test_compound_classes_are_stored_for_every_predicted_formula_candidate(
     tmp_path: Path,
 ) -> None:
-    """Two candidates sharing a formula candidate store its classes once."""
+    """With or without a structure candidate; a shared one stores its classes once."""
     input_file = _write_input_file(tmp_path)
     feature = _feature("feat-1", ion_mass=301.1234)
     npc, classyfire = CompoundClassType.NPC, CompoundClassType.CLASSYFIRE
@@ -882,6 +1334,13 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                     ),
                 ),
             ]
+        },
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", "formula-lonely"): _sirius_formula_candidate(
+                    "formula-lonely", "C3H8", rank=2
+                ),
+            }
         },
         canned_compound_classes={
             input_file: {
@@ -939,8 +1398,8 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                         ),
                     ],
                 ),
-                # Not among the Top-k structure candidates' formula candidates.
-                ("feat-1", "formula-unreferenced"): CompoundClasses(
+                # No structure candidate belongs to this formula candidate.
+                ("feat-1", "formula-lonely"): CompoundClasses(
                     npc_pathway=_class(
                         npc,
                         "Terpenoids",
@@ -958,7 +1417,6 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
         get_or_create_run(session, fake, _request(tmp_path, input_file))
         session.commit()
 
-        assert fake.compound_classes_calls == [[("feat-1", "formula-a")]]
         assert _stored_classes(session) == {
             (
                 "feat-1",
@@ -1032,7 +1490,84 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                 None,
                 0.5,
             ),
+            (
+                "feat-1",
+                "formula-lonely",
+                "NPC",
+                "npc_pathway",
+                None,
+                "Terpenoids",
+                "Pathway",
+                0,
+                8,
+                0.4,
+            ),
         }
+
+
+def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
+    """Probability 0.5 or more; lineage and alternatives are not stored again.
+
+    A lineage class and an alternative above the threshold would be stored a
+    second time if they were not left out.
+    """
+    input_file = _write_input_file(tmp_path)
+
+    def classy_fire(name: str, class_id: int, probability: float) -> CompoundClass:
+        return _class(
+            CompoundClassType.CLASSYFIRE,
+            name,
+            level="Class",
+            level_index=2,
+            class_id=class_id,
+            probability=probability,
+        )
+
+    kingdom = classy_fire("Organic compounds", 1, 0.3)
+    superclass = classy_fire("Organoheterocyclic compounds", 6, 0.9)
+    alternative = classy_fire("Indoles", 2, 0.8)
+    fake = _fake_for(input_file)
+    fake.canned_compound_classes = {
+        input_file: {
+            ("feat-1", "formula-1"): CompoundClasses(
+                classy_fire_lineage=[kingdom, superclass],
+                classy_fire_alternatives=[alternative],
+            )
+        }
+    }
+    fake.canned_classy_fire_predictions = {
+        input_file: {
+            ("feat-1", "formula-1"): [
+                kingdom,
+                superclass,
+                alternative,
+                classy_fire("Just below", 3, 0.4999),
+                classy_fire("At the threshold", 4, 0.5),
+                classy_fire("Above", 5, 0.7),
+            ]
+        }
+    }
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.execute(
+            select(
+                StoredCompoundClass.slot,
+                StoredCompoundClass.name,
+                StoredCompoundClass.class_id,
+                StoredCompoundClass.probability,
+                StoredCompoundClass.lineage_position,
+            )
+        ).all()
+        assert sorted(tuple(row) for row in stored) == [
+            ("classyfire_alternative", "Indoles", 2, 0.8, None),
+            ("classyfire_lineage", "Organic compounds", 1, 0.3, 0),
+            ("classyfire_lineage", "Organoheterocyclic compounds", 6, 0.9, 1),
+            ("classyfire_other", "Above", 5, 0.7, None),
+            ("classyfire_other", "At the threshold", 4, 0.5, None),
+        ]
 
 
 def test_a_formula_candidate_without_a_prediction_stores_no_classes(
@@ -1049,3 +1584,148 @@ def test_a_formula_candidate_without_a_prediction_stores_no_classes(
 
         assert len(result.annotations) == 1
         assert _stored_classes(session) == set()
+
+
+def _annotated_feature(
+    feature_id: str,
+    *,
+    top_annotations: FeatureAnnotations | None,
+    qualities: dict[str, DataQuality | None] | None = None,
+) -> AlignedFeature:
+    feature = _feature(feature_id, ion_mass=301.1234)
+    feature.top_annotations = top_annotations
+    feature.qualities = qualities
+    return feature
+
+
+def _stored_features(
+    tmp_path: Path,
+    *features: AlignedFeature,
+    source_kind: str = SOURCE_KIND_FIELD_MZML,
+) -> dict[str, Feature]:
+    """The `features` rows a run over canned `features` stores, by external id."""
+    input_file = _write_input_file(tmp_path)
+    fake = FakeSirius(canned_features={input_file: list(features)})
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(
+            session, fake, _request(tmp_path, input_file, source_kind=source_kind)
+        )
+        session.commit()
+    with Session(engine) as session:
+        return {
+            feature.external_feature_id: feature
+            for feature in session.scalars(select(Feature))
+        }
+
+
+def test_confidence_scores_qualities_and_expansive_search_are_stored_on_features(
+    tmp_path: Path,
+) -> None:
+    feature = _annotated_feature(
+        "feat-1",
+        top_annotations=FeatureAnnotations(
+            confidence_exact_match=0.25,
+            confidence_approx_match=0.75,
+            expansive_search_state=ConfidenceMode.APPROXIMATE,
+            expanded_databases=["PUBCHEM"],
+        ),
+        qualities={
+            "PEAK_QUALITY": DataQuality.GOOD,
+            "ISOTOPE_QUALITY": DataQuality.BAD,
+            "MS2_QUALITY": DataQuality.DECENT,
+            "ADDUCT_QUALITY": DataQuality.LOWEST,
+        },
+    )
+
+    stored = _stored_features(tmp_path, feature)["feat-1"]
+
+    assert stored.confidence_score_exact == 0.25
+    assert stored.confidence_score_approximate == 0.75
+    assert stored.peak_quality == "GOOD"
+    assert stored.isotope_quality == "BAD"
+    assert stored.ms2_quality == "DECENT"
+    assert stored.adduct_quality == "LOWEST"
+    assert stored.expansive_search_state == "APPROXIMATE"
+    assert stored.expanded_databases == ["PUBCHEM"]
+
+
+class _ReadsDifferAfterTheJob(FakeSirius):
+    """Every Feature column a read gives differs once the job has run."""
+
+    def get_features(self) -> list[AlignedFeature]:
+        features = super().get_features()
+        if not self.run_calls:
+            return features
+        return [
+            feature.model_copy(
+                update={
+                    "ion_mass": 999.0,
+                    "detected_adducts": ["[M+Na]+"],
+                    "quality": DataQuality.BAD,
+                    "qualities": {"PEAK_QUALITY": DataQuality.BAD},
+                }
+            )
+            for feature in features
+        ]
+
+
+def test_only_top_annotations_are_taken_from_the_read_after_the_job(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    feature = _annotated_feature(
+        "feat-1",
+        top_annotations=FeatureAnnotations(confidence_exact_match=0.25),
+        qualities={"PEAK_QUALITY": DataQuality.GOOD},
+    )
+    feature.quality = DataQuality.DECENT
+    fake = _ReadsDifferAfterTheJob(canned_features={input_file: [feature]})
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.scalars(select(Feature)).one()
+        assert stored.confidence_score_exact == 0.25
+        assert stored.ion_mass == 301.1234
+        assert stored.detected_adducts == ["[M+H]+"]
+        assert stored.quality == "DECENT"
+        assert stored.peak_quality == "GOOD"
+
+
+def test_an_infinitely_low_and_a_missing_confidence_score_stay_distinct(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_features(
+        tmp_path,
+        _annotated_feature(
+            "infinite",
+            top_annotations=FeatureAnnotations(
+                confidence_exact_match=float("-inf"),
+                confidence_approx_match=float("-inf"),
+            ),
+        ),
+        _annotated_feature("unscored", top_annotations=FeatureAnnotations()),
+        _annotated_feature("unannotated", top_annotations=None),
+    )
+
+    assert stored["infinite"].confidence_score_exact == float("-inf")
+    assert stored["infinite"].confidence_score_approximate == float("-inf")
+    for external_id in ("unscored", "unannotated"):
+        assert stored[external_id].confidence_score_exact is None
+        assert stored[external_id].confidence_score_approximate is None
+
+
+def test_a_ground_truth_feature_without_qualities_is_stored(tmp_path: Path) -> None:
+    feature = _annotated_feature("spectrum-1", top_annotations=None)
+
+    stored = _stored_features(
+        tmp_path, feature, source_kind=SOURCE_KIND_GROUND_TRUTH_MSNLIB
+    )["spectrum-1"]
+
+    assert stored.peak_quality is None
+    assert stored.isotope_quality is None
+    assert stored.ms2_quality is None
+    assert stored.adduct_quality is None
+    assert stored.expanded_databases is None

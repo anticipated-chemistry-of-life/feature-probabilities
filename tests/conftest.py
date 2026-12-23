@@ -35,6 +35,7 @@ from feature_probabilities.schema import ADDUCT_TYPE, Base
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    from click.testing import Result
     from sqlalchemy import Engine
 
 
@@ -124,6 +125,37 @@ def _shut_down_started_sirius(request: pytest.FixtureRequest) -> Iterator[None]:
         process.kill()
         process.wait(timeout=30)
     SiriusSDK().reset_sdk_class()
+
+
+@pytest.fixture
+def old_layout_database() -> Callable[[Path], Callable[[Result], None]]:
+    """Create a database an older version of the code wrote.
+
+    It has the current tables except that `compound_classes` lacks a column.
+    Returns the assertion that a command refused it: it failed naming the
+    database and telling to regenerate it, and left its bytes unchanged.
+    """
+
+    def create(db_path: Path) -> Callable[[Result], None]:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        engine = sa.create_engine(f"duckdb:///{db_path}")
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE compound_classes DROP COLUMN class_id"
+            )
+        engine.dispose()
+        before = db_path.read_bytes()
+
+        def assert_refused(result: Result) -> None:
+            assert result.exit_code == 1, result.output
+            assert str(db_path) in result.output
+            assert "Regenerate" in result.output
+            assert db_path.read_bytes() == before
+
+        return assert_refused
+
+    return create
 
 
 @pytest.fixture

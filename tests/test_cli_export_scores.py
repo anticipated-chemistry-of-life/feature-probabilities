@@ -39,7 +39,7 @@ from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 _COLUMNS = [
     "species",
@@ -403,3 +403,28 @@ def test_rows_of_one_sample_that_disagree_are_named_as_the_thing_to_repair(
     assert stopped.exit_code == 1
     assert "EX-001.mzML: extraction_method: table 'ethanol'" in stopped.stderr
     assert "rows with sample_id 'EX-001' must give the same values" in stopped.stderr
+
+
+def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
+) -> None:
+    db_path = tmp_path / "db" / "database.duckdb"
+    assert_refused = old_layout_database(db_path)
+    output = tmp_path / "scores.csv"
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--config",
+            str(write_config(tmp_path, db_path)),
+            "--mzml-dir",
+            str(write_mzml_dir(tmp_path, ["EX-001.mzML"])),
+            "--metadata-csv",
+            str(write_csv(tmp_path)),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert_refused(result)
+    assert not output.exists()

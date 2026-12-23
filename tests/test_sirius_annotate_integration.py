@@ -33,9 +33,14 @@ from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
+    SLOT_CLASSYFIRE_OTHER,
     Annotation,
+    CompoundClass,
     Feature,
+    FormulaCandidate,
     KdeModel,
+    Molecule,
+    MoleculeLink,
     SiriusRun,
     create_database,
 )
@@ -170,12 +175,80 @@ def annotate_and_check(
                     .where(Feature.run_id == run.run_id)
                 )
             )
+            formula_candidates = session.scalars(
+                select(FormulaCandidate)
+                .join(Feature, FormulaCandidate.feature_id == Feature.feature_id)
+                .where(Feature.run_id == run.run_id)
+            ).all()
+            annotated_formula_candidate_ids = set(
+                session.scalars(select(Annotation.formula_candidate_id))
+            )
+            classes = session.scalars(select(CompoundClass)).all()
+            molecules = session.scalars(select(Molecule)).all()
+            links = session.scalars(select(MoleculeLink)).all()
     finally:
         engine.dispose()
 
     assert features
+    for feature in features:
+        assert feature.peak_quality, feature.external_feature_id
+        assert feature.isotope_quality, feature.external_feature_id
+        assert feature.ms2_quality, feature.external_feature_id
+        assert feature.adduct_quality, feature.external_feature_id
+    scored = [f for f in features if f.confidence_score_exact is not None]
+    assert scored
+    for feature in scored:
+        assert feature.confidence_score_approximate is not None
+        assert feature.expansive_search_state is not None
+        assert feature.expanded_databases is not None
     detected = [adduct for feature in features for adduct in feature.detected_adducts]
     assert set(detected) <= set(ADDUCTS)
+    assert any(molecule.name for molecule in molecules)
+    assert any(molecule.inchi for molecule in molecules)
+    assert all(
+        molecule.inchi.startswith("InChI=1S/")
+        for molecule in molecules
+        if molecule.inchi
+    )
+    assert any(link.database == "PUBCHEM" and link.link_id for link in links)
+    assert all(link.link_id != "null" for link in links)
+
+    assert formula_candidates
+    assert all(
+        candidate.molecular_formula and candidate.adduct and candidate.rank >= 1
+        for candidate in formula_candidates
+    )
+    assert annotated_formula_candidate_ids <= {
+        candidate.formula_candidate_id for candidate in formula_candidates
+    }
+    for candidate in formula_candidates:
+        assert None not in (
+            candidate.sirius_score,
+            candidate.sirius_score_normalized,
+            candidate.tree_score,
+            candidate.isotope_score,
+            candidate.explained_peaks,
+            candidate.precursor_mass_error_ppm,
+        ), candidate.molecular_formula
+        # A wrong theoretical ion mass is off by thousands of ppm.
+        assert abs(candidate.precursor_mass_error_ppm) < 100, candidate.adduct
+    # SIRIUS gives no value for a tree without a measured peak.
+    assert any(c.explained_intensity for c in formula_candidates)
+    assert any(c.signed_median_mass_error_ppm for c in formula_candidates)
+    assert any(c.absolute_median_mass_error_ppm for c in formula_candidates)
+
+    # CANOPUS predicts formula candidates whether or not a structure was kept.
+    assert {c.formula_candidate_id for c in classes} - annotated_formula_candidate_ids
+    others = [c for c in classes if c.slot == SLOT_CLASSYFIRE_OTHER]
+    assert others
+    assert all(c.probability >= 0.5 for c in others)
+    summarised = {
+        (c.formula_candidate_id, c.name)
+        for c in classes
+        if c.ontology == "ClassyFire" and c.slot != SLOT_CLASSYFIRE_OTHER
+    }
+    assert summarised
+    assert summarised.isdisjoint((c.formula_candidate_id, c.name) for c in others)
 
     assert export_path.exists()
     exported_annotation_ids = set(pd.read_csv(export_path)["annotation_id"])

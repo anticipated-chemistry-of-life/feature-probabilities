@@ -44,7 +44,7 @@ class GroundTruthAnnotationRow:
     The row shape :func:`correct_assignment_rows` consumes: `feature_id` and
     `true_inchikey` come from a ground-truth `features` row, `candidate_inchikey`
     from the `annotations` row's joined `molecules.inchikey`, `adduct` from
-    the `annotations` row, `ionization_mode` from the owning `sirius_runs`
+    its `formula_candidates` row, `ionization_mode` from the owning `sirius_runs`
     row, and `ion_mass`/`csi_score` from `features`/`annotations`
     respectively -- the pair the KDE fit consumes for a kept row.
     """

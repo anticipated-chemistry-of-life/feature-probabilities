@@ -1,4 +1,4 @@
-"""The single-source-of-truth DuckDB schema: SQLAlchemy models for all nine tables.
+"""The single-source-of-truth DuckDB schema: SQLAlchemy models for every table.
 
 Every table the pipeline writes to is defined exactly once, here, as a
 SQLAlchemy ORM model. There is no hand-maintained SQL DDL file to drift out of
@@ -7,19 +7,21 @@ DuckDB file's tables directly from these models via the ``duckdb-engine``
 dialect.
 
 Table shape and FK-respecting insert order (species must exist before
-extracts, extracts before sirius_runs, sirius_runs before features, molecules
-before annotations, features/annotations before calibration_densities,
-features before compound_classes):
+extracts, extracts before sirius_runs, sirius_runs before features, features
+before formula_candidates, molecules before molecule_links,
+molecules/formula_candidates before annotations, formula_candidates before
+compound_classes, annotations before calibration_densities):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
--> ``annotations``/``compound_classes`` -> ``kde_models`` ->
+-> ``formula_candidates``/``molecule_links`` ->
+``annotations``/``compound_classes`` -> ``kde_models`` ->
 ``calibration_densities``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
-domain vocabulary (Feature, Structure candidate, Molecule, Annotation,
-Compound class, Extract, SIRIUS run, Correct density, Incorrect density)
-these tables encode.
+domain vocabulary (Feature, Formula candidate, Structure candidate, Molecule,
+Annotation, Compound class, Extract, SIRIUS run, Correct density, Incorrect
+density) these tables encode.
 
 Primary keys use an explicit :class:`sqlalchemy.Sequence` rather than
 ``autoincrement=True``/``Identity()``: duckdb-engine's Postgres-flavored DDL
@@ -75,6 +77,24 @@ class UnknownStoredAdductError(Exception):
             "of feature_probabilities does not know: the database was written "
             "by a newer version. Update the code, don't open the database "
             "with this version (ADR 0005)."
+        )
+
+
+class OutdatedDatabaseError(Exception):
+    """Raised when a database's tables don't match the current models.
+
+    Another version of the code wrote it. It is not migrated (ADR 0007).
+    """
+
+    def __init__(self, db_path: str | Path, differences: Sequence[str]) -> None:
+        self.db_path = db_path
+        self.differences = tuple(differences)
+        super().__init__(
+            f"The database {db_path} does not have the current layout (it "
+            f"differs in {', '.join(self.differences)}), so this version of "
+            "feature_probabilities can't use it. It was left unchanged. "
+            "Regenerate it into a new database: run `generate-groundtruth`, "
+            "then `fit-kde`, then `annotate` (ADR 0007)."
         )
 
 
@@ -161,6 +181,12 @@ class Feature(Base):
     label, the latter as an ``adduct`` enum value: the Feature's True
     adduct, GLOSSARY.md); both are NULL for field-run features, where the
     true identity is unknown.
+
+    The Confidence scores, qualities and Expansive search columns hold what
+    SIRIUS reports for the Feature, as given. A Confidence score can be
+    ``-Infinity``; NULL means SIRIUS returned none. They are different
+    cases, and an aggregate over a Confidence score must filter with
+    ``isfinite(...)``.
     """
 
     __tablename__ = "features"
@@ -181,12 +207,32 @@ class Feature(Base):
         sa.String(INCHIKEY_FIRST_BLOCK_LENGTH)
     )
     true_adduct: Mapped[str | None] = mapped_column(ADDUCT_TYPE)
+    #: SIRIUS's `confidenceExactMatch`. `-Infinity` is stored as given, NULL
+    #: means no score was returned: aggregate with `isfinite(...)`.
+    confidence_score_exact: Mapped[float | None] = mapped_column(sa.Double)
+    #: SIRIUS's `confidenceApproxMatch`, with the same `-Infinity` and NULL
+    #: meanings: aggregate with `isfinite(...)`.
+    confidence_score_approximate: Mapped[float | None] = mapped_column(sa.Double)
+    #: SIRIUS's quality per category, which `quality` sums up.
+    peak_quality: Mapped[str | None] = mapped_column(sa.String)
+    isotope_quality: Mapped[str | None] = mapped_column(sa.String)
+    ms2_quality: Mapped[str | None] = mapped_column(sa.String)
+    adduct_quality: Mapped[str | None] = mapped_column(sa.String)
+    #: SIRIUS's `expansiveSearchState`: the Confidence score mode under which
+    #: Expansive search widened the Feature's search, or `OFF`.
+    expansive_search_state: Mapped[str | None] = mapped_column(sa.String)
+    #: SIRIUS's `expandedDatabases`: the databases the search was widened to.
+    expanded_databases: Mapped[list[str] | None] = mapped_column(sa.ARRAY(sa.String))
 
 
-#: Id sequences of `molecules`, `annotations` and `compound_classes`, exposed
-#: so ids can also be allocated in bulk (`nextval` over many rows) rather
-#: than one row at a time.
+#: Id sequences of `molecules`, `molecule_links`, `formula_candidates`,
+#: `annotations` and `compound_classes`, exposed so ids can also be allocated
+#: in bulk (`nextval` over many rows) rather than one row at a time.
 MOLECULE_ID_SEQUENCE = sa.Sequence("molecules_molecule_id_seq")
+MOLECULE_LINK_ID_SEQUENCE = sa.Sequence("molecule_links_molecule_link_id_seq")
+FORMULA_CANDIDATE_ID_SEQUENCE = sa.Sequence(
+    "formula_candidates_formula_candidate_id_seq"
+)
 ANNOTATION_ID_SEQUENCE = sa.Sequence("annotations_annotation_id_seq")
 COMPOUND_CLASS_ID_SEQUENCE = sa.Sequence("compound_classes_compound_class_id_seq")
 
@@ -197,18 +243,21 @@ COMPOUND_CLASS_ONTOLOGY_TYPE = sa.Enum(
 )
 
 #: Which slot of SIRIUS's best-matching `CompoundClasses` summary a stored
-#: compound class fills.
+#: compound class fills, or `classyfire_other` for a class outside it.
 SLOT_NPC_PATHWAY = "npc_pathway"
 SLOT_NPC_SUPERCLASS = "npc_superclass"
 SLOT_NPC_CLASS = "npc_class"
 SLOT_CLASSYFIRE_LINEAGE = "classyfire_lineage"
 SLOT_CLASSYFIRE_ALTERNATIVE = "classyfire_alternative"
+#: A likely ClassyFire class that is neither lineage nor alternative.
+SLOT_CLASSYFIRE_OTHER = "classyfire_other"
 COMPOUND_CLASS_SLOT_TYPE = sa.Enum(
     SLOT_NPC_PATHWAY,
     SLOT_NPC_SUPERCLASS,
     SLOT_NPC_CLASS,
     SLOT_CLASSYFIRE_LINEAGE,
     SLOT_CLASSYFIRE_ALTERNATIVE,
+    SLOT_CLASSYFIRE_OTHER,
     name="compound_class_slot",
 )
 
@@ -220,7 +269,10 @@ class Molecule(Base):
     ``StructureCandidateFormula.inchiKey`` returns it -- no truncation step,
     since SIRIUS never returns a longer key. ``smiles`` is RDKit-canonicalized
     with stereochemistry stripped before insert, or stored verbatim when
-    RDKit can't parse it.
+    RDKit can't parse it. ``inchi`` is RDKit's InChI of SIRIUS's SMILES,
+    stereochemistry included, and NULL when RDKit can't produce one. ``name``
+    is SIRIUS's structure name. Every column holds what the first run that
+    stored the Molecule reported.
     """
 
     __tablename__ = "molecules"
@@ -233,15 +285,106 @@ class Molecule(Base):
     )
     smiles: Mapped[str] = mapped_column(sa.String)
     molecular_formula: Mapped[str] = mapped_column(sa.String)
+    name: Mapped[str | None] = mapped_column(sa.String)
+    inchi: Mapped[str | None] = mapped_column(sa.String)
+
+
+class MoleculeLink(Base):
+    """One entry of a Molecule in a structure database, PubChem included.
+
+    ``database`` and ``link_id`` are SIRIUS's `DBLink.name` and `DBLink.id`;
+    ``link_id`` is NULL where SIRIUS returns none, which it spells as the text
+    ``null``.
+    """
+
+    __tablename__ = "molecule_links"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "molecule_id", "database", "link_id", name="uq_molecule_links"
+        ),
+    )
+
+    molecule_link_id: Mapped[int] = mapped_column(
+        sa.Integer, MOLECULE_LINK_ID_SEQUENCE, primary_key=True
+    )
+    molecule_id: Mapped[int] = mapped_column(sa.ForeignKey("molecules.molecule_id"))
+    database: Mapped[str] = mapped_column(sa.String)
+    link_id: Mapped[str | None] = mapped_column(sa.String)
+
+
+class FormulaCandidate(Base):
+    """One Formula candidate SIRIUS returns for a Feature (GLOSSARY.md).
+
+    Stored for every analysed Feature, with or without a structure candidate.
+    ``formula_id`` is SIRIUS's own id, unique within the Feature;
+    ``molecular_formula``, ``rank``, the scores, ``explained_peaks`` and
+    ``explained_intensity`` (a fraction, 0 to 1) are as SIRIUS gives them.
+    ``lipid_class`` is SIRIUS's lipid species (LIPID MAPS notation, the API's
+    ``lipid_annotation.lipid_species``), its TSV's ``lipidClass``.
+
+    The mass errors are in ppm (ADR 0007). The signed median is SIRIUS's own;
+    the absolute median is taken over the fragmentation tree's measured
+    fragments, the precursor included when measured; the precursor's is the
+    tree root's when measured, else the Feature's ion mass against the
+    candidate's theoretical ion mass.
+
+    A column is NULL where SIRIUS gives no value.
+    """
+
+    __tablename__ = "formula_candidates"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "feature_id", "formula_id", name="uq_formula_candidates_feature_formula"
+        ),
+        # What `annotations`' composite foreign key references.
+        sa.UniqueConstraint(
+            "formula_candidate_id",
+            "feature_id",
+            name="uq_formula_candidates_id_feature",
+        ),
+    )
+
+    formula_candidate_id: Mapped[int] = mapped_column(
+        sa.Integer, FORMULA_CANDIDATE_ID_SEQUENCE, primary_key=True
+    )
+    feature_id: Mapped[int] = mapped_column(sa.ForeignKey("features.feature_id"))
+    formula_id: Mapped[str] = mapped_column(sa.String)
+    molecular_formula: Mapped[str] = mapped_column(sa.String)
+    #: An `adduct` enum value: the Adduct as SIRIUS spells it, mapped through
+    #: `adduct.resolve_adduct`. Stored here only (ADR 0007).
+    adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
+    rank: Mapped[int] = mapped_column(sa.Integer)
+    sirius_score: Mapped[float | None] = mapped_column(sa.Double)
+    sirius_score_normalized: Mapped[float | None] = mapped_column(sa.Double)
+    tree_score: Mapped[float | None] = mapped_column(sa.Double)
+    isotope_score: Mapped[float | None] = mapped_column(sa.Double)
+    explained_peaks: Mapped[int | None] = mapped_column(sa.Integer)
+    explained_intensity: Mapped[float | None] = mapped_column(sa.Double)
+    signed_median_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    absolute_median_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    precursor_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    lipid_class: Mapped[str | None] = mapped_column(sa.String)
 
 
 class Annotation(Base):
-    """One feature-structure-candidate pair: a candidate's score joined to its feature."""
+    """One feature-structure-candidate pair: a candidate's score joined to its feature.
+
+    Its Formula candidate, which holds the Adduct, belongs to the same
+    Feature. ``feature_id`` is what allows one row per Feature and Molecule.
+    """
 
     __tablename__ = "annotations"
     __table_args__ = (
         sa.UniqueConstraint(
             "feature_id", "molecule_id", name="uq_annotations_feature_molecule"
+        ),
+        sa.ForeignKeyConstraint(
+            ["formula_candidate_id", "feature_id"],
+            [
+                "formula_candidates.formula_candidate_id",
+                "formula_candidates.feature_id",
+            ],
+            name="fk_annotations_formula_candidate",
         ),
     )
 
@@ -260,18 +403,16 @@ class Annotation(Base):
     #: it -- `StructureCandidateOptField` has no MCES member.
     mces_dist_to_top_hit: Mapped[float | None] = mapped_column(sa.Double)
     xlogp: Mapped[float] = mapped_column(sa.Double)
-    #: An `adduct` enum value: the structure candidate's adduct as SIRIUS
-    #: spells it, mapped through `adduct.resolve_adduct`.
-    adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
-    formula_id: Mapped[str] = mapped_column(sa.String)
+    formula_candidate_id: Mapped[int] = mapped_column(sa.Integer)
 
 
 class CompoundClass(Base):
-    """One best-matching Compound class of one formula candidate of a Feature.
+    """One Compound class of one Formula candidate.
 
-    Every structure candidate whose `annotations.formula_id` equals
-    `formula_id` on the same Feature shares these classes (GLOSSARY.md).
-    `slot` names the `CompoundClasses` summary field the class fills;
+    Every Annotation of that Formula candidate shares these classes
+    (GLOSSARY.md).
+    `slot` names the `CompoundClasses` summary field the class fills, or is
+    `classyfire_other` for a likely ClassyFire class outside that summary;
     `lineage_position` is its 0-based position in the ClassyFire lineage,
     least specific first, and is NULL for every other slot. `ontology`,
     `level`, `level_index`, `class_id` and `probability` are SIRIUS's
@@ -283,8 +424,9 @@ class CompoundClass(Base):
     compound_class_id: Mapped[int] = mapped_column(
         sa.Integer, COMPOUND_CLASS_ID_SEQUENCE, primary_key=True
     )
-    feature_id: Mapped[int] = mapped_column(sa.ForeignKey("features.feature_id"))
-    formula_id: Mapped[str] = mapped_column(sa.String)
+    formula_candidate_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("formula_candidates.formula_candidate_id")
+    )
     ontology: Mapped[str | None] = mapped_column(COMPOUND_CLASS_ONTOLOGY_TYPE)
     slot: Mapped[str] = mapped_column(COMPOUND_CLASS_SLOT_TYPE)
     lineage_position: Mapped[int | None] = mapped_column(sa.Integer)
@@ -344,15 +486,14 @@ class CalibrationDensities(Base):
 
 
 def create_database(db_path: str | Path) -> Engine:
-    """Open (creating if needed) the DuckDB file at ``db_path`` with all nine tables.
+    """Open (creating if needed) the DuckDB file at ``db_path`` with every table.
 
-    Idempotent and non-destructive: safe to call on every CLI startup to
-    guarantee the schema exists before writing. Existing tables and their
-    data are left untouched; only missing tables are created. The one
-    exception is an existing database whose ``adduct`` enum holds a strict
-    subset of ``adduct.ADDUCTS``: it is widened in place first, keeping every
-    stored row (ADR 0005). Pass the literal string ``":memory:"`` for an
-    in-memory database (used in tests).
+    Safe to call on every CLI startup to guarantee the schema exists before
+    writing. A new or empty database gets the tables; one that already has
+    them is left untouched. The one exception is an existing database whose
+    ``adduct`` enum holds a strict subset of ``adduct.ADDUCTS``: it is widened
+    in place, keeping every stored row (ADR 0005). Pass the literal string
+    ``":memory:"`` for an in-memory database (used in tests).
 
     Returns the :class:`~sqlalchemy.Engine` bound to the database, ready for
     callers to open sessions/connections against.
@@ -360,6 +501,8 @@ def create_database(db_path: str | Path) -> Engine:
     Raises:
         UnknownStoredAdductError: the database's ``adduct`` enum holds a value
             not in ``adduct.ADDUCTS``; the database is left as it was.
+        OutdatedDatabaseError: the database's layout is not the current one;
+            the database is left as it was.
     """
     if str(db_path) == ":memory:":
         engine = sa.create_engine("duckdb:///:memory:")
@@ -368,6 +511,8 @@ def create_database(db_path: str | Path) -> Engine:
         path.parent.mkdir(parents=True, exist_ok=True)
         engine = sa.create_engine(f"duckdb:///{path}")
     try:
+        _refuse_unknown_adducts(engine)
+        _refuse_other_layout(engine, db_path)
         _widen_adduct_enum(engine)
     except BaseException:
         engine.dispose()
@@ -381,10 +526,19 @@ def open_database_read_only(db_path: str | Path) -> Engine:
 
     Unlike :func:`create_database`, creates no file or table and widens no
     enum. The file must exist.
+
+    Raises:
+        OutdatedDatabaseError: the database's layout is not the current one.
     """
-    return sa.create_engine(
+    engine = sa.create_engine(
         f"duckdb:///{Path(db_path)}", connect_args={"read_only": True}
     )
+    try:
+        _refuse_other_layout(engine, db_path)
+    except BaseException:
+        engine.dispose()
+        raise
+    return engine
 
 
 def _stored_adducts(connection: sa.Connection) -> list[str] | None:
@@ -409,12 +563,69 @@ def _list_suffix(column: sa.Column[object]) -> str:
     return "[]" if isinstance(column.type, sa.ARRAY) else ""
 
 
+def _column_types(connection: sa.Connection) -> dict[tuple[str, str], str]:
+    """DuckDB's type of every column of the model tables the database has.
+
+    Keyed by (table, column). An enum's type lists its values. A column of
+    `adduct` values is given without them, because a narrower `adduct` enum is
+    not another layout: it is widened in place (ADR 0005).
+    """
+    rows = connection.exec_driver_sql(
+        "SELECT table_name, column_name, data_type FROM duckdb_columns() "
+        "WHERE database_name = current_database() "
+        "AND schema_name = current_schema()"
+    )
+    types: dict[tuple[str, str], str] = {}
+    for table_name, column_name, data_type in rows:
+        table = Base.metadata.tables.get(table_name)
+        if table is None:
+            continue
+        column = table.columns.get(column_name)
+        if (
+            column is not None
+            and _holds_adduct(column.type)
+            and data_type.startswith("ENUM(")
+        ):
+            data_type = f"ENUM{_list_suffix(column)}"
+        types[table_name, column_name] = data_type
+    return types
+
+
+def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
+    """Raise unless the database has the models' columns, or none of their tables.
+
+    The current layout is read back from an in-memory database created from the
+    models, so both sides are spelled by DuckDB.
+
+    Raises:
+        OutdatedDatabaseError: naming every column that differs.
+    """
+    with engine.connect() as connection:
+        stored = _column_types(connection)
+    if not stored:
+        return
+    reference = sa.create_engine("duckdb:///:memory:")
+    try:
+        with reference.begin() as connection:
+            Base.metadata.create_all(connection)
+            current = _column_types(connection)
+    finally:
+        reference.dispose()
+    differences = sorted(
+        f"{table}.{column}"
+        for table, column in stored.keys() | current.keys()
+        if stored.get((table, column)) != current.get((table, column))
+    )
+    if differences:
+        raise OutdatedDatabaseError(db_path, differences)
+
+
 def _tables_to_rebuild(connection: sa.Connection) -> list[sa.Table]:
     """Every existing table with an adduct column, and every one that references one of those.
 
     DuckDB can't change a column of a table another table's foreign key
     references, so those tables are rebuilt with it. Parents come first.
-    Tables the database file predates are left to `create_all`.
+    A file that has the type but no tables has nothing to rebuild.
     """
     inspector = sa.inspect(connection)
     tables = [
@@ -483,21 +694,27 @@ def _rebuild_with_current_adducts(connection: sa.Connection) -> None:
         connection.exec_driver_sql(f"DROP TABLE {parked(table)}")
 
 
-def _widen_adduct_enum(engine: Engine) -> None:
-    """Bring an existing database's `adduct` enum up to `ADDUCTS`, keeping its rows.
-
-    Does nothing when the database has no `adduct` type yet or holds exactly
-    `ADDUCTS`; the whole conversion is one transaction.
+def _refuse_unknown_adducts(engine: Engine) -> None:
+    """Refuse a database a newer version wrote, before judging its layout.
 
     Raises:
         UnknownStoredAdductError: the stored enum holds a value not in `ADDUCTS`.
     """
+    with engine.connect() as connection:
+        stored = _stored_adducts(connection) or []
+    unknown = [value for value in stored if value not in ADDUCTS]
+    if unknown:
+        raise UnknownStoredAdductError(unknown)
+
+
+def _widen_adduct_enum(engine: Engine) -> None:
+    """Bring an existing database's `adduct` enum up to `ADDUCTS`, keeping its rows.
+
+    Does nothing when the database has no `adduct` type yet or holds exactly
+    `ADDUCTS`; the whole conversion is one transaction. The stored values must
+    all be in `ADDUCTS`.
+    """
     with engine.begin() as connection:
         stored = _stored_adducts(connection)
-        if stored is None:
-            return
-        unknown = [value for value in stored if value not in ADDUCTS]
-        if unknown:
-            raise UnknownStoredAdductError(unknown)
-        if set(stored) != set(ADDUCTS):
+        if stored is not None and set(stored) != set(ADDUCTS):
             _rebuild_with_current_adducts(connection)

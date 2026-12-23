@@ -167,6 +167,7 @@ def test_get_version_defaults_without_requiring_a_project() -> None:
         lambda fake: fake.import_spectra(Path("chunk.mgf")),
         lambda fake: fake.run(JobSubmission()),
         lambda fake: fake.get_features(),
+        lambda fake: fake.get_formula_candidates([]),
         lambda fake: fake.get_structure_candidates([], top_k=200),
         lambda fake: fake.get_compound_classes([]),
     ],

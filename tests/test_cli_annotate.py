@@ -42,7 +42,8 @@ from annotate_helpers import (
     write_csv,
     write_mzml_dir,
 )
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
+from db_helpers import add_formula_candidate
 from PySirius import DataQuality
 from scipy.stats import gaussian_kde
 from sqlalchemy import select
@@ -60,6 +61,7 @@ from feature_probabilities.schema import (
     CompoundClass,
     Extract,
     Feature,
+    FormulaCandidate,
     Molecule,
     SiriusRun,
     Species,
@@ -444,6 +446,9 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
         )
         session.add(feature)
         session.flush()
+        formula_candidate = add_formula_candidate(
+            session, feature.feature_id, adduct="[M+H-H2O]+", formula_id="gt-formula-1"
+        )
         annotation = Annotation(
             feature_id=feature.feature_id,
             molecule_id=molecule.molecule_id,
@@ -451,15 +456,13 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
             csi_score=-50.0,
             tanimoto_similarity=0.8,
             xlogp=0.1,
-            adduct="[M+H-H2O]+",
-            formula_id="gt-formula-1",
+            formula_candidate_id=formula_candidate.formula_candidate_id,
         )
         session.add_all(
             [
                 annotation,
                 CompoundClass(
-                    feature_id=feature.feature_id,
-                    formula_id="gt-formula-1",
+                    formula_candidate_id=formula_candidate.formula_candidate_id,
                     slot=SLOT_NPC_PATHWAY,
                     name="Alkaloids",
                 ),
@@ -510,9 +513,16 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
         [annotation] = session.scalars(
             select(Annotation).where(Annotation.feature_id == stored.feature_id)
         ).all()
-        assert annotation.adduct == "[M+H-H2O]+"
+        formula_candidate = session.get(
+            FormulaCandidate, annotation.formula_candidate_id
+        )
+        assert formula_candidate is not None
+        assert formula_candidate.adduct == "[M+H-H2O]+"
         [compound_class] = session.scalars(
-            select(CompoundClass).where(CompoundClass.feature_id == stored.feature_id)
+            select(CompoundClass).where(
+                CompoundClass.formula_candidate_id
+                == formula_candidate.formula_candidate_id
+            )
         ).all()
         assert compound_class.name == "Alkaloids"
         densities = session.get(
@@ -531,7 +541,11 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
         new_annotation = session.scalars(
             select(Annotation).where(Annotation.feature_id == new_feature.feature_id)
         ).one()
-        assert new_annotation.adduct == new_adduct
+        new_formula_candidate = session.get(
+            FormulaCandidate, new_annotation.formula_candidate_id
+        )
+        assert new_formula_candidate is not None
+        assert new_formula_candidate.adduct == new_adduct
 
 
 def test_a_database_holding_an_unknown_adduct_is_refused_before_any_sirius_work(
@@ -1063,7 +1077,7 @@ def test_export_writes_one_csv_row_per_annotation(
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
+    fake = fake_sirius_for(adduct="[M + Na]+")
     patch_seams(monkeypatch, fake=fake)
 
     db_path = tmp_path / "db" / "database.duckdb"
@@ -1085,7 +1099,22 @@ def test_export_writes_one_csv_row_per_annotation(
     assert row["csi_score"] == pytest.approx(-100.0)
     assert np.isfinite(row["log_correct_density"])
     assert np.isfinite(row["log_incorrect_density"])
-    assert list(df.columns[-2:]) == ["log_correct_density", "log_incorrect_density"]
+    assert row["adduct"] == "[M+Na]+"
+    assert list(df.columns) == [
+        "annotation_id",
+        "feature_id",
+        "external_feature_id",
+        "sample_id",
+        "ion_mass",
+        "molecule_id",
+        "inchikey",
+        "smiles",
+        "csi_score",
+        "rank",
+        "adduct",
+        "log_correct_density",
+        "log_incorrect_density",
+    ]
 
 
 def test_export_writes_parquet_when_given_a_parquet_extension(
@@ -1674,3 +1703,22 @@ def test_plan_refuses_options_that_only_apply_to_annotating(
 
     assert result.exit_code == 2
     assert f"--plan cannot be combined with {extra_args[0]}" in result.output
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--plan"]])
+def test_a_database_with_an_old_layout_is_refused_before_any_sirius_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_layout_database: Callable[[Path], Callable[[Result], None]],
+    extra_args: list[str],
+) -> None:
+    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = write_csv(tmp_path)
+    forbid_sirius(monkeypatch)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    assert_refused = old_layout_database(db_path)
+
+    result = invoke(config_path, mzml_dir, csv_path, *extra_args)
+
+    assert_refused(result)

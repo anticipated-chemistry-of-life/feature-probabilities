@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from db_helpers import add_formula_candidate
 from scipy.stats import gaussian_kde
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -90,6 +91,7 @@ def _insert_annotation(
     molecule = Molecule(inchikey=inchikey, smiles="CCO", molecular_formula="C2H6O")
     session.add_all([feature, molecule])
     session.flush()
+    formula_candidate = add_formula_candidate(session, feature.feature_id)
 
     annotation = Annotation(
         feature_id=feature.feature_id,
@@ -99,8 +101,7 @@ def _insert_annotation(
         tanimoto_similarity=0.8,
         mces_dist_to_top_hit=0.0,
         xlogp=1.2,
-        adduct="[M+H]+",
-        formula_id=f"formula-{run_suffix}",
+        formula_candidate_id=formula_candidate.formula_candidate_id,
     )
     session.add(annotation)
     session.flush()

@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 import sqlalchemy as sa
+from db_helpers import add_formula_candidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.schema import (
+    COMPOUND_CLASS_SLOT_TYPE,
     SLOT_NPC_PATHWAY,
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
@@ -25,12 +27,16 @@ from feature_probabilities.schema import (
     CompoundClass,
     Extract,
     Feature,
+    FormulaCandidate,
     KdeModel,
     Molecule,
+    MoleculeLink,
+    OutdatedDatabaseError,
     SiriusRun,
     Species,
     UnknownStoredAdductError,
     create_database,
+    open_database_read_only,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +48,8 @@ EXPECTED_TABLE_NAMES = {
     "sirius_runs",
     "features",
     "molecules",
+    "formula_candidates",
+    "molecule_links",
     "annotations",
     "compound_classes",
     "kde_models",
@@ -101,9 +109,18 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         inchikey="AXFAVZQXPFQIEI",
         smiles="CCO",
         molecular_formula="C2H6O",
+        name="ethanol",
+        inchi="InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3",
     )
     session.add_all([feature, molecule])
     session.flush()
+
+    session.add(
+        MoleculeLink(
+            molecule_id=molecule.molecule_id, database="PUBCHEM", link_id="702"
+        )
+    )
+    formula_candidate = add_formula_candidate(session, feature.feature_id)
 
     annotation = Annotation(
         feature_id=feature.feature_id,
@@ -113,8 +130,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         tanimoto_similarity=0.8,
         mces_dist_to_top_hit=0.0,
         xlogp=1.2,
-        adduct="[M+H]+",
-        formula_id="formula-1",
+        formula_candidate_id=formula_candidate.formula_candidate_id,
     )
     session.add(annotation)
     session.flush()
@@ -144,12 +160,13 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         "run_id": run.run_id,
         "feature_id": feature.feature_id,
         "molecule_id": molecule.molecule_id,
+        "formula_candidate_id": formula_candidate.formula_candidate_id,
         "annotation_id": annotation.annotation_id,
         "kde_model_id": kde_model.kde_model_id,
     }
 
 
-def test_create_database_creates_a_file_containing_all_nine_tables(
+def test_create_database_creates_a_file_containing_every_table(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "fresh" / "database.duckdb"
@@ -190,7 +207,7 @@ def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
                 "SELECT table_name || '.' || column_name, data_type "
                 "FROM information_schema.columns "
                 "WHERE (table_name, column_name) IN "
-                "(('annotations', 'adduct'), ('features', 'detected_adducts'), "
+                "(('formula_candidates', 'adduct'), ('features', 'detected_adducts'), "
                 "('features', 'true_adduct'))"
             ).all()
         )
@@ -201,7 +218,7 @@ def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
         )
     engine.dispose()
 
-    assert column_types["annotations.adduct"].startswith("ENUM(")
+    assert column_types["formula_candidates.adduct"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].endswith(")[]")
     assert column_types["features.true_adduct"].startswith("ENUM(")
@@ -221,23 +238,82 @@ def _all_rows(engine: sa.Engine) -> dict[str, list[sa.Row[tuple[object, ...]]]]:
         }
 
 
-def test_widening_a_database_that_predates_a_model_table_adds_the_table(
+@pytest.mark.parametrize("opener", [create_database, open_database_read_only])
+@pytest.mark.parametrize(
+    "outdated",
+    [
+        "ALTER TABLE compound_classes DROP COLUMN class_id",
+        "ALTER TABLE compound_classes ADD COLUMN formula_name VARCHAR",
+        "ALTER TABLE compound_classes ALTER COLUMN class_id TYPE VARCHAR",
+        "DROP TABLE compound_classes",
+    ],
+)
+def test_a_database_with_another_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, opener: Callable[[Path], sa.Engine], outdated: str
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    engine = create_database(db_path)
+    with Session(engine) as session:
+        _insert_full_graph(session)
+        session.commit()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(outdated)
+    engine.dispose()
+    before = db_path.read_bytes()
+
+    with pytest.raises(OutdatedDatabaseError, match="[Rr]egenerate") as refusal:
+        opener(db_path)
+
+    assert str(db_path) in str(refusal.value)
+    assert db_path.read_bytes() == before
+    older = sa.create_engine(f"duckdb:///{db_path}")
+    with older.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM features").scalar()
+    older.dispose()
+
+
+def test_a_database_lacking_a_value_of_a_closed_enum_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            COMPOUND_CLASS_SLOT_TYPE, "enums", [*COMPOUND_CLASS_SLOT_TYPE.enums][:-1]
+        )
+        create_database(db_path).dispose()
+
+    with pytest.raises(OutdatedDatabaseError):
+        create_database(db_path)
+
+
+def test_another_layout_is_refused_before_the_adduct_enum_is_widened(
     tmp_path: Path,
     database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
 ) -> None:
     db_path = tmp_path / "database.duckdb"
-    older = database_with_adducts(
-        db_path, [adduct for adduct in ADDUCTS if adduct != "[M+Na]+"]
-    )
-    with Session(older) as session:
-        _insert_full_graph(session)
-    stored = _all_rows(older)
-    CompoundClass.__table__.drop(older)
+    older = database_with_adducts(db_path, ADDUCTS[:-1])
+    with older.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE compound_classes DROP COLUMN class_id")
     older.dispose()
+    before = db_path.read_bytes()
+
+    with pytest.raises(OutdatedDatabaseError):
+        create_database(db_path)
+
+    assert db_path.read_bytes() == before
+
+
+def test_an_empty_database_file_gets_the_tables(tmp_path: Path) -> None:
+    db_path = tmp_path / "database.duckdb"
+    empty = sa.create_engine(f"duckdb:///{db_path}")
+    with empty.connect():
+        pass
+    empty.dispose()
 
     engine = create_database(db_path)
 
-    assert _all_rows(engine) == {**stored, CompoundClass.__tablename__: []}
+    with Session(engine) as session:
+        _insert_full_graph(session)
     engine.dispose()
 
 
@@ -254,8 +330,7 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
         ids = _insert_full_graph(session)
         session.add(
             CompoundClass(
-                feature_id=ids["feature_id"],
-                formula_id="formula-1",
+                formula_candidate_id=ids["formula_candidate_id"],
                 slot=SLOT_NPC_PATHWAY,
                 name="Alkaloids",
             )
@@ -278,6 +353,9 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
         )
         session.add(feature)
         session.flush()
+        formula_candidate = add_formula_candidate(
+            session, feature.feature_id, adduct=new_adduct
+        )
         session.add(
             Annotation(
                 feature_id=feature.feature_id,
@@ -286,8 +364,7 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
                 csi_score=0.7,
                 tanimoto_similarity=0.6,
                 xlogp=1.2,
-                adduct=new_adduct,
-                formula_id="formula-2",
+                formula_candidate_id=formula_candidate.formula_candidate_id,
             )
         )
         session.commit()
@@ -319,6 +396,7 @@ def test_inserting_one_valid_row_per_table_succeeds() -> None:
         assert session.get(SiriusRun, ids["run_id"]) is not None
         assert session.get(Feature, ids["feature_id"]) is not None
         assert session.get(Molecule, ids["molecule_id"]) is not None
+        assert session.get(FormulaCandidate, ids["formula_candidate_id"]) is not None
         assert session.get(Annotation, ids["annotation_id"]) is not None
         assert session.get(KdeModel, ids["kde_model_id"]) is not None
         densities = session.get(
@@ -384,8 +462,46 @@ def test_duplicate_feature_molecule_annotation_pair_is_rejected() -> None:
                 tanimoto_similarity=0.5,
                 mces_dist_to_top_hit=1.0,
                 xlogp=0.5,
-                adduct="[M+Na]+",
-                formula_id="formula-2",
+                formula_candidate_id=ids["formula_candidate_id"],
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.commit()
+
+
+def test_duplicate_formula_id_within_a_feature_is_rejected() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        session.commit()
+
+        with pytest.raises(sa.exc.IntegrityError):
+            add_formula_candidate(session, ids["feature_id"])
+
+
+def test_an_annotation_cannot_use_another_features_formula_candidate() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        other = Feature(
+            run_id=ids["run_id"],
+            external_feature_id="feature-2",
+            ion_mass=323.1,
+            charge=1,
+            detected_adducts=["[M+H]+"],
+        )
+        session.add(other)
+        session.commit()
+
+        session.add(
+            Annotation(
+                feature_id=other.feature_id,
+                molecule_id=ids["molecule_id"],
+                rank=1,
+                csi_score=0.5,
+                tanimoto_similarity=0.5,
+                xlogp=0.5,
+                formula_candidate_id=ids["formula_candidate_id"],
             )
         )
         with pytest.raises(sa.exc.IntegrityError):
@@ -506,5 +622,18 @@ def test_duplicate_calibration_densities_for_same_annotation_and_kde_model_is_re
             session.commit()
 
 
-def test_schema_metadata_lists_exactly_the_nine_expected_tables() -> None:
+def test_a_duplicate_molecule_link_is_rejected() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        session.add(
+            MoleculeLink(
+                molecule_id=ids["molecule_id"], database="PUBCHEM", link_id="702"
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.commit()
+
+
+def test_schema_metadata_lists_exactly_the_expected_tables() -> None:
     assert set(Base.metadata.tables) == EXPECTED_TABLE_NAMES

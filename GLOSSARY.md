@@ -13,7 +13,7 @@ A molecule SIRIUS/CSI:FingerID proposes as a possible identity for a feature, ca
 _Avoid_: molecule (see the distinct **Molecule** entry below — the two are not interchangeable), hit
 
 **Molecule**:
-The globally deduplicated, skeleton-level chemical identity a structure candidate resolves to: a first-block (14-character) InChIKey plus a canonical, stereochemistry-stripped 2D SMILES (or SIRIUS's SMILES verbatim when RDKit can't parse it — SIRIUS's candidate databases contain valence-violating structures). Stored once regardless of how many features/structure candidates reference it. SIRIUS's candidate search already operates at this granularity, and the ground truth set's full InChIKeys are cut to their first block before comparison, so a Molecule never distinguishes stereoisomers of the same skeleton.
+The globally deduplicated, skeleton-level chemical identity a structure candidate resolves to: a first-block (14-character) InChIKey plus a canonical, stereochemistry-stripped 2D SMILES (or SIRIUS's SMILES verbatim when RDKit can't parse it — SIRIUS's candidate databases contain valence-violating structures). It also carries SIRIUS's structure name, an InChI computed from SIRIUS's SMILES before stereochemistry is stripped (absent when RDKit can't parse it), and its structure database links, PubChem ids included, all as the first SIRIUS run that stored it reported them. Stored once regardless of how many features/structure candidates reference it. SIRIUS's candidate search already operates at this granularity, and the ground truth set's full InChIKeys are cut to their first block before comparison, so a Molecule never distinguishes stereoisomers of the same skeleton.
 _Avoid_: structure candidate (that's the per-feature, scored occurrence; a Molecule is the shared, unscored identity)
 
 **Annotation**:
@@ -67,7 +67,7 @@ SIRIUS's widening of a **Feature**'s structure search from the configured databa
 _Avoid_: PubChem fallback
 
 **Compound class**:
-A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Only the best-matching classes are kept: the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives.
+A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Kept for every formula candidate CANOPUS made a prediction for, with or without a structure candidate: the best-matching classes (the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives) and every further ClassyFire class with probability 0.5 or more (slot `classyfire_other`). SIRIUS's full ClassyFire list is thus every ClassyFire class with probability 0.5 or more, whatever its slot; a lineage class can be below 0.5.
 _Avoid_: CANOPUS class, chemical class, classification
 
 **Adduct**:

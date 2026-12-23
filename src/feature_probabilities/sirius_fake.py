@@ -26,17 +26,33 @@ real wrapper, only each such feature's Top-k: its canned rows stand for
 SIRIUS's full candidate list, of which the `top_k` best by CSI:FingerID
 score come back, best first.
 
+`get_formula_candidates` mirrors SIRIUS's invariant that every structure
+candidate belongs to a formula candidate: each requested feature's canned
+structure candidates (all of them, not only the Top-k) imply their formula
+candidates, ranked in order of appearance. `canned_formula_candidates`
+(falling back to `default_formula_candidates`), each a mapping from
+`(aligned_feature_id, formula_id)`, adds formula candidates without a
+structure candidate and replaces implied ones. Both come back reduced by
+`sirius.summarise_formula_candidate`, as from the real wrapper.
+
+As with the real wrapper, a feature carries its `top_annotations` only once
+`run` has succeeded on the current file: `get_features` leaves them off
+before that.
+
 `get_compound_classes` results are keyed the same way
 (`canned_compound_classes`, falling back to `default_compound_classes`),
 each a mapping from `(aligned_feature_id, formula_id)` to that formula
 candidate's best-matching compound classes. A requested formula candidate
 missing from the mapping is one CANOPUS made no prediction for, and is
 absent from the result, as with the real wrapper.
+`canned_classy_fire_predictions`, keyed the same way, adds the full
+ClassyFire prediction of a formula candidate that has canned compound
+classes; without an entry that prediction is empty.
 
 Every call that would talk to a real SIRIUS process is recorded
-(`create_project_calls`, `import_spectra_calls`, `run_calls`,
-`compound_classes_calls`), so a test can assert a cache hit made zero such
-calls without inspecting any other internal state.
+(`create_project_calls`, `import_spectra_calls`, `run_calls`), so a test can
+assert a cache hit made zero such calls without inspecting any other internal
+state.
 
 `fail_on_run` simulates a SIRIUS analysis-job failure for one specific
 chunk/file (issue #21's batch-resilience acceptance criteria): keyed by
@@ -49,7 +65,7 @@ raised, mirroring a real SIRIUS job that was submitted but failed.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -58,6 +74,11 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    ConfidenceMode,
+    DataQuality,
+    DBLink,
+    FeatureAnnotations,
+    FormulaCandidate,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -65,9 +86,12 @@ from PySirius import (
 
 from .sirius import (
     NO_ACTIVE_PROJECT_MESSAGE,
+    CanopusClasses,
     FeatureStructureCandidate,
     FormulaCandidateKey,
+    FormulaCandidateSummary,
     NoActiveProjectError,
+    summarise_formula_candidate,
 )
 
 #: Version string `FakeSirius` reports by default; override via the
@@ -80,6 +104,18 @@ _DEFAULT_FEATURE = AlignedFeature(
     ion_mass=301.1234,
     charge=1,
     detected_adducts=["[M+H]+"],
+    qualities={
+        "PEAK_QUALITY": DataQuality.GOOD,
+        "ISOTOPE_QUALITY": DataQuality.GOOD,
+        "MS2_QUALITY": DataQuality.GOOD,
+        "ADDUCT_QUALITY": DataQuality.GOOD,
+    },
+    top_annotations=FeatureAnnotations(
+        confidence_exact_match=0.8,
+        confidence_approx_match=0.9,
+        expansive_search_state=ConfidenceMode.OFF,
+        expanded_databases=[],
+    ),
 )
 
 #: A default canned result set: one feature with one structure candidate,
@@ -101,6 +137,8 @@ DEFAULT_RESULTS: tuple[FeatureStructureCandidate, ...] = (
             adduct="[M+H]+",
             formula_id="fake-formula-1",
             xlog_p=0.5,
+            structure_name="ethanol",
+            db_links=[DBLink(name="PUBCHEM", id="702")],
         ),
     ),
 )
@@ -137,12 +175,23 @@ class FakeSirius:
     default_results: list[FeatureStructureCandidate] = field(
         default_factory=lambda: list(DEFAULT_RESULTS)
     )
+    canned_formula_candidates: dict[
+        Path, dict[FormulaCandidateKey, FormulaCandidate]
+    ] = field(default_factory=dict)
+    default_formula_candidates: dict[FormulaCandidateKey, FormulaCandidate] = field(
+        default_factory=dict
+    )
     canned_compound_classes: dict[Path, dict[FormulaCandidateKey, CompoundClasses]] = (
         field(default_factory=dict)
     )
     default_compound_classes: dict[FormulaCandidateKey, CompoundClasses] = field(
         default_factory=lambda: dict(DEFAULT_COMPOUND_CLASSES)
     )
+    #: The full ClassyFire prediction of a formula candidate that has canned
+    #: compound classes; none is canned by default.
+    canned_classy_fire_predictions: dict[
+        Path, dict[FormulaCandidateKey, list[CompoundClass]]
+    ] = field(default_factory=dict)
     #: Spectra file names (`Path(file).name`) whose `run` call raises the
     #: paired exception instead of succeeding.
     fail_on_run: dict[str, Exception] = field(default_factory=dict)
@@ -158,10 +207,6 @@ class FakeSirius:
     )
     #: Every `JobSubmission` passed to `run`, in order.
     run_calls: list[JobSubmission] = field(default_factory=list, init=False)
-    #: Every list of formula candidates passed to `get_compound_classes`, in order.
-    compound_classes_calls: list[list[FormulaCandidateKey]] = field(
-        default_factory=list, init=False
-    )
     #: Number of `close_project` calls, so a test can assert a batch closed
     #: every project it created without inspecting any other state.
     close_project_calls: int = field(default=0, init=False)
@@ -174,6 +219,7 @@ class FakeSirius:
 
     _current_spectra_file: Path | None = field(default=None, init=False, repr=False)
     _has_project: bool = field(default=False, init=False, repr=False)
+    _analysed: bool = field(default=False, init=False, repr=False)
 
     def get_version(self) -> str:
         self._ensure_running()
@@ -186,6 +232,7 @@ class FakeSirius:
         self.create_project_calls.append((Path(project_path), project_name))
         self._has_project = True
         self._current_spectra_file = None
+        self._analysed = False
 
     def close_project(self) -> None:
         self.close_project_calls += 1
@@ -203,6 +250,7 @@ class FakeSirius:
         self._require_project()
         spectra_path = Path(spectra_file)
         self.import_spectra_calls.append((spectra_path, params))
+        self._analysed = False
         self._current_spectra_file = spectra_path
 
     def run(self, job_submission: JobSubmission) -> None:
@@ -212,19 +260,69 @@ class FakeSirius:
             failure = self.fail_on_run.get(self._current_spectra_file.name)
             if failure is not None:
                 raise failure
+        self._analysed = True
 
     def get_features(self) -> list[AlignedFeature]:
         self._require_project()
+        features = self.default_features
         if self._current_spectra_file is not None:
-            canned = self.canned_features.get(self._current_spectra_file)
-            if canned is not None:
-                return list(canned)
-        return list(self.default_features)
+            features = self.canned_features.get(self._current_spectra_file, features)
+        if self._analysed:
+            return list(features)
+        return [
+            feature.model_copy(update={"top_annotations": None}) for feature in features
+        ]
+
+    def get_formula_candidates(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[FormulaCandidateKey, FormulaCandidateSummary]:
+        self._require_project()
+        explicit = self.default_formula_candidates
+        if self._current_spectra_file is not None:
+            explicit = self.canned_formula_candidates.get(
+                self._current_spectra_file, explicit
+            )
+        candidates: dict[FormulaCandidateKey, FormulaCandidate] = {}
+        for aligned_feature_id, rows in self._rows_by_feature(features).items():
+            rank = 0
+            for row in rows:
+                key = (aligned_feature_id, row.candidate.formula_id)
+                if row.candidate.formula_id is None or key in candidates:
+                    continue
+                rank += 1
+                candidates[key] = FormulaCandidate(
+                    formula_id=row.candidate.formula_id,
+                    molecular_formula=row.candidate.molecular_formula,
+                    adduct=row.candidate.adduct,
+                    rank=rank,
+                )
+        ion_masses = {
+            feature.aligned_feature_id: feature.ion_mass for feature in features
+        }
+        candidates.update(
+            (key, candidate)
+            for key, candidate in explicit.items()
+            if key[0] in ion_masses
+        )
+        return {
+            key: summarise_formula_candidate(candidate, ion_masses[key[0]])
+            for key, candidate in candidates.items()
+        }
 
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
     ) -> list[FeatureStructureCandidate]:
         self._require_project()
+        return [
+            row
+            for feature_rows in self._rows_by_feature(features).values()
+            for row in sorted(feature_rows, key=_best_csi_score_first)[:top_k]
+        ]
+
+    def _rows_by_feature(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[str | None, list[FeatureStructureCandidate]]:
+        """The current file's canned structure candidates of `features`."""
         rows = self.default_results
         if self._current_spectra_file is not None:
             rows = self.canned_results.get(self._current_spectra_file, rows)
@@ -236,23 +334,35 @@ class FakeSirius:
                 rows_by_feature.setdefault(row.feature.aligned_feature_id, []).append(
                     row
                 )
-        return [
-            row
-            for feature_rows in rows_by_feature.values()
-            for row in sorted(feature_rows, key=_best_csi_score_first)[:top_k]
-        ]
+        return rows_by_feature
 
     def get_compound_classes(
-        self, formula_candidates: Sequence[FormulaCandidateKey]
-    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        self,
+        formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidateSummary],
+    ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         self._require_project()
-        self.compound_classes_calls.append(list(formula_candidates))
         classes = self.default_compound_classes
+        predictions: dict[FormulaCandidateKey, list[CompoundClass]] = {}
         if self._current_spectra_file is not None:
             classes = self.canned_compound_classes.get(
                 self._current_spectra_file, classes
             )
-        return {key: classes[key] for key in formula_candidates if key in classes}
+            predictions = self.canned_classy_fire_predictions.get(
+                self._current_spectra_file, predictions
+            )
+        return iter(
+            [
+                (
+                    key,
+                    CanopusClasses(
+                        best_matching=classes[key],
+                        classy_fire=[c.to_dict() for c in predictions.get(key, [])],
+                    ),
+                )
+                for key in formula_candidates
+                if key in classes
+            ]
+        )
 
     def _require_project(self) -> None:
         if not self._has_project:
