@@ -99,6 +99,24 @@ into a new database, running `generate-groundtruth`, then `fit-kde`, then
 write one. The one difference that is not refused is a narrower `adduct` enum
 (below).
 
+## Confidence scores on Features
+
+Each row of `features` holds SIRIUS's exact and approximate Confidence score
+(`confidence_score_exact`, `confidence_score_approximate`), its peak, isotope,
+MS2 and adduct quality, and its Expansive search state with the databases the
+search was expanded to, all as SIRIUS returns them.
+
+A Confidence score can be `-Infinity`, which SIRIUS returns and which is stored
+as given. NULL means SIRIUS returned no Confidence score: the two are different
+cases. A single `-Infinity` ruins an average or a sum, so every aggregate has
+to filter with `isfinite(...)`:
+
+```sql
+SELECT avg(confidence_score_exact)
+FROM features
+WHERE isfinite(confidence_score_exact);
+```
+
 ## Adduct enum
 
 Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
