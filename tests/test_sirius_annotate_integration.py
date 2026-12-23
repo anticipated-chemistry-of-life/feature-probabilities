@@ -207,7 +207,7 @@ def annotate_and_check(
         for molecule in molecules
         if molecule.inchi
     )
-    assert any(link.database == "PubChem" and link.link_id for link in links)
+    assert any(link.database == "PUBCHEM" and link.link_id for link in links)
     assert all(link.link_id != "null" for link in links)
 
     assert formula_candidates

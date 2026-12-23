@@ -131,7 +131,7 @@ DEFAULT_RESULTS: tuple[FeatureStructureCandidate, ...] = (
             formula_id="fake-formula-1",
             xlog_p=0.5,
             structure_name="ethanol",
-            db_links=[DBLink(name="PubChem", id="702")],
+            db_links=[DBLink(name="PUBCHEM", id="702")],
         ),
     ),
 )

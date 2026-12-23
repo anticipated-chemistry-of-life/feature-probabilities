@@ -865,9 +865,9 @@ def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_
         "SAMEINCHIKEY01",
         structure_name="ethanol",
         db_links=[
-            DBLink(name="PubChem", id="702"),
-            DBLink(name="PubChem", id="10129899"),
-            DBLink(name="PubChem", id="702"),
+            DBLink(name="PUBCHEM", id="702"),
+            DBLink(name="PUBCHEM", id="10129899"),
+            DBLink(name="PUBCHEM", id="702"),
             DBLink(name="KEGG", id="null"),
         ],
     )
@@ -890,8 +890,8 @@ def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_
         assert molecule.inchi == "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"
         assert _stored_links(session) == [
             ("SAMEINCHIKEY01", "KEGG", None),
-            ("SAMEINCHIKEY01", "PubChem", "10129899"),
-            ("SAMEINCHIKEY01", "PubChem", "702"),
+            ("SAMEINCHIKEY01", "PUBCHEM", "10129899"),
+            ("SAMEINCHIKEY01", "PUBCHEM", "702"),
         ]
 
 
@@ -906,7 +906,7 @@ def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
         candidate = _candidate(
             "SAMEINCHIKEY01",
             structure_name=name,
-            db_links=[DBLink(name="PubChem", id=pubchem_id)],
+            db_links=[DBLink(name="PUBCHEM", id=pubchem_id)],
         )
         return [FeatureStructureCandidate(feature=feature, candidate=candidate)]
 
@@ -925,7 +925,7 @@ def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
         session.commit()
 
         assert session.scalars(select(Molecule.name)).all() == ["ethanol"]
-        assert _stored_links(session) == [("SAMEINCHIKEY01", "PubChem", "702")]
+        assert _stored_links(session) == [("SAMEINCHIKEY01", "PUBCHEM", "702")]
 
 
 def test_molecules_and_links_are_dropped_with_the_callers_transaction(
