@@ -139,7 +139,7 @@ class _DuckDBConnection(Protocol):
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
 #: regenerate them (README).
-SAVED_DATA_VERSION = 6
+SAVED_DATA_VERSION = 5
 
 
 #: The probability from which a ClassyFire class is stored whatever its slot,
