@@ -126,7 +126,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
 
     session.add(
         MoleculeLink(
-            molecule_id=molecule.molecule_id, database="PubChem", link_id="702"
+            molecule_id=molecule.molecule_id, database="PUBCHEM", link_id="702"
         )
     )
     formula_candidate = _formula_candidate(feature.feature_id)
@@ -640,7 +640,7 @@ def test_a_duplicate_molecule_link_is_rejected() -> None:
         ids = _insert_full_graph(session)
         session.add(
             MoleculeLink(
-                molecule_id=ids["molecule_id"], database="PubChem", link_id="702"
+                molecule_id=ids["molecule_id"], database="PUBCHEM", link_id="702"
             )
         )
         with pytest.raises(sa.exc.IntegrityError):

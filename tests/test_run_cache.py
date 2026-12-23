@@ -871,9 +871,9 @@ def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_
         "SAMEINCHIKEY01",
         structure_name="ethanol",
         db_links=[
-            DBLink(name="PubChem", id="702"),
-            DBLink(name="PubChem", id="10129899"),
-            DBLink(name="PubChem", id="702"),
+            DBLink(name="PUBCHEM", id="702"),
+            DBLink(name="PUBCHEM", id="10129899"),
+            DBLink(name="PUBCHEM", id="702"),
             DBLink(name="KEGG", id="null"),
         ],
     )
@@ -896,8 +896,8 @@ def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_
         assert molecule.inchi == "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"
         assert _stored_links(session) == [
             ("SAMEINCHIKEY01", "KEGG", None),
-            ("SAMEINCHIKEY01", "PubChem", "10129899"),
-            ("SAMEINCHIKEY01", "PubChem", "702"),
+            ("SAMEINCHIKEY01", "PUBCHEM", "10129899"),
+            ("SAMEINCHIKEY01", "PUBCHEM", "702"),
         ]
 
 
@@ -912,7 +912,7 @@ def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
         candidate = _candidate(
             "SAMEINCHIKEY01",
             structure_name=name,
-            db_links=[DBLink(name="PubChem", id=pubchem_id)],
+            db_links=[DBLink(name="PUBCHEM", id=pubchem_id)],
         )
         return [FeatureStructureCandidate(feature=feature, candidate=candidate)]
 
@@ -931,7 +931,7 @@ def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
         session.commit()
 
         assert session.scalars(select(Molecule.name)).all() == ["ethanol"]
-        assert _stored_links(session) == [("SAMEINCHIKEY01", "PubChem", "702")]
+        assert _stored_links(session) == [("SAMEINCHIKEY01", "PUBCHEM", "702")]
 
 
 def test_molecules_and_links_are_dropped_with_the_callers_transaction(
@@ -1267,10 +1267,10 @@ def _stored_classes(session: Session) -> set[tuple[object, ...]]:
     return {tuple(row) for row in rows}
 
 
-def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidates(
+def test_compound_classes_are_stored_for_every_predicted_formula_candidate(
     tmp_path: Path,
 ) -> None:
-    """Two candidates sharing a formula candidate store its classes once."""
+    """With or without a structure candidate; a shared one stores its classes once."""
     input_file = _write_input_file(tmp_path)
     feature = _feature("feat-1", ion_mass=301.1234)
     npc, classyfire = CompoundClassType.NPC, CompoundClassType.CLASSYFIRE
@@ -1292,6 +1292,13 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                     ),
                 ),
             ]
+        },
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", "formula-lonely"): _sirius_formula_candidate(
+                    "formula-lonely", "C3H8", rank=2
+                ),
+            }
         },
         canned_compound_classes={
             input_file: {
@@ -1349,8 +1356,8 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                         ),
                     ],
                 ),
-                # Not among the Top-k structure candidates' formula candidates.
-                ("feat-1", "formula-unreferenced"): CompoundClasses(
+                # No structure candidate belongs to this formula candidate.
+                ("feat-1", "formula-lonely"): CompoundClasses(
                     npc_pathway=_class(
                         npc,
                         "Terpenoids",
@@ -1368,7 +1375,6 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
         get_or_create_run(session, fake, _request(tmp_path, input_file))
         session.commit()
 
-        assert fake.compound_classes_calls == [[("feat-1", "formula-a")]]
         assert _stored_classes(session) == {
             (
                 "feat-1",
@@ -1442,7 +1448,76 @@ def test_compound_classes_are_stored_for_exactly_the_referenced_formula_candidat
                 None,
                 0.5,
             ),
+            (
+                "feat-1",
+                "formula-lonely",
+                "NPC",
+                "npc_pathway",
+                None,
+                "Terpenoids",
+                "Pathway",
+                0,
+                8,
+                0.4,
+            ),
         }
+
+
+def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
+    """Probability 0.5 or more; lineage and alternatives are not stored again."""
+    input_file = _write_input_file(tmp_path)
+
+    def classy_fire(name: str, class_id: int, probability: float) -> CompoundClass:
+        return _class(
+            CompoundClassType.CLASSYFIRE,
+            name,
+            level="Class",
+            level_index=2,
+            class_id=class_id,
+            probability=probability,
+        )
+
+    kingdom = classy_fire("Organic compounds", 1, 0.3)
+    alternative = classy_fire("Indoles", 2, 0.8)
+    fake = _fake_for(input_file)
+    fake.canned_compound_classes = {
+        input_file: {
+            ("feat-1", "formula-1"): CompoundClasses(
+                classy_fire_lineage=[kingdom], classy_fire_alternatives=[alternative]
+            )
+        }
+    }
+    fake.canned_classy_fire_predictions = {
+        input_file: {
+            ("feat-1", "formula-1"): [
+                kingdom,
+                alternative,
+                classy_fire("Just below", 3, 0.4999),
+                classy_fire("At the threshold", 4, 0.5),
+                classy_fire("Above", 5, 0.7),
+            ]
+        }
+    }
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.execute(
+            select(
+                StoredCompoundClass.slot,
+                StoredCompoundClass.name,
+                StoredCompoundClass.class_id,
+                StoredCompoundClass.probability,
+                StoredCompoundClass.lineage_position,
+            )
+        ).all()
+        assert sorted(tuple(row) for row in stored) == [
+            ("classyfire_alternative", "Indoles", 2, 0.8, None),
+            ("classyfire_lineage", "Organic compounds", 1, 0.3, 0),
+            ("classyfire_other", "Above", 5, 0.7, None),
+            ("classyfire_other", "At the threshold", 4, 0.5, None),
+        ]
 
 
 def test_a_formula_candidate_without_a_prediction_stores_no_classes(
