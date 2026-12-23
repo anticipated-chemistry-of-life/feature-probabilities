@@ -7,19 +7,21 @@ DuckDB file's tables directly from these models via the ``duckdb-engine``
 dialect.
 
 Table shape and FK-respecting insert order (species must exist before
-extracts, extracts before sirius_runs, sirius_runs before features, molecules
-before molecule_links and annotations, features/annotations before
-calibration_densities, features before compound_classes):
+extracts, extracts before sirius_runs, sirius_runs before features, features
+before formula_candidates, molecules before molecule_links,
+molecules/formula_candidates before annotations, formula_candidates before
+compound_classes, annotations before calibration_densities):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
--> ``molecule_links``/``annotations``/``compound_classes`` -> ``kde_models``
--> ``calibration_densities``
+-> ``formula_candidates``/``molecule_links`` ->
+``annotations``/``compound_classes`` -> ``kde_models`` ->
+``calibration_densities``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
-domain vocabulary (Feature, Structure candidate, Molecule, Annotation,
-Compound class, Extract, SIRIUS run, Correct density, Incorrect density)
-these tables encode.
+domain vocabulary (Feature, Formula candidate, Structure candidate, Molecule,
+Annotation, Compound class, Extract, SIRIUS run, Correct density, Incorrect
+density) these tables encode.
 
 Primary keys use an explicit :class:`sqlalchemy.Sequence` rather than
 ``autoincrement=True``/``Identity()``: duckdb-engine's Postgres-flavored DDL
@@ -223,11 +225,14 @@ class Feature(Base):
     expanded_databases: Mapped[list[str] | None] = mapped_column(sa.ARRAY(sa.String))
 
 
-#: Id sequences of `molecules`, `molecule_links`, `annotations` and
-#: `compound_classes`, exposed so ids can also be allocated in bulk
-#: (`nextval` over many rows) rather than one row at a time.
+#: Id sequences of `molecules`, `molecule_links`, `formula_candidates`,
+#: `annotations` and `compound_classes`, exposed so ids can also be allocated
+#: in bulk (`nextval` over many rows) rather than one row at a time.
 MOLECULE_ID_SEQUENCE = sa.Sequence("molecules_molecule_id_seq")
 MOLECULE_LINK_ID_SEQUENCE = sa.Sequence("molecule_links_molecule_link_id_seq")
+FORMULA_CANDIDATE_ID_SEQUENCE = sa.Sequence(
+    "formula_candidates_formula_candidate_id_seq"
+)
 ANNOTATION_ID_SEQUENCE = sa.Sequence("annotations_annotation_id_seq")
 COMPOUND_CLASS_ID_SEQUENCE = sa.Sequence("compound_classes_compound_class_id_seq")
 
@@ -304,13 +309,58 @@ class MoleculeLink(Base):
     link_id: Mapped[str | None] = mapped_column(sa.String)
 
 
+class FormulaCandidate(Base):
+    """One Formula candidate SIRIUS returns for a Feature (GLOSSARY.md).
+
+    Stored for every analysed Feature, with or without a structure candidate.
+    ``formula_id`` is SIRIUS's own id, unique within the Feature;
+    ``molecular_formula`` and ``rank`` are as SIRIUS gives them.
+    """
+
+    __tablename__ = "formula_candidates"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "feature_id", "formula_id", name="uq_formula_candidates_feature_formula"
+        ),
+        # What `annotations`' composite foreign key references.
+        sa.UniqueConstraint(
+            "formula_candidate_id",
+            "feature_id",
+            name="uq_formula_candidates_id_feature",
+        ),
+    )
+
+    formula_candidate_id: Mapped[int] = mapped_column(
+        sa.Integer, FORMULA_CANDIDATE_ID_SEQUENCE, primary_key=True
+    )
+    feature_id: Mapped[int] = mapped_column(sa.ForeignKey("features.feature_id"))
+    formula_id: Mapped[str] = mapped_column(sa.String)
+    molecular_formula: Mapped[str] = mapped_column(sa.String)
+    #: An `adduct` enum value: the Adduct as SIRIUS spells it, mapped through
+    #: `adduct.resolve_adduct`. Stored here only (ADR 0007).
+    adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
+    rank: Mapped[int] = mapped_column(sa.Integer)
+
+
 class Annotation(Base):
-    """One feature-structure-candidate pair: a candidate's score joined to its feature."""
+    """One feature-structure-candidate pair: a candidate's score joined to its feature.
+
+    Its Formula candidate, which holds the Adduct, belongs to the same
+    Feature. ``feature_id`` is what allows one row per Feature and Molecule.
+    """
 
     __tablename__ = "annotations"
     __table_args__ = (
         sa.UniqueConstraint(
             "feature_id", "molecule_id", name="uq_annotations_feature_molecule"
+        ),
+        sa.ForeignKeyConstraint(
+            ["formula_candidate_id", "feature_id"],
+            [
+                "formula_candidates.formula_candidate_id",
+                "formula_candidates.feature_id",
+            ],
+            name="fk_annotations_formula_candidate",
         ),
     )
 
@@ -329,17 +379,14 @@ class Annotation(Base):
     #: it -- `StructureCandidateOptField` has no MCES member.
     mces_dist_to_top_hit: Mapped[float | None] = mapped_column(sa.Double)
     xlogp: Mapped[float] = mapped_column(sa.Double)
-    #: An `adduct` enum value: the structure candidate's adduct as SIRIUS
-    #: spells it, mapped through `adduct.resolve_adduct`.
-    adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
-    formula_id: Mapped[str] = mapped_column(sa.String)
+    formula_candidate_id: Mapped[int] = mapped_column(sa.Integer)
 
 
 class CompoundClass(Base):
-    """One best-matching Compound class of one formula candidate of a Feature.
+    """One best-matching Compound class of one Formula candidate.
 
-    Every structure candidate whose `annotations.formula_id` equals
-    `formula_id` on the same Feature shares these classes (GLOSSARY.md).
+    Every Annotation of that Formula candidate shares these classes
+    (GLOSSARY.md).
     `slot` names the `CompoundClasses` summary field the class fills;
     `lineage_position` is its 0-based position in the ClassyFire lineage,
     least specific first, and is NULL for every other slot. `ontology`,
@@ -352,8 +399,9 @@ class CompoundClass(Base):
     compound_class_id: Mapped[int] = mapped_column(
         sa.Integer, COMPOUND_CLASS_ID_SEQUENCE, primary_key=True
     )
-    feature_id: Mapped[int] = mapped_column(sa.ForeignKey("features.feature_id"))
-    formula_id: Mapped[str] = mapped_column(sa.String)
+    formula_candidate_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("formula_candidates.formula_candidate_id")
+    )
     ontology: Mapped[str | None] = mapped_column(COMPOUND_CLASS_ONTOLOGY_TYPE)
     slot: Mapped[str] = mapped_column(COMPOUND_CLASS_SLOT_TYPE)
     lineage_position: Mapped[int | None] = mapped_column(sa.Integer)

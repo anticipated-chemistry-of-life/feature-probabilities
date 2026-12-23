@@ -24,6 +24,9 @@ from PySirius import (
     LcmsSubmissionParameters,
     StructureCandidateFormula,
 )
+from PySirius import (
+    FormulaCandidate as SiriusFormulaCandidate,
+)
 from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -37,7 +40,9 @@ from feature_probabilities.run_cache import (
 from feature_probabilities.schema import (
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
+    Annotation,
     Feature,
+    FormulaCandidate,
     Molecule,
     MoleculeLink,
     SiriusRun,
@@ -431,7 +436,11 @@ def _fake_with_candidate_adducts(input_file: Path, *adducts: str) -> FakeSirius:
             input_file: [
                 FeatureStructureCandidate(
                     feature=feature,
-                    candidate=_candidate(f"ADDUCTKEY{index:05d}", adduct=adduct),
+                    candidate=_candidate(
+                        f"ADDUCTKEY{index:05d}",
+                        adduct=adduct,
+                        formula_id=f"formula-{index}",
+                    ),
                 )
                 for index, adduct in enumerate(adducts)
             ]
@@ -449,10 +458,19 @@ def test_sirius_candidate_adduct_spellings_are_stored_as_adduct_enum_values(
     )
     engine = create_database(":memory:")
     with Session(engine) as session:
-        result = get_or_create_run(session, fake, _request(tmp_path, input_file))
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
         session.commit()
 
-        assert [annotation.adduct for annotation in result.annotations] == [
+        adducts = session.scalars(
+            select(FormulaCandidate.adduct)
+            .join(
+                Annotation,
+                Annotation.formula_candidate_id
+                == FormulaCandidate.formula_candidate_id,
+            )
+            .order_by(Annotation.annotation_id)
+        ).all()
+        assert adducts == [
             "[M+FA]-",
             "[M+H]+",
             "[M+NH4]+",
@@ -924,6 +942,128 @@ def test_molecules_and_links_are_dropped_with_the_callers_transaction(
         assert session.scalars(select(MoleculeLink)).all() == []
 
 
+def _sirius_formula_candidate(
+    formula_id: str, molecular_formula: str, *, adduct: str = "[M + H]+", rank: int
+) -> SiriusFormulaCandidate:
+    return SiriusFormulaCandidate(
+        formula_id=formula_id,
+        molecular_formula=molecular_formula,
+        adduct=adduct,
+        rank=rank,
+    )
+
+
+def test_every_formula_candidate_is_stored_once_and_each_annotation_points_to_its_own(
+    tmp_path: Path,
+) -> None:
+    """With or without a structure candidate, shared or not, on the right Feature.
+
+    Both Features use the same SIRIUS formula id, which is unique only within
+    a Feature.
+    """
+    input_file = _write_input_file(tmp_path)
+    first = _feature("feat-1", ion_mass=301.1)
+    second = _feature("feat-2", ion_mass=302.2)
+    fake = FakeSirius(
+        canned_features={input_file: [first, second]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(
+                    feature=first,
+                    candidate=_candidate("FIRSTKEY000001", formula_id="formula-a"),
+                ),
+                FeatureStructureCandidate(
+                    feature=first,
+                    candidate=_candidate(
+                        "FIRSTKEY000002",
+                        rank=2,
+                        csi_score=-200.0,
+                        formula_id="formula-a",
+                    ),
+                ),
+                FeatureStructureCandidate(
+                    feature=second,
+                    candidate=_candidate("SECONDKEY00001", formula_id="formula-a"),
+                ),
+            ]
+        },
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", "formula-a"): _sirius_formula_candidate(
+                    "formula-a", "C2H6O", rank=1
+                ),
+                ("feat-1", "formula-b"): _sirius_formula_candidate(
+                    "formula-b", "C3H8", adduct="[M + Na]+", rank=2
+                ),
+                ("feat-2", "formula-a"): _sirius_formula_candidate(
+                    "formula-a", "C4H10", adduct="[M + K]+", rank=1
+                ),
+            }
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        stored = session.execute(
+            select(
+                Feature.external_feature_id,
+                FormulaCandidate.formula_id,
+                FormulaCandidate.molecular_formula,
+                FormulaCandidate.adduct,
+                FormulaCandidate.rank,
+            ).join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
+        ).all()
+        assert sorted(tuple(row) for row in stored) == [
+            ("feat-1", "formula-a", "C2H6O", "[M+H]+", 1),
+            ("feat-1", "formula-b", "C3H8", "[M+Na]+", 2),
+            ("feat-2", "formula-a", "C4H10", "[M+K]+", 1),
+        ]
+        linked = session.execute(
+            select(
+                Molecule.inchikey,
+                Feature.external_feature_id,
+                FormulaCandidate.molecular_formula,
+            )
+            .select_from(Annotation)
+            .join(Molecule, Molecule.molecule_id == Annotation.molecule_id)
+            .join(
+                FormulaCandidate,
+                FormulaCandidate.formula_candidate_id
+                == Annotation.formula_candidate_id,
+            )
+            .join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
+        ).all()
+        assert sorted(tuple(row) for row in linked) == [
+            ("FIRSTKEY000001", "feat-1", "C2H6O"),
+            ("FIRSTKEY000002", "feat-1", "C2H6O"),
+            ("SECONDKEY00001", "feat-2", "C4H10"),
+        ]
+
+
+def test_an_unknown_adduct_on_a_formula_candidate_without_a_structure_stores_nothing(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    fake = _fake_for(input_file)
+    fake.canned_formula_candidates = {
+        input_file: {
+            ("feat-1", "formula-lonely"): _sirius_formula_candidate(
+                "formula-lonely", "C3H8", adduct="[M + Li]+", rank=2
+            )
+        }
+    }
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        with pytest.raises(UnknownAdductError, match=re.escape("'[M + Li]+'")):
+            get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        for model in (SiriusRun, Feature, FormulaCandidate, Annotation, Molecule):
+            assert session.scalars(select(model)).all() == []
+
+
 def _class(
     ontology: CompoundClassType,
     name: str,
@@ -949,7 +1089,7 @@ def _stored_classes(session: Session) -> set[tuple[object, ...]]:
     rows = session.execute(
         select(
             Feature.external_feature_id,
-            StoredCompoundClass.formula_id,
+            FormulaCandidate.formula_id,
             StoredCompoundClass.ontology,
             StoredCompoundClass.slot,
             StoredCompoundClass.lineage_position,
@@ -958,7 +1098,13 @@ def _stored_classes(session: Session) -> set[tuple[object, ...]]:
             StoredCompoundClass.level_index,
             StoredCompoundClass.class_id,
             StoredCompoundClass.probability,
-        ).join(Feature, Feature.feature_id == StoredCompoundClass.feature_id)
+        )
+        .join(
+            FormulaCandidate,
+            FormulaCandidate.formula_candidate_id
+            == StoredCompoundClass.formula_candidate_id,
+        )
+        .join(Feature, Feature.feature_id == FormulaCandidate.feature_id)
     )
     return {tuple(row) for row in rows}
 

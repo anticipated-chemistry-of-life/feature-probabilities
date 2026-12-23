@@ -29,6 +29,7 @@ from feature_probabilities.schema import (
     Annotation,
     CalibrationDensities,
     Feature,
+    FormulaCandidate,
     KdeModel,
     Molecule,
     SiriusRun,
@@ -90,6 +91,15 @@ def _insert_annotation(
     molecule = Molecule(inchikey=inchikey, smiles="CCO", molecular_formula="C2H6O")
     session.add_all([feature, molecule])
     session.flush()
+    formula_candidate = FormulaCandidate(
+        feature_id=feature.feature_id,
+        formula_id="formula-1",
+        molecular_formula="C2H6O",
+        adduct="[M+H]+",
+        rank=1,
+    )
+    session.add(formula_candidate)
+    session.flush()
 
     annotation = Annotation(
         feature_id=feature.feature_id,
@@ -99,8 +109,7 @@ def _insert_annotation(
         tanimoto_similarity=0.8,
         mces_dist_to_top_hit=0.0,
         xlogp=1.2,
-        adduct="[M+H]+",
-        formula_id=f"formula-{run_suffix}",
+        formula_candidate_id=formula_candidate.formula_candidate_id,
     )
     session.add(annotation)
     session.flush()

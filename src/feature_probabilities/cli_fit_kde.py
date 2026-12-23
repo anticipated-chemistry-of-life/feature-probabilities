@@ -55,6 +55,7 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Feature,
+    FormulaCandidate,
     KdeModel,
     Molecule,
     OutdatedDatabaseError,
@@ -100,10 +101,14 @@ def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
     Ionization mode, which selects the KDE it is fitted into.
     """
     stmt = (
-        select(Feature, Annotation, Molecule, SiriusRun)
+        select(Feature, Annotation, Molecule, SiriusRun, FormulaCandidate.adduct)
         .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
         .join(Annotation, Annotation.feature_id == Feature.feature_id)
         .join(Molecule, Annotation.molecule_id == Molecule.molecule_id)
+        .join(
+            FormulaCandidate,
+            Annotation.formula_candidate_id == FormulaCandidate.formula_candidate_id,
+        )
         .where(Feature.true_inchikey.is_not(None))
         .where(SiriusRun.source_kind == SOURCE_KIND_GROUND_TRUTH_MSNLIB)
     )
@@ -112,12 +117,14 @@ def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
             feature_id=feature.feature_id,
             candidate_inchikey=molecule.inchikey,
             true_inchikey=feature.true_inchikey,
-            adduct=annotation.adduct,
+            adduct=adduct,
             ionization_mode=sirius_run.ionization_mode,
             ion_mass=feature.ion_mass,
             csi_score=annotation.csi_score,
         )
-        for feature, annotation, molecule, sirius_run in session.execute(stmt).all()
+        for feature, annotation, molecule, sirius_run, adduct in session.execute(
+            stmt
+        ).all()
     ]
 
 

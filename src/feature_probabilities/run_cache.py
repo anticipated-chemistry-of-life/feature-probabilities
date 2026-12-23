@@ -15,9 +15,10 @@ actual rerun-avoidance behavior both `generate-groundtruth` and
 - On a miss, call the wrapper to import, restrict the analysis job to the
   imported features passing the request's `annotated_qualities` filter (if
   any), and run it, then persist a new `sirius_runs` row plus those
-  `features`, the annotations of each one's `top_k` best-ranked structure
-  candidates (CONTEXT.md's Top-k), (deduplicated globally by `inchikey`)
-  `molecules` rows with each new one's `molecule_links`, and the
+  `features`, every one of their `formula_candidates`, the annotations of each
+  one's `top_k` best-ranked structure candidates (CONTEXT.md's Top-k),
+  (deduplicated globally by `inchikey`) `molecules` rows with each new one's
+  `molecule_links`, and the
   best-matching `compound_classes` of exactly the formula candidates those
   annotations reference. The quality filter,
   `top_k` and `SAVED_DATA_VERSION` are all part of
@@ -42,10 +43,11 @@ Callers control the transaction: this module `flush`es (so newly-inserted
 rows get their autoincrement ids) but never `commit`s, matching
 `metadata.py`'s convention.
 
-A run's `molecules`, `molecule_links` and `annotations` are written in bulk
-(issue #27): one set-based lookup of the run's already-stored molecules, then
-Arrow-backed `INSERT`s with ids drawn from the tables' own sequences, all on
-the session's DuckDB connection and so inside the caller's transaction. A
+A run's `formula_candidates`, `molecules`, `molecule_links`, `annotations` and
+`compound_classes` are written in bulk (issue #27): one set-based lookup of the
+run's already-stored molecules, then Arrow-backed `INSERT`s with ids drawn from
+the tables' own sequences, all on the session's DuckDB connection and so inside
+the caller's transaction. A
 per-candidate lookup cannot be used: DuckDB's unique index on `inchikey`
 only covers committed rows, so each lookup also scans every molecule
 inserted earlier in the same transaction, which made persisting one chunk
@@ -73,6 +75,7 @@ from feature_probabilities.checksums import (
 from feature_probabilities.schema import (
     ANNOTATION_ID_SEQUENCE,
     COMPOUND_CLASS_ID_SEQUENCE,
+    FORMULA_CANDIDATE_ID_SEQUENCE,
     MOLECULE_ID_SEQUENCE,
     MOLECULE_LINK_ID_SEQUENCE,
     SLOT_CLASSYFIRE_ALTERNATIVE,
@@ -83,6 +86,7 @@ from feature_probabilities.schema import (
     Annotation,
     CompoundClass,
     Feature,
+    FormulaCandidate,
     Molecule,
     MoleculeLink,
     SiriusRun,
@@ -99,6 +103,7 @@ if TYPE_CHECKING:
         LcmsSubmissionParameters,
         StructureCandidateFormula,
     )
+    from PySirius import FormulaCandidate as SiriusFormulaCandidate
     from sqlalchemy import Sequence as IdSequence
     from sqlalchemy.orm import Session
 
@@ -296,17 +301,54 @@ def _annotations_of(session: Session, features: list[Feature]) -> list[Annotatio
     )
 
 
+def _persist_formula_candidates(
+    session: Session,
+    formula_candidates: dict[FormulaCandidateKey, SiriusFormulaCandidate],
+    adducts: list[str],
+    feature_by_aligned_id: dict[str | None, Feature],
+) -> dict[FormulaCandidateKey, int]:
+    """Bulk-insert `formula_candidates`, returning each one's `formula_candidate_id`.
+
+    `adducts` holds each one's `adduct` enum value, in the same order.
+    """
+    ids = _next_ids(session, FORMULA_CANDIDATE_ID_SEQUENCE, len(formula_candidates))
+    candidates = formula_candidates.values()
+    _insert_arrow(
+        _duckdb_connection(session),
+        FormulaCandidate,
+        pa.table(
+            {
+                "formula_candidate_id": pa.array(ids, pa.int32()),
+                "feature_id": pa.array(
+                    [
+                        feature_by_aligned_id[aligned_feature_id].feature_id
+                        for aligned_feature_id, _ in formula_candidates
+                    ],
+                    pa.int32(),
+                ),
+                "formula_id": pa.array(
+                    [formula_id for _, formula_id in formula_candidates], pa.string()
+                ),
+                "molecular_formula": pa.array(
+                    [c.molecular_formula for c in candidates], pa.string()
+                ),
+                "adduct": pa.array(adducts, pa.string()),
+                "rank": pa.array([c.rank for c in candidates], pa.int32()),
+            }
+        ),
+    )
+    return dict(zip(formula_candidates, ids, strict=True))
+
+
 def _persist_candidates(
     session: Session,
     candidate_rows: list[FeatureStructureCandidate],
-    candidate_adducts: list[str],
     feature_by_aligned_id: dict[str | None, Feature],
+    formula_candidate_ids: dict[FormulaCandidateKey, int],
 ) -> None:
     """Bulk-insert `candidate_rows` as `annotations`, adding any `molecules` not yet stored.
 
     Each added molecule gets its `molecule_links` too.
-
-    `candidate_adducts` holds each row's `adduct` enum value, in row order.
 
     Ids are allocated in candidate order -- a molecule's at its first
     occurrence -- exactly as the ORM's row-by-row inserts assigned them.
@@ -361,12 +403,12 @@ def _persist_candidates(
         _annotation_rows(
             _next_ids(session, ANNOTATION_ID_SEQUENCE, len(candidate_rows)),
             candidate_rows,
-            candidate_adducts,
             feature_id_by_aligned_id={
                 aligned_id: feature.feature_id
                 for aligned_id, feature in feature_by_aligned_id.items()
             },
             molecule_id_by_inchikey=molecule_id_by_inchikey,
+            formula_candidate_ids=formula_candidate_ids,
         ),
     )
 
@@ -419,10 +461,10 @@ def _molecule_link_rows(
 def _annotation_rows(
     annotation_ids: list[int],
     candidate_rows: list[FeatureStructureCandidate],
-    candidate_adducts: list[str],
     *,
     feature_id_by_aligned_id: dict[str | None, int],
     molecule_id_by_inchikey: dict[str | None, int],
+    formula_candidate_ids: dict[FormulaCandidateKey, int],
 ) -> pa.Table:
     """One `annotations` row per feature-structure-candidate pair, in candidate order."""
     candidates = [row.candidate for row in candidate_rows]
@@ -448,8 +490,13 @@ def _annotation_rows(
                 [c.mces_dist_to_top_hit for c in candidates], pa.float64()
             ),
             "xlogp": pa.array([c.xlog_p for c in candidates], pa.float64()),
-            "adduct": pa.array(candidate_adducts, pa.string()),
-            "formula_id": pa.array([c.formula_id for c in candidates], pa.string()),
+            "formula_candidate_id": pa.array(
+                [
+                    formula_candidate_ids[_formula_candidate_key(row)]
+                    for row in candidate_rows
+                ],
+                pa.int32(),
+            ),
         }
     )
 
@@ -493,8 +540,7 @@ def _slotted_classes(
 class _StoredCompoundClass(NamedTuple):
     """One `compound_classes` row before its id is allocated."""
 
-    feature_id: int
-    formula_id: str
+    formula_candidate_id: int
     slot: str
     lineage_position: int | None
     sirius_class: SiriusCompoundClass
@@ -503,20 +549,14 @@ class _StoredCompoundClass(NamedTuple):
 def _persist_compound_classes(
     session: Session,
     classes_by_formula_candidate: dict[FormulaCandidateKey, CompoundClasses],
-    feature_by_aligned_id: dict[str | None, Feature],
+    formula_candidate_ids: dict[FormulaCandidateKey, int],
 ) -> None:
     """Bulk-insert one `compound_classes` row per formula candidate and class."""
     stored = [
         _StoredCompoundClass(
-            feature_by_aligned_id[aligned_feature_id].feature_id,
-            formula_id,
-            slot,
-            lineage_position,
-            sirius_class,
+            formula_candidate_ids[key], slot, lineage_position, sirius_class
         )
-        for (aligned_feature_id, formula_id), classes in (
-            classes_by_formula_candidate.items()
-        )
+        for key, classes in classes_by_formula_candidate.items()
         for slot, lineage_position, sirius_class in _slotted_classes(classes)
     ]
     _insert_arrow(
@@ -536,8 +576,9 @@ def _compound_class_rows(
     return pa.table(
         {
             "compound_class_id": pa.array(compound_class_ids, pa.int32()),
-            "feature_id": pa.array([row.feature_id for row in stored], pa.int32()),
-            "formula_id": pa.array([row.formula_id for row in stored], pa.string()),
+            "formula_candidate_id": pa.array(
+                [row.formula_candidate_id for row in stored], pa.int32()
+            ),
             "ontology": pa.array(
                 [None if c.type is None else c.type.value for c in classes],
                 pa.string(),
@@ -600,7 +641,9 @@ def _next_ids(session: Session, sequence: IdSequence, count: int) -> list[int]:
 
 def _insert_arrow(
     connection: _DuckDBConnection,
-    model: type[Molecule | MoleculeLink | Annotation | CompoundClass],
+    model: type[
+        FormulaCandidate | Molecule | MoleculeLink | Annotation | CompoundClass
+    ],
     rows: pa.Table,
 ) -> None:
     """Append `rows` to `model`'s table, matching columns by name."""
@@ -653,6 +696,7 @@ def _run_and_persist(
                 analysed[aligned_feature.aligned_feature_id]
                 for aligned_feature in aligned_features
             ]
+        formula_candidates = sirius.get_formula_candidates(aligned_features)
         candidate_rows = sirius.get_structure_candidates(
             aligned_features, top_k=request.top_k
         )
@@ -670,7 +714,9 @@ def _run_and_persist(
         sirius.close_project()
 
     # Before anything is written, so an unknown spelling stores nothing.
-    candidate_adducts = [resolve_adduct(row.candidate.adduct) for row in candidate_rows]
+    formula_adducts = [
+        resolve_adduct(candidate.adduct) for candidate in formula_candidates.values()
+    ]
     detected_adducts = [
         [resolve_adduct(spelling) for spelling in aligned_feature.detected_adducts]
         for aligned_feature in aligned_features
@@ -722,11 +768,14 @@ def _run_and_persist(
         feature_by_aligned_id[aligned_feature.aligned_feature_id] = feature
     session.flush()
 
+    formula_candidate_ids = _persist_formula_candidates(
+        session, formula_candidates, formula_adducts, feature_by_aligned_id
+    )
     _persist_candidates(
-        session, candidate_rows, candidate_adducts, feature_by_aligned_id
+        session, candidate_rows, feature_by_aligned_id, formula_candidate_ids
     )
     _persist_compound_classes(
-        session, classes_by_formula_candidate, feature_by_aligned_id
+        session, classes_by_formula_candidate, formula_candidate_ids
     )
     features = list(feature_by_aligned_id.values())
 
@@ -753,7 +802,7 @@ def get_or_create_run(
     `features`/`annotations` without calling `sirius.import_spectra`/`run`
     at all. Otherwise runs SIRIUS via `sirius` and persists a new,
     coexisting `sirius_runs` row plus its `features` (only those passing
-    `request.annotated_qualities`, if set), `annotations`,
+    `request.annotated_qualities`, if set), `formula_candidates`, `annotations`,
     (deduplicated globally by `inchikey`) `molecules` rows with each new one's
     `molecule_links`, and the best-matching `compound_classes` of the formula
     candidates those `annotations` reference.

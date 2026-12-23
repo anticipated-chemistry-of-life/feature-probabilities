@@ -32,6 +32,7 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Feature,
+    FormulaCandidate,
     Molecule,
     SiriusRun,
     create_database,
@@ -89,6 +90,15 @@ def _seed_ground_truth(session: Session) -> None:
             )
             session.add(feature)
             session.flush()
+            formula_candidate = FormulaCandidate(
+                feature_id=feature.feature_id,
+                formula_id="formula-1",
+                molecular_formula="C2H6O",
+                adduct=adduct,
+                rank=1,
+            )
+            session.add(formula_candidate)
+            session.flush()
             candidates = [(f"{mode[0].upper()}X{j}{i:011d}", 0.2) for j in range(2)]
             if i >= 3:
                 candidates.append((true_inchikey, 0.8))
@@ -107,8 +117,7 @@ def _seed_ground_truth(session: Session) -> None:
                         tanimoto_similarity=1.0,
                         mces_dist_to_top_hit=0.0,
                         xlogp=1.0,
-                        adduct=adduct,
-                        formula_id="formula-1",
+                        formula_candidate_id=formula_candidate.formula_candidate_id,
                     )
                 )
     session.commit()
