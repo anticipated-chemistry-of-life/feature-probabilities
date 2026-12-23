@@ -322,6 +322,20 @@ class _FormulaEvidence(NamedTuple):
     lipid_class: str | None
 
 
+def _theoretical_ion_mass(candidate: SiriusFormulaCandidate) -> float | None:
+    """The monoisotopic ion mass of `candidate`, when SIRIUS gives one.
+
+    From its annotated spectrum, which only a Feature with MS2 has, else from
+    the first peak of its simulated isotope pattern.
+    """
+    spectrum = candidate.annotated_spectrum
+    if spectrum and spectrum.spectrum_annotation:
+        return _value(spectrum.spectrum_annotation.exact_mass)
+    annotation = candidate.isotope_pattern_annotation
+    pattern = annotation.simulated_pattern if annotation else None
+    return _value(pattern.peaks[0].mz) if pattern and pattern.peaks else None
+
+
 def _formula_evidence(
     candidate: SiriusFormulaCandidate, ion_mass: float | None
 ) -> _FormulaEvidence:
@@ -342,9 +356,7 @@ def _formula_evidence(
     if fragments and fragments[0].intensity:
         precursor_error = _value(fragments[0].mass_deviation_ppm)
     else:
-        spectrum = candidate.annotated_spectrum
-        annotation = spectrum.spectrum_annotation if spectrum else None
-        exact_mass = _value(annotation.exact_mass) if annotation else None
+        exact_mass = _theoretical_ion_mass(candidate)
         precursor_error = (
             (ion_mass - exact_mass) / exact_mass * 1e6
             if ion_mass is not None and exact_mass
