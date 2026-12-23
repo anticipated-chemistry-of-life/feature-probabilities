@@ -802,13 +802,20 @@ def _run_and_persist(
         # the filter, there is nothing to run.
         if aligned_features:
             sirius.run(job_submission)
-            # Read again: a Feature has its `top_annotations` only now.
-            analysed = {
-                aligned_feature.aligned_feature_id: aligned_feature
+            # A Feature has its `top_annotations` only now. Everything else is
+            # kept as read before the job.
+            top_annotations = {
+                aligned_feature.aligned_feature_id: aligned_feature.top_annotations
                 for aligned_feature in sirius.get_features()
             }
             aligned_features = [
-                analysed[aligned_feature.aligned_feature_id]
+                aligned_feature.model_copy(
+                    update={
+                        "top_annotations": top_annotations[
+                            aligned_feature.aligned_feature_id
+                        ]
+                    }
+                )
                 for aligned_feature in aligned_features
             ]
         formula_candidates = sirius.get_formula_candidates(aligned_features)
