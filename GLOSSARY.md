@@ -54,6 +54,18 @@ _Avoid_: exact match, true positive (without qualifying "skeleton-level")
 A ground truth Feature's structure candidate that is not its correct assignment: its InChIKey first block differs from the known true structure's. Includes every structure candidate of a ground truth Feature whose true structure ranks below Top-k.
 _Avoid_: decoy, false positive, wrong hit
 
+**Formula candidate**:
+A molecular formula, together with an **Adduct**, that SIRIUS proposes for a **Feature**, ranked by its SIRIUS score. Each **Structure candidate** belongs to exactly one formula candidate; a formula candidate may have none.
+_Avoid_: formula (unqualified), formula result
+
+**Confidence score**:
+SIRIUS's own estimate, one per **Feature**, that its top-ranked **Structure candidate** is correct (exact) or is correct or very similar to the correct structure (approximate). Distinct from the **Likelihood ratio**, which **Calibration** gives every candidate.
+_Avoid_: confidence (unqualified), probability
+
+**Expansive search**:
+SIRIUS's widening of a **Feature**'s structure search from the configured databases to PubChem when PubChem gives a more confident top hit.
+_Avoid_: PubChem fallback
+
 **Compound class**:
 A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Only the best-matching classes are kept: the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives.
 _Avoid_: CANOPUS class, chemical class, classification
