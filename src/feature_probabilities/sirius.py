@@ -25,14 +25,15 @@ research findings for why `get_structure_candidates` needs a manual join
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from dotenv import load_dotenv
 from PySirius import (
@@ -41,6 +42,7 @@ from PySirius import (
     AlignedFeatureOptField,
     CompoundClasses,
     FormulaCandidate,
+    FormulaCandidateOptField,
     JobProgress,
     JobState,
     JobSubmission,
@@ -52,7 +54,7 @@ from PySirius import (
     StructureCandidateOptField,
     UseHeuristic,
 )
-from PySirius.exceptions import NotFoundException
+from PySirius.exceptions import ApiException
 
 if TYPE_CHECKING:
     from feature_probabilities.config import TOMLTable
@@ -129,6 +131,19 @@ class FeatureStructureCandidate:
 #: A formula candidate of a Feature: `(aligned_feature_id, formula_id)`, as
 #: SIRIUS identifies it.
 FormulaCandidateKey = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class CanopusClasses:
+    """What CANOPUS predicted for one Formula candidate.
+
+    `classy_fire` is SIRIUS's full ClassyFire prediction, every class however
+    unlikely, as the entries of its JSON response: thousands per Formula
+    candidate, so a caller builds `CompoundClass`es only from those it keeps.
+    """
+
+    best_matching: CompoundClasses
+    classy_fire: Sequence[Mapping[str, Any]]
 
 
 @runtime_checkable
@@ -231,14 +246,14 @@ class SiriusInterface(Protocol):
         ...
 
     def get_compound_classes(
-        self, formula_candidates: Sequence[FormulaCandidateKey]
-    ) -> dict[FormulaCandidateKey, CompoundClasses]:
-        """The best-matching Compound classes of each of `formula_candidates` in the current project.
+        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+    ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
+        """CANOPUS's predictions for `formula_candidates` in the current project.
 
-        Per formula candidate: CANOPUS's NPC pathway, superclass and class,
-        its most likely ClassyFire lineage, and ClassyFire alternatives
-        (GLOSSARY.md's Compound class). A formula candidate CANOPUS made no
-        prediction for is absent from the result.
+        Takes them as `get_formula_candidates` returns them. A formula
+        candidate CANOPUS made no prediction for is left out of the result.
+        Predictions are read one at a time as the result is iterated, which
+        must happen before the project is closed.
         """
         ...
 
@@ -494,6 +509,7 @@ class Sirius:
                     feature.aligned_feature_id,
                     page=page_number,
                     size=_FORMULA_CANDIDATES_PAGE_SIZE,
+                    opt_fields=[FormulaCandidateOptField.COMPOUNDCLASSES],
                 )
                 for candidate in page.content or []:
                     candidates[(feature.aligned_feature_id, candidate.formula_id)] = (
@@ -527,23 +543,33 @@ class Sirius:
         return rows
 
     def get_compound_classes(
-        self, formula_candidates: Sequence[FormulaCandidateKey]
-    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+    ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         project_id = self._require_project_id()
         features_api = self._api.features()
-        classes: dict[FormulaCandidateKey, CompoundClasses] = {}
-        for aligned_feature_id, formula_id in formula_candidates:
-            try:
-                classes[(aligned_feature_id, formula_id)] = (
-                    features_api.get_best_matching_compound_classes(
-                        project_id, aligned_feature_id, formula_id
-                    )
+
+        def predictions() -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
+            for key, candidate in formula_candidates.items():
+                # `get_formula_candidates` reads the best-matching classes in
+                # bulk; they are absent without a CANOPUS prediction.
+                if candidate.compound_classes is None:
+                    continue
+                # The raw response: validating the thousands of classes of a
+                # full prediction into models makes this slow read slower.
+                response = features_api.get_canopus_prediction_without_preload_content(
+                    project_id, *key
                 )
-            except NotFoundException:
-                # SIRIUS answers 404 for a formula candidate without a
-                # CANOPUS prediction.
-                continue
-        return classes
+                if response.status != 200:
+                    raise ApiException(status=response.status, reason=response.reason)
+                yield (
+                    key,
+                    CanopusClasses(
+                        best_matching=candidate.compound_classes,
+                        classy_fire=json.loads(response.data)["classyFireClasses"],
+                    ),
+                )
+
+        return predictions()
 
     def close_project(self) -> None:
         if self._project_info is None:

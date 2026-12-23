@@ -243,18 +243,21 @@ COMPOUND_CLASS_ONTOLOGY_TYPE = sa.Enum(
 )
 
 #: Which slot of SIRIUS's best-matching `CompoundClasses` summary a stored
-#: compound class fills.
+#: compound class fills, or `classyfire_other` for a class outside it.
 SLOT_NPC_PATHWAY = "npc_pathway"
 SLOT_NPC_SUPERCLASS = "npc_superclass"
 SLOT_NPC_CLASS = "npc_class"
 SLOT_CLASSYFIRE_LINEAGE = "classyfire_lineage"
 SLOT_CLASSYFIRE_ALTERNATIVE = "classyfire_alternative"
+#: A likely ClassyFire class that is neither lineage nor alternative.
+SLOT_CLASSYFIRE_OTHER = "classyfire_other"
 COMPOUND_CLASS_SLOT_TYPE = sa.Enum(
     SLOT_NPC_PATHWAY,
     SLOT_NPC_SUPERCLASS,
     SLOT_NPC_CLASS,
     SLOT_CLASSYFIRE_LINEAGE,
     SLOT_CLASSYFIRE_ALTERNATIVE,
+    SLOT_CLASSYFIRE_OTHER,
     name="compound_class_slot",
 )
 
@@ -383,11 +386,12 @@ class Annotation(Base):
 
 
 class CompoundClass(Base):
-    """One best-matching Compound class of one Formula candidate.
+    """One Compound class of one Formula candidate.
 
     Every Annotation of that Formula candidate shares these classes
     (GLOSSARY.md).
-    `slot` names the `CompoundClasses` summary field the class fills;
+    `slot` names the `CompoundClasses` summary field the class fills, or is
+    `classyfire_other` for a likely ClassyFire class outside that summary;
     `lineage_position` is its 0-based position in the ClassyFire lineage,
     least specific first, and is NULL for every other slot. `ontology`,
     `level`, `level_index`, `class_id` and `probability` are SIRIUS's
