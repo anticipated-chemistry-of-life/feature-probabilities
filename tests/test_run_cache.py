@@ -16,8 +16,10 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    ConfidenceMode,
     DataQuality,
     DBLink,
+    FeatureAnnotations,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -1299,3 +1301,104 @@ def test_a_formula_candidate_without_a_prediction_stores_no_classes(
 
         assert len(result.annotations) == 1
         assert _stored_classes(session) == set()
+
+
+def _annotated_feature(
+    feature_id: str,
+    *,
+    top_annotations: FeatureAnnotations | None,
+    qualities: dict[str, DataQuality | None] | None = None,
+) -> AlignedFeature:
+    feature = _feature(feature_id, ion_mass=301.1234)
+    feature.top_annotations = top_annotations
+    feature.qualities = qualities
+    return feature
+
+
+def _stored_features(
+    tmp_path: Path,
+    *features: AlignedFeature,
+    source_kind: str = SOURCE_KIND_FIELD_MZML,
+) -> dict[str, Feature]:
+    """The `features` rows a run over canned `features` stores, by external id."""
+    input_file = _write_input_file(tmp_path)
+    fake = FakeSirius(canned_features={input_file: list(features)})
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(
+            session, fake, _request(tmp_path, input_file, source_kind=source_kind)
+        )
+        session.commit()
+    with Session(engine) as session:
+        return {
+            feature.external_feature_id: feature
+            for feature in session.scalars(select(Feature))
+        }
+
+
+def test_confidence_scores_qualities_and_expansive_search_are_stored_on_features(
+    tmp_path: Path,
+) -> None:
+    feature = _annotated_feature(
+        "feat-1",
+        top_annotations=FeatureAnnotations(
+            confidence_exact_match=0.25,
+            confidence_approx_match=0.75,
+            expansive_search_state=ConfidenceMode.APPROXIMATE,
+            expanded_databases=["PUBCHEM"],
+        ),
+        qualities={
+            "PEAK_QUALITY": DataQuality.GOOD,
+            "ISOTOPE_QUALITY": DataQuality.BAD,
+            "MS2_QUALITY": DataQuality.DECENT,
+            "ADDUCT_QUALITY": DataQuality.LOWEST,
+        },
+    )
+
+    stored = _stored_features(tmp_path, feature)["feat-1"]
+
+    assert stored.confidence_score_exact == 0.25
+    assert stored.confidence_score_approximate == 0.75
+    assert stored.peak_quality == "GOOD"
+    assert stored.isotope_quality == "BAD"
+    assert stored.ms2_quality == "DECENT"
+    assert stored.adduct_quality == "LOWEST"
+    assert stored.expansive_search_state == "APPROXIMATE"
+    assert stored.expanded_databases == ["PUBCHEM"]
+
+
+def test_an_infinitely_low_and_a_missing_confidence_score_stay_distinct(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_features(
+        tmp_path,
+        _annotated_feature(
+            "infinite",
+            top_annotations=FeatureAnnotations(
+                confidence_exact_match=float("-inf"),
+                confidence_approx_match=float("-inf"),
+            ),
+        ),
+        _annotated_feature("unscored", top_annotations=FeatureAnnotations()),
+        _annotated_feature("unannotated", top_annotations=None),
+    )
+
+    assert stored["infinite"].confidence_score_exact == float("-inf")
+    assert stored["infinite"].confidence_score_approximate == float("-inf")
+    for external_id in ("unscored", "unannotated"):
+        assert stored[external_id].confidence_score_exact is None
+        assert stored[external_id].confidence_score_approximate is None
+
+
+def test_a_ground_truth_feature_without_qualities_is_stored(tmp_path: Path) -> None:
+    feature = _annotated_feature("spectrum-1", top_annotations=None)
+
+    stored = _stored_features(
+        tmp_path, feature, source_kind=SOURCE_KIND_GROUND_TRUTH_MSNLIB
+    )["spectrum-1"]
+
+    assert stored.peak_quality is None
+    assert stored.isotope_quality is None
+    assert stored.ms2_quality is None
+    assert stored.adduct_quality is None
+    assert stored.expanded_databases is None

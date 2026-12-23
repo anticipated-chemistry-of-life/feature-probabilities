@@ -34,6 +34,10 @@ candidates, ranked in order of appearance. `canned_formula_candidates`
 `(aligned_feature_id, formula_id)`, adds formula candidates without a
 structure candidate and replaces implied ones.
 
+As with the real wrapper, a feature carries its `top_annotations` only once
+`run` has succeeded on the current file: `get_features` leaves them off
+before that.
+
 `get_compound_classes` results are keyed the same way
 (`canned_compound_classes`, falling back to `default_compound_classes`),
 each a mapping from `(aligned_feature_id, formula_id)` to that formula
@@ -66,7 +70,10 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    ConfidenceMode,
+    DataQuality,
     DBLink,
+    FeatureAnnotations,
     FormulaCandidate,
     JobSubmission,
     LcmsSubmissionParameters,
@@ -90,6 +97,18 @@ _DEFAULT_FEATURE = AlignedFeature(
     ion_mass=301.1234,
     charge=1,
     detected_adducts=["[M+H]+"],
+    qualities={
+        "PEAK_QUALITY": DataQuality.GOOD,
+        "ISOTOPE_QUALITY": DataQuality.GOOD,
+        "MS2_QUALITY": DataQuality.GOOD,
+        "ADDUCT_QUALITY": DataQuality.GOOD,
+    },
+    top_annotations=FeatureAnnotations(
+        confidence_exact_match=0.8,
+        confidence_approx_match=0.9,
+        expansive_search_state=ConfidenceMode.OFF,
+        expanded_databases=[],
+    ),
 )
 
 #: A default canned result set: one feature with one structure candidate,
@@ -192,6 +211,7 @@ class FakeSirius:
 
     _current_spectra_file: Path | None = field(default=None, init=False, repr=False)
     _has_project: bool = field(default=False, init=False, repr=False)
+    _analysed: bool = field(default=False, init=False, repr=False)
 
     def get_version(self) -> str:
         self._ensure_running()
@@ -204,6 +224,7 @@ class FakeSirius:
         self.create_project_calls.append((Path(project_path), project_name))
         self._has_project = True
         self._current_spectra_file = None
+        self._analysed = False
 
     def close_project(self) -> None:
         self.close_project_calls += 1
@@ -221,6 +242,7 @@ class FakeSirius:
         self._require_project()
         spectra_path = Path(spectra_file)
         self.import_spectra_calls.append((spectra_path, params))
+        self._analysed = False
         self._current_spectra_file = spectra_path
 
     def run(self, job_submission: JobSubmission) -> None:
@@ -230,14 +252,18 @@ class FakeSirius:
             failure = self.fail_on_run.get(self._current_spectra_file.name)
             if failure is not None:
                 raise failure
+        self._analysed = True
 
     def get_features(self) -> list[AlignedFeature]:
         self._require_project()
+        features = self.default_features
         if self._current_spectra_file is not None:
-            canned = self.canned_features.get(self._current_spectra_file)
-            if canned is not None:
-                return list(canned)
-        return list(self.default_features)
+            features = self.canned_features.get(self._current_spectra_file, features)
+        if self._analysed:
+            return list(features)
+        return [
+            feature.model_copy(update={"top_annotations": None}) for feature in features
+        ]
 
     def get_formula_candidates(
         self, features: Sequence[AlignedFeature]

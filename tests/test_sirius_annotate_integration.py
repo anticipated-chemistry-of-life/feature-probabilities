@@ -187,6 +187,17 @@ def annotate_and_check(
         engine.dispose()
 
     assert features
+    for feature in features:
+        assert feature.peak_quality, feature.external_feature_id
+        assert feature.isotope_quality, feature.external_feature_id
+        assert feature.ms2_quality, feature.external_feature_id
+        assert feature.adduct_quality, feature.external_feature_id
+    scored = [f for f in features if f.confidence_score_exact is not None]
+    assert scored
+    for feature in scored:
+        assert feature.confidence_score_approximate is not None
+        assert feature.expansive_search_state is not None
+        assert feature.expanded_databases is not None
     detected = [adduct for feature in features for adduct in feature.detected_adducts]
     assert set(detected) <= set(ADDUCTS)
     assert any(molecule.name for molecule in molecules)
