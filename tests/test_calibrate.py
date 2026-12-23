@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from db_helpers import add_formula_candidate
 from scipy.stats import gaussian_kde
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -29,7 +30,6 @@ from feature_probabilities.schema import (
     Annotation,
     CalibrationDensities,
     Feature,
-    FormulaCandidate,
     KdeModel,
     Molecule,
     SiriusRun,
@@ -91,15 +91,7 @@ def _insert_annotation(
     molecule = Molecule(inchikey=inchikey, smiles="CCO", molecular_formula="C2H6O")
     session.add_all([feature, molecule])
     session.flush()
-    formula_candidate = FormulaCandidate(
-        feature_id=feature.feature_id,
-        formula_id="formula-1",
-        molecular_formula="C2H6O",
-        adduct="[M+H]+",
-        rank=1,
-    )
-    session.add(formula_candidate)
-    session.flush()
+    formula_candidate = add_formula_candidate(session, feature.feature_id)
 
     annotation = Annotation(
         feature_id=feature.feature_id,

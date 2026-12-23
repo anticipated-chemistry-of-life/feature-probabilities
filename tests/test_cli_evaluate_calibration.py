@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
+from db_helpers import add_formula_candidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.calibration_eval import (
@@ -32,7 +33,6 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Feature,
-    FormulaCandidate,
     Molecule,
     SiriusRun,
     create_database,
@@ -90,15 +90,9 @@ def _seed_ground_truth(session: Session) -> None:
             )
             session.add(feature)
             session.flush()
-            formula_candidate = FormulaCandidate(
-                feature_id=feature.feature_id,
-                formula_id="formula-1",
-                molecular_formula="C2H6O",
-                adduct=adduct,
-                rank=1,
+            formula_candidate = add_formula_candidate(
+                session, feature.feature_id, adduct=adduct
             )
-            session.add(formula_candidate)
-            session.flush()
             candidates = [(f"{mode[0].upper()}X{j}{i:011d}", 0.2) for j in range(2)]
             if i >= 3:
                 candidates.append((true_inchikey, 0.8))
@@ -314,15 +308,12 @@ def test_report_prints_the_mass_band_table_per_mode_with_n_a_for_empty_bands() -
 
 
 def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
-    tmp_path: Path, old_layout_database: Callable[[Path], bytes]
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
 ) -> None:
     db_path = tmp_path / "database.duckdb"
-    before = old_layout_database(db_path)
+    assert_refused = old_layout_database(db_path)
     config_path = _write_config(tmp_path, db_path)
 
     result = CliRunner().invoke(main, ["--config", str(config_path)])
 
-    assert result.exit_code == 1, result.output
-    assert str(db_path) in result.output
-    assert "Regenerate" in result.output
-    assert db_path.read_bytes() == before
+    assert_refused(result)

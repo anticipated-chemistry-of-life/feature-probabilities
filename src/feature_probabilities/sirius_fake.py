@@ -49,9 +49,9 @@ ClassyFire prediction of a formula candidate that has canned compound
 classes; without an entry that prediction is empty.
 
 Every call that would talk to a real SIRIUS process is recorded
-(`create_project_calls`, `import_spectra_calls`, `run_calls`,
-`compound_classes_calls`), so a test can assert a cache hit made zero such
-calls without inspecting any other internal state.
+(`create_project_calls`, `import_spectra_calls`, `run_calls`), so a test can
+assert a cache hit made zero such calls without inspecting any other internal
+state.
 
 `fail_on_run` simulates a SIRIUS analysis-job failure for one specific
 chunk/file (issue #21's batch-resilience acceptance criteria): keyed by
@@ -204,10 +204,6 @@ class FakeSirius:
     )
     #: Every `JobSubmission` passed to `run`, in order.
     run_calls: list[JobSubmission] = field(default_factory=list, init=False)
-    #: The formula candidate keys of every `get_compound_classes` call, in order.
-    compound_classes_calls: list[list[FormulaCandidateKey]] = field(
-        default_factory=list, init=False
-    )
     #: Number of `close_project` calls, so a test can assert a batch closed
     #: every project it created without inspecting any other state.
     close_project_calls: int = field(default=0, init=False)
@@ -336,7 +332,6 @@ class FakeSirius:
         self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
     ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         self._require_project()
-        self.compound_classes_calls.append(list(formula_candidates))
         classes = self.default_compound_classes
         predictions: dict[FormulaCandidateKey, list[CompoundClass]] = {}
         if self._current_spectra_file is not None:

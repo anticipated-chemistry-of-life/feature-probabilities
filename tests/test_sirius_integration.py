@@ -200,12 +200,12 @@ def test_single_negative_msnlib_spectrum_runs_through_real_sirius(
             candidate.formula_candidate_id: candidate
             for candidate in session.scalars(select(FormulaCandidate))
         }
-        detected_adducts = {
+        candidate_adducts = {
             formula_candidates[annotation.formula_candidate_id].adduct
             for annotation in annotations
         }
-        assert all(adduct.endswith("-") for adduct in detected_adducts), (
-            detected_adducts
+        assert all(adduct.endswith("-") for adduct in candidate_adducts), (
+            candidate_adducts
         )
         ranked = sorted(
             (annotation.rank, annotation.csi_score) for annotation in annotations

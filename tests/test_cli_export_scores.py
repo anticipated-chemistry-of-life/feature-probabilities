@@ -406,10 +406,10 @@ def test_rows_of_one_sample_that_disagree_are_named_as_the_thing_to_repair(
 
 
 def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
-    tmp_path: Path, old_layout_database: Callable[[Path], bytes]
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
 ) -> None:
     db_path = tmp_path / "db" / "database.duckdb"
-    before = old_layout_database(db_path)
+    assert_refused = old_layout_database(db_path)
     output = tmp_path / "scores.csv"
 
     result = CliRunner().invoke(
@@ -426,8 +426,5 @@ def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
         ],
     )
 
-    assert result.exit_code == 1, result.output
-    assert str(db_path) in result.output
-    assert "Regenerate" in result.output
-    assert db_path.read_bytes() == before
+    assert_refused(result)
     assert not output.exists()

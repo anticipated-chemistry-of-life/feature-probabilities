@@ -308,12 +308,12 @@ def _annotations_of(session: Session, features: list[Feature]) -> list[Annotatio
     )
 
 
-def _value(number: float | None) -> float | None:
+def _nan_to_none(number: float | None) -> float | None:
     """`number`, or None when SIRIUS gave no value, which it spells NaN."""
     return None if number is None or isnan(number) else number
 
 
-class _FormulaEvidence(NamedTuple):
+class _MassErrorsAndLipidClass(NamedTuple):
     """The stored values of a formula candidate that SIRIUS nests or omits."""
 
     signed_median_mass_error_ppm: float | None
@@ -324,7 +324,7 @@ class _FormulaEvidence(NamedTuple):
 
 def _formula_evidence(
     candidate: SiriusFormulaCandidate, ion_mass: float | None
-) -> _FormulaEvidence:
+) -> _MassErrorsAndLipidClass:
     """`candidate`'s mass errors (ADR 0007) and lipid class.
 
     `ion_mass` is its Feature's.
@@ -336,15 +336,15 @@ def _formula_evidence(
     absolute_errors = [
         abs(fragment.mass_deviation_ppm)
         for fragment in fragments
-        if fragment.intensity and _value(fragment.mass_deviation_ppm) is not None
+        if fragment.intensity and _nan_to_none(fragment.mass_deviation_ppm) is not None
     ]
     # The tree's root, its first fragment, is the precursor.
     if fragments and fragments[0].intensity:
-        precursor_error = _value(fragments[0].mass_deviation_ppm)
+        precursor_error = _nan_to_none(fragments[0].mass_deviation_ppm)
     else:
         spectrum = candidate.annotated_spectrum
         annotation = spectrum.spectrum_annotation if spectrum else None
-        exact_mass = _value(annotation.exact_mass) if annotation else None
+        exact_mass = _nan_to_none(annotation.exact_mass) if annotation else None
         precursor_error = (
             (ion_mass - exact_mass) / exact_mass * 1e6
             if ion_mass is not None and exact_mass
@@ -352,8 +352,8 @@ def _formula_evidence(
         )
     deviation = candidate.median_mass_deviation
     lipid = candidate.lipid_annotation
-    return _FormulaEvidence(
-        signed_median_mass_error_ppm=_value(deviation.ppm) if deviation else None,
+    return _MassErrorsAndLipidClass(
+        signed_median_mass_error_ppm=_nan_to_none(deviation.ppm) if deviation else None,
         absolute_median_mass_error_ppm=median(absolute_errors)
         if absolute_errors
         else None,
@@ -400,23 +400,23 @@ def _persist_formula_candidates(
                 "adduct": pa.array(adducts, pa.string()),
                 "rank": pa.array([c.rank for c in candidates], pa.int32()),
                 "sirius_score": pa.array(
-                    [_value(c.sirius_score) for c in candidates], pa.float64()
+                    [_nan_to_none(c.sirius_score) for c in candidates], pa.float64()
                 ),
                 "sirius_score_normalized": pa.array(
-                    [_value(c.sirius_score_normalized) for c in candidates],
+                    [_nan_to_none(c.sirius_score_normalized) for c in candidates],
                     pa.float64(),
                 ),
                 "tree_score": pa.array(
-                    [_value(c.tree_score) for c in candidates], pa.float64()
+                    [_nan_to_none(c.tree_score) for c in candidates], pa.float64()
                 ),
                 "isotope_score": pa.array(
-                    [_value(c.isotope_score) for c in candidates], pa.float64()
+                    [_nan_to_none(c.isotope_score) for c in candidates], pa.float64()
                 ),
                 "explained_peaks": pa.array(
                     [c.num_of_explained_peaks for c in candidates], pa.int32()
                 ),
                 "explained_intensity": pa.array(
-                    [_value(c.total_explained_intensity) for c in candidates],
+                    [_nan_to_none(c.total_explained_intensity) for c in candidates],
                     pa.float64(),
                 ),
                 "signed_median_mass_error_ppm": pa.array(
@@ -608,10 +608,16 @@ def _formula_candidate_key(row: FeatureStructureCandidate) -> FormulaCandidateKe
     return aligned_feature_id, formula_id
 
 
-def _slotted_classes(
-    prediction: CanopusClasses,
-) -> list[tuple[str, int | None, SiriusCompoundClass]]:
-    """`(slot, lineage_position, class)` of every class to store of `prediction`.
+class _SlottedClass(NamedTuple):
+    """A class CANOPUS predicted and the slot it is stored in."""
+
+    slot: str
+    lineage_position: int | None
+    sirius_class: SiriusCompoundClass
+
+
+def _slotted_classes(prediction: CanopusClasses) -> list[_SlottedClass]:
+    """Every class to store of `prediction`, each with its slot.
 
     The best-matching classes in slot order, then every other ClassyFire class
     of at least `_LIKELY_CLASS_PROBABILITY`.
@@ -631,18 +637,18 @@ def _slotted_classes(
         ),
     ]
     kept = [
-        (slot, position, compound_class)
+        _SlottedClass(slot, position, compound_class)
         for slot, position, compound_class in slotted
         if compound_class is not None
     ]
     # NPC and ClassyFire names are separate; only the latter can repeat here.
     named = {
-        compound_class.name
-        for _, _, compound_class in kept
-        if compound_class.type == CompoundClassType.CLASSYFIRE
+        row.sirius_class.name
+        for row in kept
+        if row.sirius_class.type == CompoundClassType.CLASSYFIRE
     }
     kept.extend(
-        (SLOT_CLASSYFIRE_OTHER, None, SiriusCompoundClass.from_dict(entry))
+        _SlottedClass(SLOT_CLASSYFIRE_OTHER, None, SiriusCompoundClass.from_dict(entry))
         for entry in prediction.classy_fire
         if entry["probability"] >= _LIKELY_CLASS_PROBABILITY
         and entry["name"] not in named
@@ -650,29 +656,16 @@ def _slotted_classes(
     return kept
 
 
-class _StoredCompoundClass(NamedTuple):
-    """One `compound_classes` row before its id is allocated."""
-
-    formula_candidate_id: int
-    slot: str
-    lineage_position: int | None
-    sirius_class: SiriusCompoundClass
-
-
 def _persist_compound_classes(
     session: Session,
-    classes_by_formula_candidate: dict[
-        FormulaCandidateKey, list[tuple[str, int | None, SiriusCompoundClass]]
-    ],
+    classes_by_formula_candidate: dict[FormulaCandidateKey, list[_SlottedClass]],
     formula_candidate_ids: dict[FormulaCandidateKey, int],
 ) -> None:
     """Bulk-insert one `compound_classes` row per formula candidate and class."""
     stored = [
-        _StoredCompoundClass(
-            formula_candidate_ids[key], slot, lineage_position, sirius_class
-        )
+        (formula_candidate_ids[key], slotted)
         for key, classes in classes_by_formula_candidate.items()
-        for slot, lineage_position, sirius_class in classes
+        for slotted in classes
     ]
     _insert_arrow(
         _duckdb_connection(session),
@@ -684,23 +677,23 @@ def _persist_compound_classes(
 
 
 def _compound_class_rows(
-    compound_class_ids: list[int], stored: list[_StoredCompoundClass]
+    compound_class_ids: list[int], stored: list[tuple[int, _SlottedClass]]
 ) -> pa.Table:
-    """`compound_classes` rows, one per element of `stored`, in order."""
-    classes = [row.sirius_class for row in stored]
+    """`compound_classes` rows, one per (formula_candidate_id, class) of `stored`."""
+    classes = [slotted.sirius_class for _, slotted in stored]
     return pa.table(
         {
             "compound_class_id": pa.array(compound_class_ids, pa.int32()),
             "formula_candidate_id": pa.array(
-                [row.formula_candidate_id for row in stored], pa.int32()
+                [formula_candidate_id for formula_candidate_id, _ in stored], pa.int32()
             ),
             "ontology": pa.array(
                 [None if c.type is None else c.type.value for c in classes],
                 pa.string(),
             ),
-            "slot": pa.array([row.slot for row in stored], pa.string()),
+            "slot": pa.array([slotted.slot for _, slotted in stored], pa.string()),
             "lineage_position": pa.array(
-                [row.lineage_position for row in stored], pa.int32()
+                [slotted.lineage_position for _, slotted in stored], pa.int32()
             ),
             "name": pa.array([c.name for c in classes], pa.string()),
             "level": pa.array([c.level for c in classes], pa.string()),

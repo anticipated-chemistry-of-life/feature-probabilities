@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import sqlalchemy as sa
+from db_helpers import add_formula_candidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.adduct import ADDUCTS
@@ -54,16 +55,6 @@ EXPECTED_TABLE_NAMES = {
     "kde_models",
     "calibration_densities",
 }
-
-
-def _formula_candidate(feature_id: int, *, adduct: str = "[M+H]+") -> FormulaCandidate:
-    return FormulaCandidate(
-        feature_id=feature_id,
-        formula_id="formula-1",
-        molecular_formula="C2H6O",
-        adduct=adduct,
-        rank=1,
-    )
 
 
 def _insert_full_graph(session: Session) -> dict[str, int]:
@@ -129,9 +120,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
             molecule_id=molecule.molecule_id, database="PUBCHEM", link_id="702"
         )
     )
-    formula_candidate = _formula_candidate(feature.feature_id)
-    session.add(formula_candidate)
-    session.flush()
+    formula_candidate = add_formula_candidate(session, feature.feature_id)
 
     annotation = Annotation(
         feature_id=feature.feature_id,
@@ -364,9 +353,9 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
         )
         session.add(feature)
         session.flush()
-        formula_candidate = _formula_candidate(feature.feature_id, adduct=new_adduct)
-        session.add(formula_candidate)
-        session.flush()
+        formula_candidate = add_formula_candidate(
+            session, feature.feature_id, adduct=new_adduct
+        )
         session.add(
             Annotation(
                 feature_id=feature.feature_id,
@@ -486,9 +475,8 @@ def test_duplicate_formula_id_within_a_feature_is_rejected() -> None:
         ids = _insert_full_graph(session)
         session.commit()
 
-        session.add(_formula_candidate(ids["feature_id"]))
         with pytest.raises(sa.exc.IntegrityError):
-            session.commit()
+            add_formula_candidate(session, ids["feature_id"])
 
 
 def test_an_annotation_cannot_use_another_features_formula_candidate() -> None:
