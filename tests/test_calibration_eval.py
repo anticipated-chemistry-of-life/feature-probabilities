@@ -71,7 +71,8 @@ def test_likelihood_ratio_beats_baseline_top_1_when_incorrect_candidates_crowd_t
 ):
     report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
 
-    assert report.likelihood_ratio.top_1 > report.baseline.top_1 + 0.2
+    for mode in report.modes:
+        assert mode.likelihood_ratio.top_1 > mode.baseline.top_1 + 0.2
 
 
 def _features_with_unlisted_share(
@@ -96,38 +97,148 @@ def _features_with_unlisted_share(
     return features
 
 
-def test_fitted_c_rises_as_the_share_of_features_without_a_correct_assignment_grows() -> (
+def test_rho_and_c_rise_with_the_share_of_features_without_a_correct_assignment() -> (
     None
 ):
     few = evaluate_calibration(_features_with_unlisted_share(0.1), seed=0)
     many = evaluate_calibration(_features_with_unlisted_share(0.5), seed=0)
 
-    for method in ("baseline", "likelihood_ratio"):
-        assert np.mean(getattr(many, method).fitted_c) > np.mean(
-            getattr(few, method).fitted_c
-        )
+    for few_mode, many_mode in zip(few.modes, many.modes, strict=True):
+        assert many_mode.rho > few_mode.rho
+        for method in ("baseline", "likelihood_ratio"):
+            assert np.mean(getattr(many_mode, method).fitted_unknown_weight) > np.mean(
+                getattr(few_mode, method).fitted_unknown_weight
+            )
+    assert many.pooled_rho > few.pooled_rho
 
 
-def test_report_gives_the_share_of_features_without_a_correct_assignment() -> None:
+def _gaussian_features(
+    unlisted_share: dict[str, float],
+    *,
+    list_sizes: list[int],
+    correct_mean: float,
+    n_per_mode: int,
+) -> list[EvalFeature]:
+    """Incorrect scores ~ N(0, 1), correct ones ~ N(`correct_mean`, 1).
+
+    So the true likelihood ratio at score s is exp(m * s - m**2 / 2), m =
+    `correct_mean`, and the true rho is u / (1 - u), u the mode's share of
+    Features without a correct assignment, whatever the list sizes.
+    """
+    rng = np.random.default_rng(4)
+    features = []
+    for mode, share in unlisted_share.items():
+        n_unlisted = round(share * n_per_mode)
+        for i in range(n_per_mode):
+            size = list_sizes[i % len(list_sizes)]
+            n_correct = 0 if i < n_unlisted else 1
+            features.append(
+                _feature(
+                    rng,
+                    index=i,
+                    ionization_mode=mode,
+                    correct_scores=[
+                        float(x) for x in rng.normal(correct_mean, 1.0, n_correct)
+                    ],
+                    incorrect_scores=[
+                        float(x) for x in rng.normal(0.0, 1.0, size - n_correct)
+                    ],
+                )
+            )
+    return features
+
+
+def test_rho_is_the_unknown_weight_per_candidate_of_each_mode() -> None:
+    """Scores carry no signal, so rho is the odds of an unlisted truth: 1 and 0.25."""
+    features = _gaussian_features(
+        {"positive": 0.5, "negative": 0.2},
+        list_sizes=[2, 5, 20],
+        correct_mean=0.0,
+        n_per_mode=600,
+    )
+
+    report = evaluate_calibration(features, seed=0)
+
+    positive, negative = report.modes
+    assert (positive.ionization_mode, negative.ionization_mode) == (
+        "positive",
+        "negative",
+    )
+    for mode, expected in ((positive, 1.0), (negative, 0.25)):
+        assert np.isclose(mode.rho, expected, rtol=0.2)
+        for fitted in mode.likelihood_ratio.fitted_unknown_weight:
+            assert np.isclose(fitted, expected, rtol=0.3)
+    assert negative.rho < report.pooled_rho < positive.rho
+
+
+def test_log_loss_on_many_candidates_matches_the_true_likelihood_ratio() -> None:
+    """Large enough that the densities are interpolated; the expected loss is exact."""
+    share, mean = 0.25, 1.0
+    features = _gaussian_features(
+        {"positive": share, "negative": share},
+        list_sizes=[4],
+        correct_mean=mean,
+        n_per_mode=2000,
+    )
+
+    report = evaluate_calibration(features, seed=0)
+
+    for mode in report.modes:
+        losses = []
+        for feature in features:
+            if feature.ionization_mode != mode.ionization_mode:
+                continue
+            ratios = [np.exp(mean * c.csi_score - 0.5) for c in feature.candidates]
+            unknown = share / (1 - share) * len(ratios)
+            truth = feature.candidates[0].correct
+            weight = ratios[0] if truth else unknown
+            losses.append(-np.log(weight / (sum(ratios) + unknown)))
+        assert abs(mode.likelihood_ratio.log_loss - np.mean(losses)) < 0.01
+
+
+def test_rank_1_correctness_is_predicted_and_observed_over_every_feature() -> None:
+    """Without signal, half the truths listed among 4 candidates: rank 1 is right 1 in 8."""
+    features = _gaussian_features(
+        {"positive": 0.5, "negative": 0.5},
+        list_sizes=[4],
+        correct_mean=0.0,
+        n_per_mode=1000,
+    )
+
+    report = evaluate_calibration(features, seed=0)
+
+    for mode in report.modes:
+        assert abs(mode.likelihood_ratio.mean_rank_1_posterior - 0.125) < 0.02
+        assert abs(mode.sirius.rank_1_correct - 0.125) < 0.04
+
+
+def test_report_counts_features_and_the_share_without_a_correct_assignment() -> None:
     report = evaluate_calibration(_features_with_unlisted_share(0.25), seed=0)
 
-    assert report.unlisted_share == 0.25
+    for mode in report.modes:
+        assert (mode.n_features, mode.n_listed, mode.n_unlisted) == (60, 45, 15)
+        assert mode.unlisted_share == 0.25
 
 
 def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -> None:
     features = _features_with_unlisted_share(0.2)
-    n_candidates = sum(len(feature.candidates) for feature in features)
 
     report = evaluate_calibration(features, seed=0)
 
-    for method in (report.baseline, report.likelihood_ratio):
-        assert len(method.reliability) == 10
-        assert sum(bin_.count for bin_ in method.reliability) == n_candidates
+    for mode in report.modes:
+        n_candidates = sum(
+            len(feature.candidates)
+            for feature in features
+            if feature.ionization_mode == mode.ionization_mode
+        )
+        for method in (mode.baseline, mode.likelihood_ratio):
+            assert len(method.reliability) == 10
+            assert sum(bin_.count for bin_ in method.reliability) == n_candidates
 
 
 def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
-    """Hand-built: in 6 of 10 Features the correct candidate has the highest CSI score,
-    in 2 it is second, in 2 it is third. Top-1 is 0.6, top-5 is 1.0."""
+    """Hand-built, per mode: in 3 of 5 Features the correct candidate has the highest
+    CSI score, in 1 it is second, in 1 it is third. Top-1 is 0.6, top-5 is 1.0."""
     rng = np.random.default_rng(3)
     features = []
     for i in range(10):
@@ -148,8 +259,10 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
 
     report = evaluate_calibration(features, seed=0)
 
-    assert report.sirius.top_1 == 0.6
-    assert report.sirius.top_5 == 1.0
+    for mode in report.modes:
+        assert mode.sirius.top_1 == 0.6
+        assert mode.sirius.top_5 == 1.0
+        assert mode.sirius.rank_1_correct == 0.6
 
 
 def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihood_ratio_promotes_the_truth() -> (
@@ -157,7 +270,7 @@ def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihoo
 ):
     report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
 
-    assert len(report.truth_points) == report.n_listed
+    assert len(report.truth_points) == sum(mode.n_listed for mode in report.modes)
     for key in ("positive", "negative", "overall"):
         shares = report.identity_shares[key]
         assert shares.n + shares.n_non_finite == sum(
@@ -166,12 +279,11 @@ def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihoo
         assert shares.above > shares.below
 
 
-def test_same_features_and_seed_give_identical_truth_points_and_shares() -> None:
+def test_same_features_and_seed_give_an_identical_report() -> None:
     first = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
     second = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
 
-    assert first.truth_points == second.truth_points
-    assert first.identity_shares == second.identity_shares
+    assert first == second
 
 
 def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
@@ -190,7 +302,8 @@ def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
     shifted = evaluate_calibration(moved, seed=7)
 
     assert base.truth_points == shifted.truth_points
-    assert base.identity_shares == shifted.identity_shares
+    assert base.modes == shifted.modes
+    assert base.pooled_rho == shifted.pooled_rho
 
 
 def test_a_mode_without_truth_points_has_no_shares() -> None:

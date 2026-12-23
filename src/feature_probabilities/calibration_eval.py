@@ -1,24 +1,27 @@
 """Pure held-out evaluation of how a Feature's candidates are weighted.
 
 Cross-validates two weightings of a Feature's structure candidates on the
-Ground truth set (issue #38), without touching DuckDB or SIRIUS:
+Ground truth set (issues #38, #83), without touching DuckDB or SIRIUS:
 
 - the **baseline**: w_j = g1_j / max_k g1_k, the correct density over the
-  Feature's best row, which the MRF uses today;
+  Feature's best row, with one constant unknown weight c;
 - the **likelihood ratio**: w_j = g1_j / g0_j, the correct density over the
-  incorrect density (ADR 0004).
+  incorrect density (ADR 0004), with the unknown weight rho * n_f, n_f the
+  number of the Feature's candidates, as the MRF weighs it.
 
-Both are computed in log space with a uniform prior over candidates. A
-candidate's posterior is w_j / (sum of w + c) and the Unknown molecule's is
-c / (sum of w + c).
+Both are computed in log space with a uniform prior over candidates. With
+unknown weight v, a candidate's posterior is w_j / (sum of w + v) and the
+Unknown molecule's is v / (sum of w + v).
 
 Each distinct true InChIKey lands in exactly one of :data:`FOLDS` folds by a
 seeded shuffle, so no InChIKey spans training and test. In every fold both
 densities are refitted on the training Features by
 `kde.fit_stratified_kdes`, the function `fit-kde` fits with, so g0 is
-subsampled from training rows only. Features are scored in place: a
-Feature's candidates are scored by the densities of its own Ionization
-mode.
+subsampled from training rows only, and c and rho are fitted on the training
+Features of each Ionization mode. A Feature's candidates are scored by the
+densities of its own Ionization mode, interpolated from a fine grid when that
+takes fewer kernel evaluations (:func:`_log_density`). Every metric is given
+per Ionization mode.
 
 For every held-out Feature with a correct assignment the evaluation also
 records a :class:`TruthPoint`: where its truth sits below the Feature's best
@@ -29,15 +32,13 @@ closer to the top than the baseline does.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from itertools import batched
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
 
-from feature_probabilities.calibrate import EVALUATION_CHUNK_SIZE
 from feature_probabilities.groundtruth import (
     CorrectAssignmentRow,
     GroundTruthAnnotationRow,
@@ -48,7 +49,6 @@ from feature_probabilities.groundtruth import (
 )
 from feature_probabilities.kde import (
     IONIZATION_MODES,
-    ModeDensities,
     fit_stratified_kdes,
 )
 
@@ -56,12 +56,16 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from numpy.typing import NDArray
+    from scipy.stats import gaussian_kde
 
 #: Cross-validation folds.
 FOLDS = 5
 
 #: Equal-width posterior bins of the reliability table.
 RELIABILITY_BINS = 10
+
+#: Grid points per kernel bandwidth when a density is interpolated.
+GRID_POINTS_PER_BANDWIDTH = 25
 
 #: |y - x| at or under which a truth point counts as on the identity line.
 IDENTITY_TOLERANCE = 1e-9
@@ -116,36 +120,68 @@ class ReliabilityBin:
 
 @dataclass(frozen=True, slots=True)
 class MethodReport:
-    """One weighting's pooled held-out results.
+    """One weighting's held-out results in one Ionization mode, pooled over folds.
 
     `top_1` and `top_5` are over Features with a correct assignment, ranking
     candidates only. `reliability` covers every held-out candidate row. The
     Unknown-molecule posteriors are over Features without a correct
-    assignment, None when there are none. `fitted_c` is each fold's c, in
-    fold order. `log_loss` is the mean -ln posterior of the truth over all
-    held-out Features.
+    assignment, None when there are none. `fitted_unknown_weight` is each
+    fold's c (baseline) or rho (likelihood ratio), in fold order. `log_loss`
+    is the mean -ln posterior of the truth and `mean_rank_1_posterior` the
+    mean posterior of SIRIUS's rank-1 candidate, both over all held-out
+    Features; the latter should match :attr:`SiriusReport.rank_1_correct`.
     """
 
     top_1: float
     top_5: float
-    fitted_c: tuple[float, ...]
+    fitted_unknown_weight: tuple[float, ...]
     reliability: tuple[ReliabilityBin, ...]
     mean_unknown_posterior: float | None
     median_unknown_posterior: float | None
     log_loss: float
+    mean_rank_1_posterior: float
 
 
 @dataclass(frozen=True, slots=True)
 class SiriusReport:
     """SIRIUS's own ranking: candidates ordered by CSI:FingerID score alone.
 
-    It yields no weights, so there is no c, posterior, reliability table or
-    log-loss: only the pooled held-out accuracy over Features with a correct
-    assignment, as for the other methods.
+    It yields no weights, so there is no unknown weight, posterior,
+    reliability table or log-loss: only the accuracy over Features with a
+    correct assignment, as for the other methods, and `rank_1_correct`, the
+    share of all Features whose rank-1 candidate is correct.
     """
 
     top_1: float
     top_5: float
+    rank_1_correct: float
+
+
+@dataclass(frozen=True, slots=True)
+class ModeReport:
+    """Every method's held-out results on one Ionization mode's Features.
+
+    `rho` is fitted on all the mode's held-out likelihood ratios at once. It
+    is for reading only: the comparison uses each fold's own rho.
+    """
+
+    ionization_mode: str
+    n_features: int
+    n_listed: int
+    rho: float
+    baseline: MethodReport
+    likelihood_ratio: MethodReport
+    sirius: SiriusReport
+
+    @property
+    def n_unlisted(self) -> int:
+        """Features without a correct assignment: truth not in their Top-k."""
+        return self.n_features - self.n_listed
+
+    @property
+    def unlisted_share(self) -> float:
+        """Share of the mode's Features without a correct assignment."""
+        return self.n_unlisted / self.n_features
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,42 +245,21 @@ class MassBandStats:
 class CalibrationReport:
     """Both weightings' held-out results over the same Features and folds."""
 
-    n_features: int
-    n_listed: int
-    n_unlisted: int
     folds: int
-    baseline: MethodReport
-    likelihood_ratio: MethodReport
-    sirius: SiriusReport
-    #: Every held-out Feature with a correct assignment, pooled in fold order.
+    #: One entry per Ionization mode, in :data:`kde.IONIZATION_MODES` order.
+    modes: tuple[ModeReport, ...]
+    #: As :attr:`ModeReport.rho`, but one value over both Ionization modes,
+    #: for the MRF, which takes a single rho. Not used in the comparison.
+    pooled_rho: float
+    #: Every held-out Feature with a correct assignment, by Ionization mode.
     truth_points: tuple[TruthPoint, ...]
     #: One entry per Ionization mode then mass band, lowest band first.
     mass_bands: tuple[MassBandStats, ...]
 
     @property
-    def unlisted_share(self) -> float:
-        """Share of Features without a correct assignment: truth not in their Top-k."""
-        return self.n_unlisted / self.n_features
-
-    @property
     def identity_shares(self) -> dict[str, IdentityShares]:
         """:func:`identity_shares` of :attr:`truth_points`."""
         return identity_shares(self.truth_points)
-
-
-@dataclass(frozen=True, slots=True)
-class _Scored:
-    """A set of Features' candidates flattened, with both densities evaluated in log space.
-
-    `starts[i]:starts[i + 1]` slices Feature `i`'s candidates out of the flat
-    arrays.
-    """
-
-    log_correct: NDArray[np.float64]
-    log_incorrect: NDArray[np.float64]
-    correct: NDArray[np.bool_]
-    csi_score: NDArray[np.float64]
-    starts: NDArray[np.intp]
 
 
 def _assign_folds(features: Sequence[EvalFeature], seed: int) -> dict[str, int]:
@@ -261,11 +276,13 @@ def _assign_folds(features: Sequence[EvalFeature], seed: int) -> dict[str, int]:
     }
 
 
-def _fit(training: Sequence[EvalFeature], seed: int) -> dict[str, ModeDensities]:
-    """Both densities per Ionization mode, fitted on `training`'s candidates only."""
+def _assignment_rows(
+    features: Sequence[EvalFeature],
+) -> tuple[list[CorrectAssignmentRow], list[IncorrectAssignmentRow]]:
+    """Every candidate of `features` as the rows `kde.fit_stratified_kdes` fits on."""
     correct_rows: list[CorrectAssignmentRow] = []
     incorrect_rows: list[IncorrectAssignmentRow] = []
-    for feature_id, feature in enumerate(training):
+    for feature_id, feature in enumerate(features):
         listed = any(candidate.correct for candidate in feature.candidates)
         for candidate in feature.candidates:
             if candidate.correct:
@@ -291,107 +308,106 @@ def _fit(training: Sequence[EvalFeature], seed: int) -> dict[str, ModeDensities]
                         truth_listed=listed,
                     )
                 )
-    return fit_stratified_kdes(correct_rows, incorrect_rows, seed=seed)
+    return correct_rows, incorrect_rows
 
 
-def _score(
-    features: Sequence[EvalFeature],
-    densities: dict[str, ModeDensities],
-    progress: Callable[[int], None] | None = None,
-) -> _Scored:
-    """Evaluate both densities at every candidate's score of `features`, chunk by chunk per mode.
+@dataclass(frozen=True, slots=True)
+class _ModeRows:
+    """One Ionization mode's Features, their candidates flattened into arrays.
 
-    `logpdf` rather than `pdf`: far from the training data a density
-    underflows to 0.0, whose log is -inf.
+    `fold`, `size`, `first` and `listed` have one entry per Feature: its
+    fold, number of candidates, first candidate's position and whether it has
+    a correct assignment. The other arrays have one entry per candidate,
+    `feature` its Feature's position.
     """
-    sizes = [len(feature.candidates) for feature in features]
-    starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.intp)
-    total = int(starts[-1])
-    csi_score = np.empty(total)
-    correct = np.empty(total, dtype=np.bool_)
-    positions_by_mode: dict[str, list[int]] = {}
-    for i, feature in enumerate(features):
-        positions = range(starts[i], starts[i + 1])
-        positions_by_mode.setdefault(feature.ionization_mode, []).extend(positions)
-        for position, candidate in zip(positions, feature.candidates, strict=True):
-            csi_score[position] = candidate.csi_score
-            correct[position] = candidate.correct
 
-    log_correct = np.empty(total)
-    log_incorrect = np.empty(total)
-    for ionization_mode, positions in positions_by_mode.items():
-        for chunk in batched(positions, EVALUATION_CHUNK_SIZE):
-            index = np.array(chunk)
-            points = csi_score[index]
-            log_correct[index] = densities[ionization_mode].correct.logpdf(points)
-            log_incorrect[index] = densities[ionization_mode].incorrect.logpdf(points)
-            if progress is not None:
-                progress(len(index))
-    return _Scored(log_correct, log_incorrect, correct, csi_score, starts)
+    ionization_mode: str
+    fold: NDArray[np.intp]
+    size: NDArray[np.intp]
+    first: NDArray[np.intp]
+    listed: NDArray[np.bool_]
+    feature: NDArray[np.intp]
+    csi_score: NDArray[np.float64]
+    ion_mass: NDArray[np.float64]
+    correct: NDArray[np.bool_]
 
 
-def _truth_ranks(scored: _Scored, log_weight: NDArray[np.float64]) -> list[int]:
+def _mode_rows(
+    features: Sequence[EvalFeature], fold_of: dict[str, int], ionization_mode: str
+) -> _ModeRows:
+    kept = [f for f in features if f.ionization_mode == ionization_mode]
+    candidates = [c for f in kept for c in f.candidates]
+    size = np.array([len(f.candidates) for f in kept], dtype=np.intp)
+    first = np.cumsum(size) - size
+    correct = np.array([c.correct for c in candidates], dtype=np.bool_)
+    return _ModeRows(
+        ionization_mode=ionization_mode,
+        fold=np.array([fold_of[f.true_inchikey] for f in kept], dtype=np.intp),
+        size=size,
+        first=first,
+        listed=np.logical_or.reduceat(correct, first),
+        feature=np.repeat(np.arange(len(kept)), size),
+        csi_score=np.array([c.csi_score for c in candidates]),
+        ion_mass=np.array([c.ion_mass for c in candidates]),
+        correct=correct,
+    )
+
+
+def _log_density(kde: gaussian_kde, scores: NDArray[np.float64]) -> NDArray[np.float64]:
+    """ln of `kde` at every score, interpolated linearly from a grid over their range.
+
+    The grid is evaluated exactly, with :data:`GRID_POINTS_PER_BANDWIDTH`
+    points per kernel bandwidth. When it would need at least as many points as
+    there are scores, the scores are evaluated exactly instead. `logpdf`
+    rather than `pdf`: far from the training data a density underflows to
+    0.0, whose log is -inf.
+    """
+    low, high = scores.min(), scores.max()
+    bandwidth = float(np.sqrt(kde.covariance[0, 0]))
+    n_points = int(np.ceil((high - low) / bandwidth * GRID_POINTS_PER_BANDWIDTH)) + 1
+    if n_points >= len(scores):
+        return kde.logpdf(scores)
+    grid = np.linspace(low, high, n_points)
+    return np.interp(scores, grid, kde.logpdf(grid))
+
+
+def _truth_ranks(rows: _ModeRows, log_weight: NDArray[np.float64]) -> NDArray[np.intp]:
     """Truth rank (1-based) of every Feature with a correct assignment.
 
     Candidates rank by weight, best first; equal weights keep their input
     order, so ties break deterministically.
     """
-    ranks = []
-    for i in range(len(scored.starts) - 1):
-        window = slice(scored.starts[i], scored.starts[i + 1])
-        correct = scored.correct[window]
-        if not correct.any():
-            continue
-        order = np.argsort(-log_weight[window], kind="stable")
-        ranks.append(int(np.flatnonzero(correct[order])[0]) + 1)
-    return ranks
+    order = np.lexsort((-log_weight, rows.feature))
+    rank = np.arange(len(order)) - rows.first[rows.feature] + 1
+    truth_rank = np.where(rows.correct[order], rank, len(order) + 1)
+    return np.minimum.reduceat(truth_rank, rows.first)[rows.listed]
 
 
-def _baseline_log_weight(scored: _Scored) -> NDArray[np.float64]:
-    """ln(g1_j / max_k g1_k): each Feature's candidates against its own best row."""
-    best = np.maximum.reduceat(scored.log_correct, scored.starts[:-1])
-    return scored.log_correct - np.repeat(best, np.diff(scored.starts))
-
-
-def _likelihood_ratio_log_weight(scored: _Scored) -> NDArray[np.float64]:
-    """ln(g1_j / g0_j)."""
-    return scored.log_correct - scored.log_incorrect
-
-
-#: The weightings compared, by report field name.
-_LOG_WEIGHTS = {
-    "baseline": _baseline_log_weight,
-    "likelihood_ratio": _likelihood_ratio_log_weight,
-}
+def _best_row_log_weight(
+    rows: _ModeRows, log_weight: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """`log_weight` less the best one of each candidate's Feature."""
+    return log_weight - np.maximum.reduceat(log_weight, rows.first)[rows.feature]
 
 
 def _truth_points(
-    features: Sequence[EvalFeature],
-    scored: _Scored,
-    baseline: NDArray[np.float64],
-    ratio: NDArray[np.float64],
+    rows: _ModeRows, baseline: NDArray[np.float64], ratio: NDArray[np.float64]
 ) -> list[TruthPoint]:
-    """The :class:`TruthPoint` of every Feature of `features` with a correct assignment.
+    """The :class:`TruthPoint` of every Feature of `rows` with a correct assignment.
 
-    `baseline` and `ratio` are the scored candidates' log weights under each
+    `baseline` and `ratio` are the candidates' log weights under each
     weighting.
     """
-    firsts = scored.starts[:-1]
-    sizes = np.diff(scored.starts)
-    normalized_ratio = ratio - np.repeat(np.maximum.reduceat(ratio, firsts), sizes)
 
     def best_correct(log_weight: NDArray[np.float64]) -> NDArray[np.float64]:
+        below_best = _best_row_log_weight(rows, log_weight)
         return np.maximum.reduceat(
-            np.where(scored.correct, log_weight, -np.inf), firsts
-        )
+            np.where(rows.correct, below_best, -np.inf), rows.first
+        )[rows.listed]
 
-    x = best_correct(baseline)
-    y = best_correct(normalized_ratio)
-    listed = np.logical_or.reduceat(scored.correct, firsts)
     return [
-        TruthPoint(float(x[i]), float(y[i]), feature.ionization_mode)
-        for i, feature in enumerate(features)
-        if listed[i]
+        TruthPoint(float(x), float(y), rows.ionization_mode)
+        for x, y in zip(best_correct(baseline), best_correct(ratio), strict=True)
     ]
 
 
@@ -428,43 +444,19 @@ def identity_shares(points: Sequence[TruthPoint]) -> dict[str, IdentityShares]:
     return shares
 
 
-_MASS_BAND_GRID = tuple(
-    (mode, band)
-    for mode in IONIZATION_MODES
-    for band in range(len(MASS_BAND_EDGES) + 1)
-)
-
-
-def _incorrect_log_ratios_by_band(
-    features: Sequence[EvalFeature], scored: _Scored
-) -> dict[tuple[str, int], NDArray[np.float64]]:
-    """ln(g1 / g0) of the incorrect rows of `features`, by (Ionization mode, mass band index)."""
-    candidates = [c for feature in features for c in feature.candidates]
-    ion_mass = np.fromiter(
-        (c.ion_mass for c in candidates), np.float64, len(candidates)
-    )
-    band = np.searchsorted(MASS_BAND_EDGES, ion_mass, side="right")
-    mode = np.repeat(
-        [feature.ionization_mode for feature in features], np.diff(scored.starts)
-    )
-    log_ratio = _likelihood_ratio_log_weight(scored)
-    return {
-        (m, b): log_ratio[~scored.correct & (mode == m) & (band == b)]
-        for m, b in _MASS_BAND_GRID
-    }
-
-
 def _mass_band_stats(
-    log_ratios: dict[tuple[str, int], list[NDArray[np.float64]]],
-) -> tuple[MassBandStats, ...]:
+    rows: _ModeRows, log_ratio: NDArray[np.float64]
+) -> list[MassBandStats]:
+    """The mode's incorrect rows' ln(g1 / g0) summarised per ion-mass band."""
     edges = (None, *MASS_BAND_EDGES, None)
+    band_of = np.searchsorted(MASS_BAND_EDGES, rows.ion_mass, side="right")
     stats = []
-    for (mode, band), per_fold in log_ratios.items():
-        values = np.concatenate(per_fold)
+    for band in range(len(MASS_BAND_EDGES) + 1):
+        values = log_ratio[~rows.correct & (band_of == band)]
         n = len(values)
         stats.append(
             MassBandStats(
-                ionization_mode=mode,
+                ionization_mode=rows.ionization_mode,
                 lower=edges[band],
                 upper=edges[band + 1],
                 n=n,
@@ -472,125 +464,180 @@ def _mass_band_stats(
                 max_log_ratio=float(values.max()) if n else None,
             )
         )
-    return tuple(stats)
+    return stats
 
 
-#: Search range of ln c. Wide enough that the optimum is interior unless the
-#: truth is (almost) never, or (almost) always, the Unknown molecule.
-_LN_C_BOUNDS = (-100.0, 100.0)
+#: Search range of ln c and ln rho. Wide enough that the optimum is interior
+#: unless the truth is (almost) never, or (almost) always, the Unknown molecule.
+_LN_SCALE_BOUNDS = (-100.0, 100.0)
 
 
 @dataclass(frozen=True, slots=True)
 class _Weights:
-    """One weighting over a scored set, reduced to what a posterior needs.
+    """One weighting of a mode's candidates and of each Feature's Unknown molecule.
 
-    `log_truth` is ln of the correct candidates' weight, -inf for a Feature
-    without a correct assignment, whose truth is the Unknown molecule.
+    `log_weight` has one entry per candidate. The others have one per
+    Feature: `log_unknown` is ln of the Unknown molecule's weight, `log_sum`
+    ln of its candidates' summed weights and `log_correct` that of its
+    correct ones, -inf without any.
     """
 
+    rows: _ModeRows
     log_weight: NDArray[np.float64]
-    starts: NDArray[np.intp]
+    log_unknown: NDArray[np.float64]
     log_sum: NDArray[np.float64]
-    log_truth: NDArray[np.float64]
+    log_correct: NDArray[np.float64]
 
-    @property
-    def listed(self) -> NDArray[np.bool_]:
-        """Per Feature, whether it has a correct assignment."""
-        return np.isfinite(self.log_truth)
+    def scaled(self, ln_scale: float) -> _Weights:
+        """The same weighting with every unknown weight multiplied by exp(`ln_scale`)."""
+        return replace(self, log_unknown=self.log_unknown + ln_scale)
 
-    def truth_loss(self, ln_c: float) -> NDArray[np.float64]:
-        """Per Feature, -ln posterior of the truth at `c = exp(ln_c)`."""
-        log_total = np.logaddexp(self.log_sum, ln_c)
-        return np.where(self.listed, log_total - self.log_truth, log_total - ln_c)
+    def log_total(self) -> NDArray[np.float64]:
+        """Per Feature, ln of the summed weights, the Unknown molecule's included."""
+        return np.logaddexp(self.log_sum, self.log_unknown)
 
-    def candidate_posteriors(self, ln_c: float) -> NDArray[np.float64]:
-        """Per candidate, w_j / (sum of w + c) within its Feature."""
-        log_total = np.logaddexp(self.log_sum, ln_c)
-        return np.exp(self.log_weight - np.repeat(log_total, np.diff(self.starts)))
+    def truth_loss(self) -> NDArray[np.float64]:
+        """Per Feature, -ln posterior of the truth."""
+        log_truth = np.where(self.rows.listed, self.log_correct, self.log_unknown)
+        return self.log_total() - log_truth
 
-    def unknown_posteriors(self, ln_c: float) -> NDArray[np.float64]:
-        """Per Feature, c / (sum of w + c)."""
-        return np.exp(ln_c - np.logaddexp(self.log_sum, ln_c))
+    def candidate_posteriors(self) -> NDArray[np.float64]:
+        """Per candidate, its share of its Feature's summed weights."""
+        return np.exp(self.log_weight - self.log_total()[self.rows.feature])
+
+    def unknown_posteriors(self) -> NDArray[np.float64]:
+        """Per Feature, the Unknown molecule's share of the summed weights."""
+        return np.exp(self.log_unknown - self.log_total())
 
 
-def _weights(scored: _Scored, log_weight: NDArray[np.float64]) -> _Weights:
-    firsts = scored.starts[:-1]
+def _weights(
+    rows: _ModeRows,
+    log_weight: NDArray[np.float64],
+    log_unknown: NDArray[np.float64],
+) -> _Weights:
     return _Weights(
+        rows=rows,
         log_weight=log_weight,
-        starts=scored.starts,
-        log_sum=np.logaddexp.reduceat(log_weight, firsts),
-        log_truth=np.logaddexp.reduceat(
-            np.where(scored.correct, log_weight, -np.inf), firsts
+        log_unknown=log_unknown,
+        log_sum=np.logaddexp.reduceat(log_weight, rows.first),
+        log_correct=np.logaddexp.reduceat(
+            np.where(rows.correct, log_weight, -np.inf), rows.first
         ),
     )
 
 
-def _fit_ln_c(weights: _Weights) -> float:
-    """The ln c minimising the mean -ln posterior of the truth, by a bounded 1-D search."""
+def _fit_ln_scale(truth_loss: Callable[[float], NDArray[np.float64]]) -> float:
+    """The ln unknown-weight scale (c or rho) minimising the mean of `truth_loss`.
+
+    A bounded 1-D search; the mean loss is convex in the ln scale.
+    """
     result = minimize_scalar(
-        lambda ln_c: float(np.mean(weights.truth_loss(ln_c))),
-        bounds=_LN_C_BOUNDS,
+        lambda ln_scale: float(np.mean(truth_loss(ln_scale))),
+        bounds=_LN_SCALE_BOUNDS,
         method="bounded",
     )
     return float(result.x)
 
 
-@dataclass(slots=True)
-class _Pool:
-    """One weighting's held-out results, accumulated over folds."""
+class _HeldOut:
+    """One weighting's held-out weights over a mode's Features, filled fold by fold.
 
-    ranks: list[int] = field(default_factory=list)
-    fitted_c: list[float] = field(default_factory=list)
-    posteriors: list[NDArray[np.float64]] = field(default_factory=list)
-    correct: list[NDArray[np.bool_]] = field(default_factory=list)
-    unknown_posteriors: list[NDArray[np.float64]] = field(default_factory=list)
-    losses: list[NDArray[np.float64]] = field(default_factory=list)
+    `log_unknown_base` is ln of each Feature's unknown weight before the
+    fitted scale: 0 for a constant c, ln n_f for rho * n_f.
+    """
 
-    def add_fold(self, scored_test: _Scored, test: _Weights, ln_c: float) -> None:
-        self.ranks += _truth_ranks(scored_test, test.log_weight)
-        self.fitted_c.append(float(np.exp(ln_c)))
-        self.posteriors.append(test.candidate_posteriors(ln_c))
-        self.correct.append(scored_test.correct)
-        self.unknown_posteriors.append(test.unknown_posteriors(ln_c)[~test.listed])
-        self.losses.append(test.truth_loss(ln_c))
+    def __init__(self, rows: _ModeRows, log_unknown_base: NDArray[np.float64]) -> None:
+        self.rows = rows
+        self.log_unknown_base = log_unknown_base
+        self.log_weight = np.empty(len(rows.feature))
+        self.log_unknown = np.empty(len(rows.fold))
+        self.scales: list[float] = []
+
+    def add_fold(self, fold: int, log_weight: NDArray[np.float64]) -> None:
+        """Fit the scale on the Features outside `fold`, keep the weights of those in it.
+
+        `log_weight` covers every candidate, under densities fitted outside `fold`.
+        """
+        training = self.rows.fold != fold
+        weights = _weights(self.rows, log_weight, self.log_unknown_base)
+        ln_scale = _fit_ln_scale(lambda t: weights.scaled(t).truth_loss()[training])
+        self.scales.append(float(np.exp(ln_scale)))
+        held_out = ~training
+        self.log_unknown[held_out] = self.log_unknown_base[held_out] + ln_scale
+        held_out_rows = held_out[self.rows.feature]
+        self.log_weight[held_out_rows] = log_weight[held_out_rows]
+
+    def unscaled(self) -> _Weights:
+        """The held-out weights with every Feature's unknown weight at scale 1."""
+        return _weights(self.rows, self.log_weight, self.log_unknown_base)
 
     def report(self) -> MethodReport:
-        ranks = np.array(self.ranks)
-        posteriors = np.concatenate(self.posteriors)
-        correct = np.concatenate(self.correct)
-        unknown = np.concatenate(self.unknown_posteriors)
-        bins = np.minimum(
-            (posteriors * RELIABILITY_BINS).astype(np.intp), RELIABILITY_BINS - 1
-        )
-        counts = np.bincount(bins, minlength=RELIABILITY_BINS)
-        posterior_sums = np.bincount(
-            bins, weights=posteriors, minlength=RELIABILITY_BINS
-        )
-        correct_counts = np.bincount(bins, weights=correct, minlength=RELIABILITY_BINS)
+        rows = self.rows
+        weights = _weights(rows, self.log_weight, self.log_unknown)
+        ranks = _truth_ranks(rows, self.log_weight)
+        posteriors = weights.candidate_posteriors()
+        unknown = weights.unknown_posteriors()[~rows.listed]
         return MethodReport(
             top_1=float(np.mean(ranks <= 1)),
             top_5=float(np.mean(ranks <= 5)),
-            fitted_c=tuple(self.fitted_c),
-            reliability=tuple(
-                ReliabilityBin(
-                    lower=b / RELIABILITY_BINS,
-                    upper=(b + 1) / RELIABILITY_BINS,
-                    count=int(counts[b]),
-                    mean_posterior=float(posterior_sums[b] / counts[b])
-                    if counts[b]
-                    else None,
-                    fraction_correct=float(correct_counts[b] / counts[b])
-                    if counts[b]
-                    else None,
-                )
-                for b in range(RELIABILITY_BINS)
-            ),
+            fitted_unknown_weight=tuple(self.scales),
+            reliability=_reliability(posteriors, rows.correct),
             mean_unknown_posterior=float(np.mean(unknown)) if unknown.size else None,
             median_unknown_posterior=float(np.median(unknown))
             if unknown.size
             else None,
-            log_loss=float(np.mean(np.concatenate(self.losses))),
+            log_loss=float(np.mean(weights.truth_loss())),
+            mean_rank_1_posterior=float(np.mean(posteriors[_rank_1(rows)])),
         )
+
+
+def _reliability(
+    posteriors: NDArray[np.float64], correct: NDArray[np.bool_]
+) -> tuple[ReliabilityBin, ...]:
+    bins = np.minimum(
+        (posteriors * RELIABILITY_BINS).astype(np.intp), RELIABILITY_BINS - 1
+    )
+    counts = np.bincount(bins, minlength=RELIABILITY_BINS)
+    posterior_sums = np.bincount(bins, weights=posteriors, minlength=RELIABILITY_BINS)
+    correct_counts = np.bincount(bins, weights=correct, minlength=RELIABILITY_BINS)
+    return tuple(
+        ReliabilityBin(
+            lower=b / RELIABILITY_BINS,
+            upper=(b + 1) / RELIABILITY_BINS,
+            count=int(counts[b]),
+            mean_posterior=float(posterior_sums[b] / counts[b]) if counts[b] else None,
+            fraction_correct=float(correct_counts[b] / counts[b])
+            if counts[b]
+            else None,
+        )
+        for b in range(RELIABILITY_BINS)
+    )
+
+
+def _rank_1(rows: _ModeRows) -> NDArray[np.intp]:
+    """Position of each Feature's best candidate by CSI:FingerID score, ties by input order."""
+    return np.lexsort((-rows.csi_score, rows.feature))[rows.first]
+
+
+def _sirius_report(rows: _ModeRows) -> SiriusReport:
+    ranks = _truth_ranks(rows, rows.csi_score)
+    return SiriusReport(
+        top_1=float(np.mean(ranks <= 1)),
+        top_5=float(np.mean(ranks <= 5)),
+        rank_1_correct=float(np.mean(rows.correct[_rank_1(rows)])),
+    )
+
+
+def _fit_rho(ratios: Sequence[_HeldOut]) -> float:
+    """The single rho minimising the mean loss over the held-out Features of `ratios`."""
+    unscaled = [ratio.unscaled() for ratio in ratios]
+    return float(
+        np.exp(
+            _fit_ln_scale(
+                lambda t: np.concatenate([w.scaled(t).truth_loss() for w in unscaled])
+            )
+        )
+    )
 
 
 def evaluate_calibration(
@@ -603,8 +650,9 @@ def evaluate_calibration(
 
     Features without candidates are excluded. The same `features` and `seed`
     give an identical report. `progress`, if given, is called with the number
-    of candidate rows each density evaluation just scored; every fold scores
-    every candidate once, so the run totals `FOLDS * candidates` rows.
+    of candidate rows just scored, once per fold and Ionization mode; every
+    fold scores every candidate once, so the run totals `FOLDS * candidates`
+    rows.
 
     Raises:
         TooFewMoleculesError: fewer distinct true InChIKeys than folds.
@@ -613,52 +661,54 @@ def evaluate_calibration(
     """
     kept = [feature for feature in features if feature.candidates]
     fold_of = _assign_folds(kept, seed)
+    correct_rows, incorrect_rows = _assignment_rows(kept)
 
-    pools = {name: _Pool() for name in _LOG_WEIGHTS}
-    sirius_ranks: list[int] = []
-    truth_points: list[TruthPoint] = []
-    band_log_ratios: dict[tuple[str, int], list[NDArray[np.float64]]] = {
-        key: [] for key in _MASS_BAND_GRID
+    mode_rows = {mode: _mode_rows(kept, fold_of, mode) for mode in IONIZATION_MODES}
+    baselines = {
+        mode: _HeldOut(rows, np.zeros(len(rows.size)))
+        for mode, rows in mode_rows.items()
+    }
+    ratios = {
+        mode: _HeldOut(rows, np.log(rows.size)) for mode, rows in mode_rows.items()
     }
     for fold in range(FOLDS):
-        training = [f for f in kept if fold_of[f.true_inchikey] != fold]
-        test = [f for f in kept if fold_of[f.true_inchikey] == fold]
-        densities = _fit(training, seed)
-        scored_training = _score(training, densities, progress)
-        scored_test = _score(test, densities, progress)
-        sirius_ranks += _truth_ranks(scored_test, scored_test.csi_score)
-        test_log_weights = {
-            name: log_weight_of(scored_test)
-            for name, log_weight_of in _LOG_WEIGHTS.items()
-        }
-        truth_points += _truth_points(
-            test,
-            scored_test,
-            test_log_weights["baseline"],
-            test_log_weights["likelihood_ratio"],
+        densities = fit_stratified_kdes(
+            [r for r in correct_rows if fold_of[r.true_inchikey] != fold],
+            [r for r in incorrect_rows if fold_of[r.true_inchikey] != fold],
+            seed=seed,
         )
-        for key, values in _incorrect_log_ratios_by_band(test, scored_test).items():
-            band_log_ratios[key].append(values)
-        for name, log_weight_of in _LOG_WEIGHTS.items():
-            ln_c = _fit_ln_c(_weights(scored_training, log_weight_of(scored_training)))
-            pools[name].add_fold(
-                scored_test, _weights(scored_test, test_log_weights[name]), ln_c
-            )
+        for mode, rows in mode_rows.items():
+            log_correct = _log_density(densities[mode].correct, rows.csi_score)
+            log_incorrect = _log_density(densities[mode].incorrect, rows.csi_score)
+            baselines[mode].add_fold(fold, _best_row_log_weight(rows, log_correct))
+            ratios[mode].add_fold(fold, log_correct - log_incorrect)
+            if progress is not None:
+                progress(len(rows.csi_score))
 
-    n_listed = sum(any(c.correct for c in f.candidates) for f in kept)
+    truth_points: list[TruthPoint] = []
+    mass_bands: list[MassBandStats] = []
+    modes: list[ModeReport] = []
+    for mode, rows in mode_rows.items():
+        baseline, ratio = baselines[mode], ratios[mode]
+        truth_points += _truth_points(rows, baseline.log_weight, ratio.log_weight)
+        mass_bands += _mass_band_stats(rows, ratio.log_weight)
+        modes.append(
+            ModeReport(
+                ionization_mode=mode,
+                n_features=len(rows.size),
+                n_listed=int(rows.listed.sum()),
+                rho=_fit_rho([ratio]),
+                baseline=baseline.report(),
+                likelihood_ratio=ratio.report(),
+                sirius=_sirius_report(rows),
+            )
+        )
     return CalibrationReport(
-        n_features=len(kept),
-        n_listed=n_listed,
-        n_unlisted=len(kept) - n_listed,
         folds=FOLDS,
-        baseline=pools["baseline"].report(),
-        likelihood_ratio=pools["likelihood_ratio"].report(),
-        sirius=SiriusReport(
-            top_1=float(np.mean(np.array(sirius_ranks) <= 1)),
-            top_5=float(np.mean(np.array(sirius_ranks) <= 5)),
-        ),
+        modes=tuple(modes),
+        pooled_rho=_fit_rho(list(ratios.values())),
         truth_points=tuple(truth_points),
-        mass_bands=_mass_band_stats(band_log_ratios),
+        mass_bands=tuple(mass_bands),
     )
 
 

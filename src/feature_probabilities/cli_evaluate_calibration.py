@@ -2,10 +2,11 @@
 
 Reads the ground-truth rows already in the DB the way `fit-kde` does
 (`cli_fit_kde.read_ground_truth_rows`), cross-validates the best-row baseline
-against the likelihood ratio (`calibration_eval.evaluate_calibration`, issue
-#38) and prints both side by side to stdout, with where each held-out truth
-sits under the two weightings (above, on or below y = x). Read-only by
-default: the DB is opened read-only, and no artifact, `kde_models` row or file
+against the likelihood ratio (`calibration_eval.evaluate_calibration`, issues
+#38 and #83) and prints both side by side to stdout, per Ionization mode, with
+the fitted rho (the likelihood ratio's unknown weight per candidate) and where
+each held-out truth sits under the two weightings (above, on or below y = x).
+Read-only by default: the DB is opened read-only, and no artifact, `kde_models` row or file
 is written. Only `--plot PATH` writes, and only that one file: the truth points
 of each Ionization mode against the identity line, in the format named by the
 file extension (:func:`truth_points_figure`).
@@ -31,6 +32,7 @@ from feature_probabilities.calibration_eval import (
     IdentityShares,
     MassBandStats,
     MethodReport,
+    ModeReport,
     TooFewMoleculesError,
     TruthPoint,
     eval_features,
@@ -67,7 +69,7 @@ _NO_GROUND_TRUTH = (
     "Run generate-groundtruth first to populate ground-truth data."
 )
 
-_LABEL_WIDTH = 34
+_LABEL_WIDTH = 36
 _COLUMN_WIDTH = 28
 _SHARES_COLUMN_WIDTH = 12
 
@@ -100,7 +102,7 @@ def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
     ).rstrip()
 
 
-def _metric_rows(report: CalibrationReport) -> list[str]:
+def _metric_rows(report: ModeReport) -> list[str]:
     baseline, ratio, sirius = report.baseline, report.likelihood_ratio, report.sirius
 
     def both(label: str, field: str, *, sirius_value: float | None = None) -> str:
@@ -114,13 +116,20 @@ def _metric_rows(report: CalibrationReport) -> list[str]:
     return [
         both("top-1 accuracy", "top_1", sirius_value=sirius.top_1),
         both("top-5 accuracy", "top_5", sirius_value=sirius.top_5),
+        both("rank-1 candidate, mean posterior", "mean_rank_1_posterior"),
+        _row("rank-1 candidate, fraction correct", *[_fmt(sirius.rank_1_correct)] * 3),
         both("mean Unknown-molecule posterior", "mean_unknown_posterior"),
         both("median Unknown-molecule posterior", "median_unknown_posterior"),
         both("held-out log-loss", "log_loss"),
         *(
-            _row(f"fitted c, fold {fold}", f"{left:.4g}", f"{right:.4g}", "n/a")
-            for fold, (left, right) in enumerate(
-                zip(baseline.fitted_c, ratio.fitted_c, strict=True), start=1
+            _row(f"fitted c or rho, fold {fold}", f"c {c:.4g}", f"rho {rho:.4g}", "n/a")
+            for fold, (c, rho) in enumerate(
+                zip(
+                    baseline.fitted_unknown_weight,
+                    ratio.fitted_unknown_weight,
+                    strict=True,
+                ),
+                start=1,
             )
         ),
     ]
@@ -198,31 +207,61 @@ def _mass_band_lines(bands: Sequence[MassBandStats]) -> list[str]:
     return lines
 
 
+def _mode_lines(report: ModeReport) -> list[str]:
+    """One Ionization mode's metrics and reliability table."""
+    return [
+        f"Ionization mode: {report.ionization_mode}",
+        (
+            f"{report.n_features} Features ({report.n_listed} with a correct "
+            f"assignment, {report.n_unlisted} without)"
+        ),
+        (
+            "Features without a correct assignment (truth not in Top-k): "
+            f"{100 * report.unlisted_share:.1f} %"
+        ),
+        "",
+        _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
+        *_metric_rows(report),
+        "",
+        (
+            "Reliability over held-out candidate rows "
+            "(count / mean posterior / fraction correct):"
+        ),
+        _row("posterior bin", "baseline", "likelihood ratio"),
+        *_reliability_rows(report.baseline, report.likelihood_ratio),
+        "",
+    ]
+
+
+def _rho_lines(report: CalibrationReport) -> list[str]:
+    return [
+        (
+            "Fitted rho: the likelihood ratio weighs the Unknown molecule as rho times "
+            "the number of the Feature's candidates."
+        ),
+        *(
+            _row(f"rho, {mode.ionization_mode} mode", f"{mode.rho:.4g}")
+            for mode in report.modes
+        ),
+        _row("rho, both modes", f"{report.pooled_rho:.4g}"),
+        (
+            "The value for both modes is for the MRF and is not used in this "
+            "comparison. Read it as a lower bound for field data, not an estimate: "
+            "ground truth structures are library compounds, which SIRIUS's structure "
+            "databases are more likely to contain."
+        ),
+        "",
+    ]
+
+
 def format_report(report: CalibrationReport, *, seed: int) -> str:
-    """Both methods side by side."""
-    baseline, ratio = report.baseline, report.likelihood_ratio
+    """Both methods side by side, per Ionization mode, then what spans the modes."""
     return "\n".join(
         [
-            (
-                f"Held-out evaluation over {report.n_features} Features "
-                f"({report.n_listed} with a correct assignment, {report.n_unlisted} "
-                f"without), {report.folds} folds, seed {seed}."
-            ),
-            (
-                "Features without a correct assignment (truth not in Top-k): "
-                f"{100 * report.unlisted_share:.1f} %"
-            ),
+            f"Held-out evaluation, {report.folds} folds, seed {seed}.",
             "",
-            _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
-            *_metric_rows(report),
-            "",
-            (
-                "Reliability over held-out candidate rows "
-                "(count / mean posterior / fraction correct):"
-            ),
-            _row("posterior bin", "baseline", "likelihood ratio"),
-            *_reliability_rows(baseline, ratio),
-            "",
+            *(line for mode in report.modes for line in _mode_lines(mode)),
+            *_rho_lines(report),
             (
                 "Truth position, likelihood ratio against baseline "
                 "(above y = x: the likelihood ratio puts the truth closer to the top):"

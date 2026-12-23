@@ -21,6 +21,7 @@ from feature_probabilities.calibration_eval import (
     CalibrationReport,
     MassBandStats,
     MethodReport,
+    ModeReport,
     SiriusReport,
     TruthPoint,
 )
@@ -126,7 +127,7 @@ def _seeded_db(tmp_path: Path) -> tuple[Path, Path]:
     return _write_config(tmp_path, db_path), db_path
 
 
-def test_prints_both_methods_and_leaves_the_database_and_directory_untouched(
+def test_prints_both_methods_per_mode_and_leaves_the_database_and_directory_untouched(
     tmp_path: Path,
 ) -> None:
     config_path, db_path = _seeded_db(tmp_path)
@@ -140,7 +141,15 @@ def test_prints_both_methods_and_leaves_the_database_and_directory_untouched(
     assert "likelihood ratio" in result.output
     assert "SIRIUS ranking" in result.output
     assert "top-1 accuracy" in result.output
-    assert "without a correct assignment (truth not in Top-k): 20.0 %" in result.output
+    for mode in ("positive", "negative"):
+        assert f"Ionization mode: {mode}" in result.output
+        assert f"rho, {mode} mode" in result.output
+    assert (
+        result.output.count("without a correct assignment (truth not in Top-k): 20.0 %")
+        == 2
+    )
+    assert "rho, both modes" in result.output
+    assert "lower bound" in result.output
     shares_rows = {
         line.split()[0]: line.split()[1:]
         for line in result.output.splitlines()
@@ -226,16 +235,60 @@ def test_figure_has_a_no_data_panel_for_a_mode_without_points() -> None:
     figure.savefig(io.BytesIO(), format="png")
 
 
-def _method_report() -> MethodReport:
-    return MethodReport(
-        top_1=0.5,
-        top_5=1.0,
-        fitted_c=(1.0,),
-        reliability=(),
-        mean_unknown_posterior=None,
-        median_unknown_posterior=None,
-        log_loss=1.0,
+def _method_report(**overrides: float) -> MethodReport:
+    values = {
+        "top_1": 0.5,
+        "top_5": 1.0,
+        "fitted_unknown_weight": (1.0,),
+        "reliability": (),
+        "mean_unknown_posterior": None,
+        "median_unknown_posterior": None,
+        "log_loss": 1.0,
+        "mean_rank_1_posterior": 0.5,
+    }
+    return MethodReport(**(values | overrides))
+
+
+def _report(
+    *,
+    modes: tuple[ModeReport, ...] = (),
+    truth_points: tuple[TruthPoint, ...] = (),
+    mass_bands: tuple[MassBandStats, ...] = (),
+) -> CalibrationReport:
+    return CalibrationReport(
+        folds=5,
+        modes=modes,
+        pooled_rho=1.5,
+        truth_points=truth_points,
+        mass_bands=mass_bands,
     )
+
+
+def test_report_prints_predicted_and_observed_rank_1_correctness_and_rho() -> None:
+    report = _report(
+        modes=(
+            ModeReport(
+                ionization_mode="negative",
+                n_features=8,
+                n_listed=6,
+                rho=1.25,
+                baseline=_method_report(mean_rank_1_posterior=0.31),
+                likelihood_ratio=_method_report(mean_rank_1_posterior=0.42),
+                sirius=SiriusReport(top_1=0.5, top_5=1.0, rank_1_correct=0.375),
+            ),
+        )
+    )
+
+    lines = format_report(report, seed=0).splitlines()
+
+    def cells(label: str) -> list[str]:
+        (line,) = [line for line in lines if line.startswith(label)]
+        return line.removeprefix(label).split()
+
+    assert cells("rank-1 candidate, mean posterior") == ["0.3100", "0.4200", "n/a"]
+    assert cells("rank-1 candidate, fraction correct") == ["0.3750"] * 3
+    assert cells("rho, negative mode") == ["1.25"]
+    assert cells("rho, both modes") == ["1.5"]
 
 
 def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_points() -> (
@@ -246,17 +299,7 @@ def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_point
         TruthPoint(0.0, 0.0, "positive"),
         TruthPoint(float("nan"), 0.0, "positive"),
     )
-    report = CalibrationReport(
-        n_features=3,
-        n_listed=3,
-        n_unlisted=0,
-        folds=5,
-        baseline=_method_report(),
-        likelihood_ratio=_method_report(),
-        sirius=SiriusReport(top_1=0.5, top_5=1.0),
-        truth_points=points,
-        mass_bands=(),
-    )
+    report = _report(truth_points=points)
 
     lines = format_report(report, seed=0).splitlines()
 
@@ -270,15 +313,7 @@ def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_point
 
 
 def test_report_prints_the_mass_band_table_per_mode_with_n_a_for_empty_bands() -> None:
-    report = CalibrationReport(
-        n_features=3,
-        n_listed=3,
-        n_unlisted=0,
-        folds=5,
-        baseline=_method_report(),
-        likelihood_ratio=_method_report(),
-        sirius=SiriusReport(top_1=0.5, top_5=1.0),
-        truth_points=(),
+    report = _report(
         mass_bands=(
             MassBandStats("positive", None, 600.0, 120, 1.0, 2.5),
             MassBandStats("positive", 600.0, 1000.0, 0, None, None),

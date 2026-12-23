@@ -235,13 +235,14 @@ of each input file checksum, so a reprocessed mzML is never counted twice.
 ### Evaluating the weighting
 
 `evaluate-calibration` cross-validates two ways of weighting a Feature's
-candidates on the Ground truth set: the **baseline**, correct density over the
-Feature's best row (what the MRF uses today), and the **likelihood ratio**,
-correct density over incorrect density. A third column, the **SIRIUS ranking**,
-ranks candidates by CSI:FingerID score alone and reports only top-1 and top-5
-(it has no weights, so no c, posterior or log-loss). It takes `--config`, `--db`,
+candidates on the Ground truth set: the **likelihood ratio**, correct density
+over incorrect density, with the Unknown molecule weighed the way the MRF does,
+and the **baseline**, correct density over the Feature's best row. A third
+column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
+reports only top-1, top-5 and how often its rank-1 candidate is correct (it has
+no weights, so no posterior or log-loss). It takes `--config`, `--db`,
 `--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
-and prints both methods side by side. It writes nothing unless `--plot` is
+and prints both methods side by side, per Ionization mode. It writes nothing unless `--plot` is
 given: no artifact, no `kde_models` row, no file. `--plot PATH` writes exactly
 that one file, in the format its extension names (`.png`, `.pdf`, `.svg`, ...;
 a path without one is rejected before the run): one panel per Ionization mode
@@ -253,23 +254,43 @@ fails and points at `generate-groundtruth`.
 Each distinct true InChIKey goes to exactly one of 5 folds by a seeded
 shuffle. In every fold both densities are refitted on the training Features
 with the function `fit-kde` uses, so the incorrect density is subsampled from
-training rows only. Weights are w_j = g1_j / max_k g1_k (baseline) or
-w_j = g1_j / g0_j (likelihood ratio), with a uniform prior over candidates; a
-candidate's posterior is w_j / (Σw + c) and the Unknown molecule's is
-c / (Σw + c). Per method and fold, c is fitted on the training Features by a
-bounded 1-D search over ln c minimising the mean −ln posterior of the truth
-(the Unknown molecule for a Feature without a correct assignment). The report,
-pooled over the held-out folds, gives:
+training rows only. Weights are w_j = g1_j / g0_j (likelihood ratio) or
+w_j = g1_j / max_k g1_k (baseline), with a uniform prior over candidates. With
+unknown weight v, a candidate's posterior is w_j / (Σw + v) and the Unknown
+molecule's is v / (Σw + v). The likelihood ratio uses v = ρ·n_f, n_f being the
+number of the Feature's candidates; the baseline uses one constant, v = c. ρ and
+c are fitted per Ionization mode and fold on the training Features, by a bounded
+1-D search over ln ρ or ln c minimising the mean −ln posterior of the truth (the
+Unknown molecule for a Feature without a correct assignment).
 
-- the percentage of Features without a correct assignment (truth not in
-  Top-k), over the same Features as the rest of the report;
+Within the evaluation, a density is interpolated linearly in log space from an
+exactly evaluated grid over the score range, 25 points per kernel bandwidth.
+When that grid would need at least as many points as there are candidates, they
+are evaluated exactly. `fit-kde` and `annotate` always evaluate exactly.
+
+Per Ionization mode, pooled over the held-out folds, the report gives:
+
+- the number of Features, and the percentage without a correct assignment
+  (truth not in Top-k);
 - top-1 and top-5 accuracy over Features with a correct assignment, ranking
   candidates only, ties broken by input order;
-- a 10-bin equal-width reliability table over all held-out candidate rows:
-  count, mean posterior, fraction correct;
+- the rank-1 candidate (highest CSI:FingerID score), over all Features: its mean
+  posterior under each weighting against the fraction that is correct. A mean
+  above the fraction means top hits are over-trusted, below it under-trusted;
 - the mean and median Unknown-molecule posterior over Features without a
   correct assignment;
-- the held-out mean log-loss, and each fold's fitted c;
+- the held-out mean log-loss, and each fold's fitted c or ρ;
+- a 10-bin equal-width reliability table over all held-out candidate rows:
+  count, mean posterior, fraction correct.
+
+After the modes, the report gives:
+
+- the fitted ρ (`rho`) per Ionization mode, and one ρ over both modes for the
+  MRF, which takes a single value. Each is fitted on all held-out likelihood
+  ratios at once, and none is used in the comparison, which uses the ρ of each
+  mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
+  truth structures are library compounds, which SIRIUS's structure databases are
+  more likely to contain;
 - where the truth sits under each weighting: for every Feature with a correct
   assignment, one point x = ln(g1 / max g1) and y = ln(LR / max LR), LR =
   g1 / g0, both against the Feature's own candidates (with several correct
