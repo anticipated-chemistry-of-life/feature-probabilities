@@ -19,8 +19,8 @@ actual rerun-avoidance behavior both `generate-groundtruth` and
   one's `top_k` best-ranked structure candidates (CONTEXT.md's Top-k),
   (deduplicated globally by `inchikey`) `molecules` rows with each new one's
   `molecule_links`, and the
-  best-matching `compound_classes` of exactly the formula candidates those
-  annotations reference. The quality filter,
+  `compound_classes` of every formula candidate CANOPUS made a prediction for:
+  the best-matching ones, and every further likely ClassyFire class. The quality filter,
   `top_k` and `SAVED_DATA_VERSION` are all part of
   `analysis_params_checksum`, so runs differing in any of them never share
   a cache identity.
@@ -62,7 +62,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import pyarrow as pa
-from PySirius import FeatureAnnotations
+from PySirius import CompoundClass as SiriusCompoundClass
+from PySirius import CompoundClassType, FeatureAnnotations
 from rdkit import Chem, rdBase
 from sqlalchemy import func, select
 
@@ -80,6 +81,7 @@ from feature_probabilities.schema import (
     MOLECULE_LINK_ID_SEQUENCE,
     SLOT_CLASSYFIRE_ALTERNATIVE,
     SLOT_CLASSYFIRE_LINEAGE,
+    SLOT_CLASSYFIRE_OTHER,
     SLOT_NPC_CLASS,
     SLOT_NPC_PATHWAY,
     SLOT_NPC_SUPERCLASS,
@@ -95,9 +97,7 @@ from feature_probabilities.schema import (
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
-    from PySirius import CompoundClass as SiriusCompoundClass
     from PySirius import (
-        CompoundClasses,
         DataQuality,
         JobSubmission,
         LcmsSubmissionParameters,
@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from feature_probabilities.sirius import (
+        CanopusClasses,
         FeatureStructureCandidate,
         FormulaCandidateKey,
         SiriusInterface,
@@ -138,8 +139,12 @@ class _DuckDBConnection(Protocol):
 #: lacking data the current code saves is never silently reused. Raise it
 #: whenever what a run saves changes. Existing databases are not migrated;
 #: regenerate them (README).
-SAVED_DATA_VERSION = 5
+SAVED_DATA_VERSION = 6
 
+
+#: The probability from which a ClassyFire class is stored whatever its slot,
+#: the cut SIRIUS's own list of a Formula candidate's ClassyFire classes makes.
+_LIKELY_CLASS_PROBABILITY = 0.5
 
 #: The keys of `AlignedFeature.qualities`, SIRIUS's quality categories.
 _PEAK_CATEGORY = "PEAK_QUALITY"
@@ -514,9 +519,14 @@ def _formula_candidate_key(row: FeatureStructureCandidate) -> FormulaCandidateKe
 
 
 def _slotted_classes(
-    classes: CompoundClasses,
+    prediction: CanopusClasses,
 ) -> list[tuple[str, int | None, SiriusCompoundClass]]:
-    """`(slot, lineage_position, class)` of every class `classes` holds, in slot order."""
+    """`(slot, lineage_position, class)` of every class to store of `prediction`.
+
+    The best-matching classes in slot order, then every other ClassyFire class
+    of at least `_LIKELY_CLASS_PROBABILITY`.
+    """
+    classes = prediction.best_matching
     slotted: list[tuple[str, int | None, SiriusCompoundClass | None]] = [
         (SLOT_NPC_PATHWAY, None, classes.npc_pathway),
         (SLOT_NPC_SUPERCLASS, None, classes.npc_superclass),
@@ -530,11 +540,24 @@ def _slotted_classes(
             for compound_class in classes.classy_fire_alternatives or []
         ),
     ]
-    return [
+    kept = [
         (slot, position, compound_class)
         for slot, position, compound_class in slotted
         if compound_class is not None
     ]
+    # NPC and ClassyFire names are separate; only the latter can repeat here.
+    named = {
+        compound_class.name
+        for _, _, compound_class in kept
+        if compound_class.type == CompoundClassType.CLASSYFIRE
+    }
+    kept.extend(
+        (SLOT_CLASSYFIRE_OTHER, None, SiriusCompoundClass.from_dict(entry))
+        for entry in prediction.classy_fire
+        if entry["probability"] >= _LIKELY_CLASS_PROBABILITY
+        and entry["name"] not in named
+    )
+    return kept
 
 
 class _StoredCompoundClass(NamedTuple):
@@ -548,7 +571,9 @@ class _StoredCompoundClass(NamedTuple):
 
 def _persist_compound_classes(
     session: Session,
-    classes_by_formula_candidate: dict[FormulaCandidateKey, CompoundClasses],
+    classes_by_formula_candidate: dict[
+        FormulaCandidateKey, list[tuple[str, int | None, SiriusCompoundClass]]
+    ],
     formula_candidate_ids: dict[FormulaCandidateKey, int],
 ) -> None:
     """Bulk-insert one `compound_classes` row per formula candidate and class."""
@@ -557,7 +582,7 @@ def _persist_compound_classes(
             formula_candidate_ids[key], slot, lineage_position, sirius_class
         )
         for key, classes in classes_by_formula_candidate.items()
-        for slot, lineage_position, sirius_class in _slotted_classes(classes)
+        for slot, lineage_position, sirius_class in classes
     ]
     _insert_arrow(
         _duckdb_connection(session),
@@ -700,11 +725,12 @@ def _run_and_persist(
         candidate_rows = sirius.get_structure_candidates(
             aligned_features, top_k=request.top_k
         )
-        # Distinct, in candidate order: structure candidates sharing a
-        # formula candidate share its compound classes.
-        classes_by_formula_candidate = sirius.get_compound_classes(
-            list(dict.fromkeys(_formula_candidate_key(row) for row in candidate_rows))
-        )
+        # Cut down to the stored classes prediction by prediction: a full one
+        # holds thousands.
+        classes_by_formula_candidate = {
+            key: _slotted_classes(prediction)
+            for key, prediction in sirius.get_compound_classes(formula_candidates)
+        }
     finally:
         # A project left open stays registered in the SIRIUS instance for its
         # whole lifetime, holding its database open even once the temporary
@@ -804,8 +830,8 @@ def get_or_create_run(
     coexisting `sirius_runs` row plus its `features` (only those passing
     `request.annotated_qualities`, if set), `formula_candidates`, `annotations`,
     (deduplicated globally by `inchikey`) `molecules` rows with each new one's
-    `molecule_links`, and the best-matching `compound_classes` of the formula
-    candidates those `annotations` reference.
+    `molecule_links`, and the `compound_classes` of every formula candidate
+    CANOPUS made a prediction for.
     """
     checksums = _checksums(request)
 

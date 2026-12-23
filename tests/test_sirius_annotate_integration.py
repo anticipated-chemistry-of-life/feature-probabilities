@@ -33,7 +33,9 @@ from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
+    SLOT_CLASSYFIRE_OTHER,
     Annotation,
+    CompoundClass,
     Feature,
     FormulaCandidate,
     KdeModel,
@@ -181,6 +183,7 @@ def annotate_and_check(
             annotated_formula_candidate_ids = set(
                 session.scalars(select(Annotation.formula_candidate_id))
             )
+            classes = session.scalars(select(CompoundClass)).all()
             molecules = session.scalars(select(Molecule)).all()
             links = session.scalars(select(MoleculeLink)).all()
     finally:
@@ -218,6 +221,19 @@ def annotate_and_check(
     assert annotated_formula_candidate_ids <= {
         candidate.formula_candidate_id for candidate in formula_candidates
     }
+
+    # CANOPUS predicts formula candidates whether or not a structure was kept.
+    assert {c.formula_candidate_id for c in classes} - annotated_formula_candidate_ids
+    others = [c for c in classes if c.slot == SLOT_CLASSYFIRE_OTHER]
+    assert others
+    assert all(c.probability >= 0.5 for c in others)
+    summarised = {
+        (c.formula_candidate_id, c.name)
+        for c in classes
+        if c.ontology == "ClassyFire" and c.slot != SLOT_CLASSYFIRE_OTHER
+    }
+    assert summarised
+    assert summarised.isdisjoint((c.formula_candidate_id, c.name) for c in others)
 
     assert export_path.exists()
     exported_annotation_ids = set(pd.read_csv(export_path)["annotation_id"])

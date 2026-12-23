@@ -61,7 +61,7 @@ raised, mirroring a real SIRIUS job that was submitted but failed.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -82,6 +82,7 @@ from PySirius import (
 
 from .sirius import (
     NO_ACTIVE_PROJECT_MESSAGE,
+    CanopusClasses,
     FeatureStructureCandidate,
     FormulaCandidateKey,
     NoActiveProjectError,
@@ -180,6 +181,11 @@ class FakeSirius:
     default_compound_classes: dict[FormulaCandidateKey, CompoundClasses] = field(
         default_factory=lambda: dict(DEFAULT_COMPOUND_CLASSES)
     )
+    #: The full ClassyFire prediction of a formula candidate that has canned
+    #: compound classes; none is canned by default.
+    canned_classy_fire_predictions: dict[
+        Path, dict[FormulaCandidateKey, list[CompoundClass]]
+    ] = field(default_factory=dict)
     #: Spectra file names (`Path(file).name`) whose `run` call raises the
     #: paired exception instead of succeeding.
     fail_on_run: dict[str, Exception] = field(default_factory=dict)
@@ -195,7 +201,7 @@ class FakeSirius:
     )
     #: Every `JobSubmission` passed to `run`, in order.
     run_calls: list[JobSubmission] = field(default_factory=list, init=False)
-    #: Every list of formula candidates passed to `get_compound_classes`, in order.
+    #: The formula candidate keys of every `get_compound_classes` call, in order.
     compound_classes_calls: list[list[FormulaCandidateKey]] = field(
         default_factory=list, init=False
     )
@@ -324,16 +330,32 @@ class FakeSirius:
         return rows_by_feature
 
     def get_compound_classes(
-        self, formula_candidates: Sequence[FormulaCandidateKey]
-    ) -> dict[FormulaCandidateKey, CompoundClasses]:
+        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+    ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         self._require_project()
         self.compound_classes_calls.append(list(formula_candidates))
         classes = self.default_compound_classes
+        predictions: dict[FormulaCandidateKey, list[CompoundClass]] = {}
         if self._current_spectra_file is not None:
             classes = self.canned_compound_classes.get(
                 self._current_spectra_file, classes
             )
-        return {key: classes[key] for key in formula_candidates if key in classes}
+            predictions = self.canned_classy_fire_predictions.get(
+                self._current_spectra_file, predictions
+            )
+        return iter(
+            [
+                (
+                    key,
+                    CanopusClasses(
+                        best_matching=classes[key],
+                        classy_fire=[c.to_dict() for c in predictions.get(key, [])],
+                    ),
+                )
+                for key in formula_candidates
+                if key in classes
+            ]
+        )
 
     def _require_project(self) -> None:
         if not self._has_project:

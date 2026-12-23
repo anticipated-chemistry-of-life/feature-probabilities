@@ -67,7 +67,7 @@ SIRIUS's widening of a **Feature**'s structure search from the configured databa
 _Avoid_: PubChem fallback
 
 **Compound class**:
-A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Only the best-matching classes are kept: the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives.
+A chemical class CANOPUS predicts, with a probability, for one formula candidate of a Feature: an NPC pathway, superclass or class, or a ClassyFire class. Predicted from the formula candidate's fingerprint, so every structure candidate sharing that formula candidate shares its compound classes. Kept for every formula candidate CANOPUS made a prediction for, with or without a structure candidate: the best-matching classes (the NPC pathway, superclass and class, the most likely ClassyFire lineage, and ClassyFire alternatives) and every further ClassyFire class with probability 0.5 or more (slot `classyfire_other`). SIRIUS's full ClassyFire list is thus every ClassyFire class with probability 0.5 or more, whatever its slot; a lineage class can be below 0.5.
 _Avoid_: CANOPUS class, chemical class, classification
 
 **Adduct**:
