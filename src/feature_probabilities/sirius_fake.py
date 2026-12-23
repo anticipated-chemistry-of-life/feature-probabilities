@@ -32,7 +32,8 @@ structure candidates (all of them, not only the Top-k) imply their formula
 candidates, ranked in order of appearance. `canned_formula_candidates`
 (falling back to `default_formula_candidates`), each a mapping from
 `(aligned_feature_id, formula_id)`, adds formula candidates without a
-structure candidate and replaces implied ones.
+structure candidate and replaces implied ones. Both come back reduced by
+`sirius.summarise_formula_candidate`, as from the real wrapper.
 
 As with the real wrapper, a feature carries its `top_annotations` only once
 `run` has succeeded on the current file: `get_features` leaves them off
@@ -88,7 +89,9 @@ from .sirius import (
     CanopusClasses,
     FeatureStructureCandidate,
     FormulaCandidateKey,
+    FormulaCandidateSummary,
     NoActiveProjectError,
+    summarise_formula_candidate,
 )
 
 #: Version string `FakeSirius` reports by default; override via the
@@ -272,7 +275,7 @@ class FakeSirius:
 
     def get_formula_candidates(
         self, features: Sequence[AlignedFeature]
-    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+    ) -> dict[FormulaCandidateKey, FormulaCandidateSummary]:
         self._require_project()
         explicit = self.default_formula_candidates
         if self._current_spectra_file is not None:
@@ -293,13 +296,18 @@ class FakeSirius:
                     adduct=row.candidate.adduct,
                     rank=rank,
                 )
-        requested = {feature.aligned_feature_id for feature in features}
+        ion_masses = {
+            feature.aligned_feature_id: feature.ion_mass for feature in features
+        }
         candidates.update(
             (key, candidate)
             for key, candidate in explicit.items()
-            if key[0] in requested
+            if key[0] in ion_masses
         )
-        return candidates
+        return {
+            key: summarise_formula_candidate(candidate, ion_masses[key[0]])
+            for key, candidate in candidates.items()
+        }
 
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
@@ -329,7 +337,8 @@ class FakeSirius:
         return rows_by_feature
 
     def get_compound_classes(
-        self, formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidate]
+        self,
+        formula_candidates: Mapping[FormulaCandidateKey, FormulaCandidateSummary],
     ) -> Iterator[tuple[FormulaCandidateKey, CanopusClasses]]:
         self._require_project()
         classes = self.default_compound_classes

@@ -58,9 +58,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from math import isnan
 from pathlib import Path
-from statistics import median
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import pyarrow as pa
@@ -105,7 +103,6 @@ if TYPE_CHECKING:
         LcmsSubmissionParameters,
         StructureCandidateFormula,
     )
-    from PySirius import FormulaCandidate as SiriusFormulaCandidate
     from sqlalchemy import Sequence as IdSequence
     from sqlalchemy.orm import Session
 
@@ -113,6 +110,7 @@ if TYPE_CHECKING:
         CanopusClasses,
         FeatureStructureCandidate,
         FormulaCandidateKey,
+        FormulaCandidateSummary,
         SiriusInterface,
     )
 
@@ -308,75 +306,9 @@ def _annotations_of(session: Session, features: list[Feature]) -> list[Annotatio
     )
 
 
-def _nan_to_none(number: float | None) -> float | None:
-    """`number`, or None when SIRIUS gave no value, which it spells NaN."""
-    return None if number is None or isnan(number) else number
-
-
-class _MassErrorsAndLipidClass(NamedTuple):
-    """The stored values of a formula candidate that SIRIUS nests or omits."""
-
-    signed_median_mass_error_ppm: float | None
-    absolute_median_mass_error_ppm: float | None
-    precursor_mass_error_ppm: float | None
-    lipid_class: str | None
-
-
-def _theoretical_ion_mass(candidate: SiriusFormulaCandidate) -> float | None:
-    """The monoisotopic ion mass of `candidate`, when SIRIUS gives one.
-
-    From its annotated spectrum, which only a Feature with MS2 has, else from
-    the first peak of its simulated isotope pattern.
-    """
-    spectrum = candidate.annotated_spectrum
-    if spectrum and spectrum.spectrum_annotation:
-        return _nan_to_none(spectrum.spectrum_annotation.exact_mass)
-    annotation = candidate.isotope_pattern_annotation
-    pattern = annotation.simulated_pattern if annotation else None
-    return _nan_to_none(pattern.peaks[0].mz) if pattern and pattern.peaks else None
-
-
-def _formula_evidence(
-    candidate: SiriusFormulaCandidate, ion_mass: float | None
-) -> _MassErrorsAndLipidClass:
-    """`candidate`'s mass errors (ADR 0007) and lipid class.
-
-    `ion_mass` is its Feature's.
-    """
-    tree = candidate.fragmentation_tree
-    fragments = (tree.fragments if tree else None) or []
-    # A fragment without intensity was not measured, and its deviation is a
-    # placeholder 0.0.
-    absolute_errors = [
-        abs(fragment.mass_deviation_ppm)
-        for fragment in fragments
-        if fragment.intensity and _nan_to_none(fragment.mass_deviation_ppm) is not None
-    ]
-    # The tree's root, its first fragment, is the precursor.
-    if fragments and fragments[0].intensity:
-        precursor_error = _nan_to_none(fragments[0].mass_deviation_ppm)
-    else:
-        exact_mass = _theoretical_ion_mass(candidate)
-        precursor_error = (
-            (ion_mass - exact_mass) / exact_mass * 1e6
-            if ion_mass is not None and exact_mass
-            else None
-        )
-    deviation = candidate.median_mass_deviation
-    lipid = candidate.lipid_annotation
-    return _MassErrorsAndLipidClass(
-        signed_median_mass_error_ppm=_nan_to_none(deviation.ppm) if deviation else None,
-        absolute_median_mass_error_ppm=median(absolute_errors)
-        if absolute_errors
-        else None,
-        precursor_mass_error_ppm=precursor_error,
-        lipid_class=lipid.lipid_species if lipid else None,
-    )
-
-
 def _persist_formula_candidates(
     session: Session,
-    formula_candidates: dict[FormulaCandidateKey, SiriusFormulaCandidate],
+    formula_candidates: dict[FormulaCandidateKey, FormulaCandidateSummary],
     adducts: list[str],
     feature_by_aligned_id: dict[str | None, Feature],
 ) -> dict[FormulaCandidateKey, int]:
@@ -389,10 +321,6 @@ def _persist_formula_candidates(
     features = [
         feature_by_aligned_id[aligned_feature_id]
         for aligned_feature_id, _ in formula_candidates
-    ]
-    evidence = [
-        _formula_evidence(candidate, feature.ion_mass)
-        for candidate, feature in zip(candidates, features, strict=True)
     ]
     _insert_arrow(
         _duckdb_connection(session),
@@ -412,35 +340,35 @@ def _persist_formula_candidates(
                 "adduct": pa.array(adducts, pa.string()),
                 "rank": pa.array([c.rank for c in candidates], pa.int32()),
                 "sirius_score": pa.array(
-                    [_nan_to_none(c.sirius_score) for c in candidates], pa.float64()
+                    [c.sirius_score for c in candidates], pa.float64()
                 ),
                 "sirius_score_normalized": pa.array(
-                    [_nan_to_none(c.sirius_score_normalized) for c in candidates],
-                    pa.float64(),
+                    [c.sirius_score_normalized for c in candidates], pa.float64()
                 ),
                 "tree_score": pa.array(
-                    [_nan_to_none(c.tree_score) for c in candidates], pa.float64()
+                    [c.tree_score for c in candidates], pa.float64()
                 ),
                 "isotope_score": pa.array(
-                    [_nan_to_none(c.isotope_score) for c in candidates], pa.float64()
+                    [c.isotope_score for c in candidates], pa.float64()
                 ),
                 "explained_peaks": pa.array(
-                    [c.num_of_explained_peaks for c in candidates], pa.int32()
+                    [c.explained_peaks for c in candidates], pa.int32()
                 ),
                 "explained_intensity": pa.array(
-                    [_nan_to_none(c.total_explained_intensity) for c in candidates],
-                    pa.float64(),
+                    [c.explained_intensity for c in candidates], pa.float64()
                 ),
                 "signed_median_mass_error_ppm": pa.array(
-                    [e.signed_median_mass_error_ppm for e in evidence], pa.float64()
+                    [c.signed_median_mass_error_ppm for c in candidates], pa.float64()
                 ),
                 "absolute_median_mass_error_ppm": pa.array(
-                    [e.absolute_median_mass_error_ppm for e in evidence], pa.float64()
+                    [c.absolute_median_mass_error_ppm for c in candidates], pa.float64()
                 ),
                 "precursor_mass_error_ppm": pa.array(
-                    [e.precursor_mass_error_ppm for e in evidence], pa.float64()
+                    [c.precursor_mass_error_ppm for c in candidates], pa.float64()
                 ),
-                "lipid_class": pa.array([e.lipid_class for e in evidence], pa.string()),
+                "lipid_class": pa.array(
+                    [c.lipid_class for c in candidates], pa.string()
+                ),
             }
         ),
     )
