@@ -41,6 +41,7 @@ from PySirius import (
     AlignedFeatureOptField,
     CompoundClasses,
     FormulaCandidate,
+    FormulaCandidateOptField,
     JobProgress,
     JobState,
     JobSubmission,
@@ -211,6 +212,9 @@ class SiriusInterface(Protocol):
         `get_compound_classes` takes them (CONTEXT.md's Formula candidate). A
         feature without any contributes no entry. Callers pass only the
         features the analysis job ran on.
+
+        Each carries its statistics, lipid annotation, fragmentation tree and
+        annotated spectrum.
         """
         ...
 
@@ -354,6 +358,17 @@ _BEST_CSI_SCORE_FIRST = "csiScore,desc"
 #: normally holds them.
 _FORMULA_CANDIDATES_PAGE_SIZE = 100
 
+#: What a formula candidate carries only on request: its explained peaks and
+#: median mass error, its lipid annotation, and what the other mass errors are
+#: computed from -- the fragmentation tree and, in the annotated spectrum, the
+#: theoretical ion mass.
+_FORMULA_CANDIDATE_OPT_FIELDS = [
+    FormulaCandidateOptField.STATISTICS,
+    FormulaCandidateOptField.LIPIDANNOTATION,
+    FormulaCandidateOptField.FRAGMENTATIONTREE,
+    FormulaCandidateOptField.ANNOTATEDSPECTRUM,
+]
+
 
 #: How long an analysis job's progress may stand still before `Sirius.run`
 #: declares SIRIUS deadlocked and kills it. SIRIUS 6.5.4 can park every
@@ -494,6 +509,7 @@ class Sirius:
                     feature.aligned_feature_id,
                     page=page_number,
                     size=_FORMULA_CANDIDATES_PAGE_SIZE,
+                    opt_fields=_FORMULA_CANDIDATE_OPT_FIELDS,
                 )
                 for candidate in page.content or []:
                     candidates[(feature.aligned_feature_id, candidate.formula_id)] = (

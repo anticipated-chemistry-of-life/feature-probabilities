@@ -27,6 +27,12 @@ from PySirius import (
 from PySirius import (
     FormulaCandidate as SiriusFormulaCandidate,
 )
+from PySirius.models.annotated_spectrum import AnnotatedSpectrum
+from PySirius.models.deviation import Deviation
+from PySirius.models.fragment_node import FragmentNode
+from PySirius.models.fragmentation_tree import FragmentationTree
+from PySirius.models.lipid_annotation import LipidAnnotation
+from PySirius.models.spectrum_annotation import SpectrumAnnotation
 from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -1040,6 +1046,158 @@ def test_every_formula_candidate_is_stored_once_and_each_annotation_points_to_it
             ("FIRSTKEY000002", "feat-1", "C2H6O"),
             ("SECONDKEY00001", "feat-2", "C4H10"),
         ]
+
+
+def _scored_candidate(
+    formula_id: str,
+    *,
+    fragments: list[tuple[float, float]],
+    exact_mass: float = 300.0,
+    **fields: object,
+) -> SiriusFormulaCandidate:
+    """A formula candidate whose tree has `(intensity, ppm)` fragments, root first."""
+    return SiriusFormulaCandidate(
+        formula_id=formula_id,
+        molecular_formula="C2H6O",
+        adduct="[M + H]+",
+        rank=1,
+        fragmentation_tree=FragmentationTree(
+            fragments=[
+                FragmentNode(intensity=intensity, mass_deviation_ppm=ppm)
+                for intensity, ppm in fragments
+            ]
+        ),
+        annotated_spectrum=AnnotatedSpectrum(
+            cosine_query=False,
+            peaks=[],
+            spectrum_annotation=SpectrumAnnotation(exact_mass=exact_mass),
+        ),
+        **fields,
+    )
+
+
+def _stored_formula_candidates(
+    tmp_path: Path, *candidates: SiriusFormulaCandidate
+) -> dict[str, FormulaCandidate]:
+    """The rows stored for `candidates` of one Feature of ion mass 300.003, by formula id."""
+    input_file = _write_input_file(tmp_path)
+    fake = FakeSirius(
+        canned_features={input_file: [_feature("feat-1", ion_mass=300.003)]},
+        canned_results={input_file: []},
+        canned_formula_candidates={
+            input_file: {
+                ("feat-1", candidate.formula_id): candidate for candidate in candidates
+            }
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine, expire_on_commit=False) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+        return {
+            row.formula_id: row for row in session.scalars(select(FormulaCandidate))
+        }
+
+
+def test_formula_candidate_scores_and_lipid_class_are_stored(tmp_path: Path) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "lipid",
+            fragments=[(1.0, 1.0)],
+            sirius_score=61.5,
+            sirius_score_normalized=0.98,
+            tree_score=60.25,
+            isotope_score=1.25,
+            num_of_explained_peaks=10,
+            total_explained_intensity=0.85,
+            median_mass_deviation=Deviation(ppm=-3.5, absolute=-0.001),
+            lipid_annotation=LipidAnnotation(
+                lipid_species="MG(16:0)",
+                lipid_maps_id="LMGL01010000",
+                lipid_class_name="Monoradylglycerol",
+            ),
+        ),
+    )["lipid"]
+
+    assert stored.sirius_score == 61.5
+    assert stored.sirius_score_normalized == 0.98
+    assert stored.tree_score == 60.25
+    assert stored.isotope_score == 1.25
+    assert stored.explained_peaks == 10
+    assert stored.explained_intensity == 0.85
+    assert stored.signed_median_mass_error_ppm == -3.5
+    assert stored.lipid_class == "MG(16:0)"
+
+
+def test_values_sirius_does_not_give_are_stored_as_null(tmp_path: Path) -> None:
+    """SIRIUS reports NaN where it has no value, and no species for a non-lipid."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "no-values",
+            fragments=[(0.0, 0.0)],
+            total_explained_intensity=float("nan"),
+            median_mass_deviation=Deviation(ppm=float("nan")),
+            lipid_annotation=LipidAnnotation(),
+        ),
+        SiriusFormulaCandidate(
+            formula_id="bare", molecular_formula="C3H8", adduct="[M + H]+", rank=2
+        ),
+    )
+
+    for row in stored.values():
+        assert [
+            row.sirius_score,
+            row.sirius_score_normalized,
+            row.tree_score,
+            row.isotope_score,
+            row.explained_peaks,
+            row.explained_intensity,
+            row.signed_median_mass_error_ppm,
+            row.absolute_median_mass_error_ppm,
+            row.lipid_class,
+        ] == [None] * 9
+    assert stored["bare"].precursor_mass_error_ppm is None
+
+
+def test_mass_errors_with_a_measured_precursor_use_the_tree(tmp_path: Path) -> None:
+    """The precursor is the tree root; unmeasured fragments do not count."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate(
+            "measured",
+            fragments=[(0.5, -2.0), (1.0, 6.0), (0.2, -3.0), (0.0, 90.0)],
+        ),
+    )["measured"]
+
+    assert stored.precursor_mass_error_ppm == -2.0
+    assert stored.absolute_median_mass_error_ppm == 3.0
+
+
+def test_an_unmeasured_precursors_mass_error_comes_from_the_ion_mass(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate("unmeasured", fragments=[(0.0, 0.0), (1.0, -4.0)]),
+    )["unmeasured"]
+
+    # (300.003 - 300.0) / 300.0
+    assert stored.precursor_mass_error_ppm == pytest.approx(10.0)
+    assert stored.absolute_median_mass_error_ppm == 4.0
+
+
+def test_a_tree_without_measured_fragments_has_no_absolute_median_mass_error(
+    tmp_path: Path,
+) -> None:
+    stored = _stored_formula_candidates(
+        tmp_path,
+        _scored_candidate("unexplained", fragments=[(0.0, 0.0)]),
+    )["unexplained"]
+
+    assert stored.absolute_median_mass_error_ppm is None
+    assert stored.precursor_mass_error_ppm == pytest.approx(10.0)
 
 
 def test_an_unknown_adduct_on_a_formula_candidate_without_a_structure_stores_nothing(
