@@ -940,3 +940,20 @@ def test_the_diagnostic_leaves_the_artifact_and_model_record_pooled(
         assert row.positive_incorrect_rows_used == 7
         assert row.negative_incorrect_rows_used == 3
     engine.dispose()
+
+
+def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, old_layout_database: Callable[[Path], bytes]
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    output_path = tmp_path / "model.pkl"
+    config_path = _write_config(tmp_path, db_path, output_path)
+    before = old_layout_database(db_path)
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code == 1, result.output
+    assert str(db_path) in result.output
+    assert "Regenerate" in result.output
+    assert db_path.read_bytes() == before
+    assert not output_path.exists()

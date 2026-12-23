@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -35,6 +36,9 @@ from feature_probabilities.schema import (
     SiriusRun,
     create_database,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ADDUCT_BY_MODE = {"positive": "[M+H]+", "negative": "[M-H]-"}
 
@@ -298,3 +302,18 @@ def test_report_prints_the_mass_band_table_per_mode_with_n_a_for_empty_bands() -
         ["600-1000", "0", "n/a", "n/a"],
         [">=1000", "0", "n/a", "n/a"],
     ]
+
+
+def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, old_layout_database: Callable[[Path], bytes]
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    before = old_layout_database(db_path)
+    config_path = _write_config(tmp_path, db_path)
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code == 1, result.output
+    assert str(db_path) in result.output
+    assert "Regenerate" in result.output
+    assert db_path.read_bytes() == before

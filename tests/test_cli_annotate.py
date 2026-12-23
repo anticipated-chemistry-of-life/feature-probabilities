@@ -1674,3 +1674,25 @@ def test_plan_refuses_options_that_only_apply_to_annotating(
 
     assert result.exit_code == 2
     assert f"--plan cannot be combined with {extra_args[0]}" in result.output
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--plan"]])
+def test_a_database_with_an_old_layout_is_refused_before_any_sirius_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_layout_database: Callable[[Path], bytes],
+    extra_args: list[str],
+) -> None:
+    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = write_csv(tmp_path)
+    forbid_sirius(monkeypatch)
+    db_path = tmp_path / "db" / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    before = old_layout_database(db_path)
+
+    result = invoke(config_path, mzml_dir, csv_path, *extra_args)
+
+    assert result.exit_code == 1, result.output
+    assert str(db_path) in result.output
+    assert "Regenerate" in result.output
+    assert db_path.read_bytes() == before

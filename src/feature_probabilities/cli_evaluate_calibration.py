@@ -20,7 +20,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import click
-import sqlalchemy as sa
 from matplotlib.backend_bases import FigureCanvasBase
 from matplotlib.figure import Figure
 from sqlalchemy.orm import Session
@@ -48,6 +47,10 @@ from feature_probabilities.config import (
 )
 from feature_probabilities.groundtruth import GroundTruthAnnotationRow
 from feature_probabilities.kde import IONIZATION_MODES, EmptyStratumError
+from feature_probabilities.schema import (
+    OutdatedDatabaseError,
+    open_database_read_only,
+)
 
 #: Every error this CLI's `main` treats as a clean, actionable failure
 #: rather than a raw traceback.
@@ -55,6 +58,7 @@ _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
     EmptyStratumError,
     NoGroundTruthDataError,
+    OutdatedDatabaseError,
     TooFewMoleculesError,
 )
 
@@ -73,10 +77,11 @@ def _read_ground_truth(db_path: str) -> list[GroundTruthAnnotationRow]:
 
     Raises:
         NoGroundTruthDataError: the DB file does not exist.
+        OutdatedDatabaseError: the DB does not have the current layout.
     """
     if not Path(db_path).exists():
         raise NoGroundTruthDataError(_NO_GROUND_TRUTH)
-    engine = sa.create_engine(f"duckdb:///{db_path}", connect_args={"read_only": True})
+    engine = open_database_read_only(db_path)
     try:
         with Session(engine) as session:
             return read_ground_truth_rows(session)

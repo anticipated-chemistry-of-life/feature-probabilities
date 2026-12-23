@@ -1317,3 +1317,25 @@ def test_a_fetch_failure_fails_the_run_naming_the_dataset_and_revision(
     assert "salutmoic/msnlib-ms2-parquet" in result.output
     assert "configured-revision" in result.output
     assert fake.run_calls == []
+
+
+def test_a_database_with_an_old_layout_is_refused_before_any_sirius_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_layout_database: Callable[[Path], bytes],
+) -> None:
+    fake = _ContentRecordingFakeSirius()
+    _patch_seams(monkeypatch, parquet_path=_both_modes_parquet(tmp_path), fake=fake)
+    db_path = tmp_path / "db.duckdb"
+    before = old_layout_database(db_path)
+
+    result = CliRunner().invoke(
+        main, ["--config", str(_write_config(tmp_path, db_path))]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert str(db_path) in result.output
+    assert "Regenerate" in result.output
+    assert db_path.read_bytes() == before
+    assert fake.import_spectra_calls == []
+    assert fake.run_calls == []

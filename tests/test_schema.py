@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.schema import (
+    COMPOUND_CLASS_SLOT_TYPE,
     SLOT_NPC_PATHWAY,
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
@@ -27,10 +28,12 @@ from feature_probabilities.schema import (
     Feature,
     KdeModel,
     Molecule,
+    OutdatedDatabaseError,
     SiriusRun,
     Species,
     UnknownStoredAdductError,
     create_database,
+    open_database_read_only,
 )
 
 if TYPE_CHECKING:
@@ -221,23 +224,82 @@ def _all_rows(engine: sa.Engine) -> dict[str, list[sa.Row[tuple[object, ...]]]]:
         }
 
 
-def test_widening_a_database_that_predates_a_model_table_adds_the_table(
+@pytest.mark.parametrize("opener", [create_database, open_database_read_only])
+@pytest.mark.parametrize(
+    "outdated",
+    [
+        "ALTER TABLE compound_classes DROP COLUMN class_id",
+        "ALTER TABLE compound_classes ADD COLUMN formula_name VARCHAR",
+        "ALTER TABLE compound_classes ALTER COLUMN class_id TYPE VARCHAR",
+        "DROP TABLE compound_classes",
+    ],
+)
+def test_a_database_with_another_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, opener: Callable[[Path], sa.Engine], outdated: str
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    engine = create_database(db_path)
+    with Session(engine) as session:
+        _insert_full_graph(session)
+        session.commit()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(outdated)
+    engine.dispose()
+    before = db_path.read_bytes()
+
+    with pytest.raises(OutdatedDatabaseError, match="[Rr]egenerate") as refusal:
+        opener(db_path)
+
+    assert str(db_path) in str(refusal.value)
+    assert db_path.read_bytes() == before
+    older = sa.create_engine(f"duckdb:///{db_path}")
+    with older.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM features").scalar()
+    older.dispose()
+
+
+def test_a_database_lacking_a_value_of_a_closed_enum_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            COMPOUND_CLASS_SLOT_TYPE, "enums", [*COMPOUND_CLASS_SLOT_TYPE.enums][:-1]
+        )
+        create_database(db_path).dispose()
+
+    with pytest.raises(OutdatedDatabaseError):
+        create_database(db_path)
+
+
+def test_another_layout_is_refused_before_the_adduct_enum_is_widened(
     tmp_path: Path,
     database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
 ) -> None:
     db_path = tmp_path / "database.duckdb"
-    older = database_with_adducts(
-        db_path, [adduct for adduct in ADDUCTS if adduct != "[M+Na]+"]
-    )
-    with Session(older) as session:
-        _insert_full_graph(session)
-    stored = _all_rows(older)
-    CompoundClass.__table__.drop(older)
+    older = database_with_adducts(db_path, ADDUCTS[:-1])
+    with older.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE compound_classes DROP COLUMN class_id")
     older.dispose()
+    before = db_path.read_bytes()
+
+    with pytest.raises(OutdatedDatabaseError):
+        create_database(db_path)
+
+    assert db_path.read_bytes() == before
+
+
+def test_an_empty_database_file_gets_the_tables(tmp_path: Path) -> None:
+    db_path = tmp_path / "database.duckdb"
+    empty = sa.create_engine(f"duckdb:///{db_path}")
+    with empty.connect():
+        pass
+    empty.dispose()
 
     engine = create_database(db_path)
 
-    assert _all_rows(engine) == {**stored, CompoundClass.__tablename__: []}
+    with Session(engine) as session:
+        _insert_full_graph(session)
     engine.dispose()
 
 

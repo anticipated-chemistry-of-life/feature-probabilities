@@ -78,6 +78,24 @@ class UnknownStoredAdductError(Exception):
         )
 
 
+class OutdatedDatabaseError(Exception):
+    """Raised when a database's tables don't match the current models.
+
+    Another version of the code wrote it. It is not migrated (ADR 0007).
+    """
+
+    def __init__(self, db_path: str | Path, differences: Sequence[str]) -> None:
+        self.db_path = db_path
+        self.differences = tuple(differences)
+        super().__init__(
+            f"The database {db_path} does not have the current layout (it "
+            f"differs in {', '.join(self.differences)}), so this version of "
+            "feature_probabilities can't use it. It was left unchanged. "
+            "Regenerate it into a new database: run `generate-groundtruth`, "
+            "then `fit-kde`, then `annotate` (ADR 0007)."
+        )
+
+
 class Base(DeclarativeBase):
     """Declarative base shared by every feature-probabilities table."""
 
@@ -346,13 +364,12 @@ class CalibrationDensities(Base):
 def create_database(db_path: str | Path) -> Engine:
     """Open (creating if needed) the DuckDB file at ``db_path`` with all nine tables.
 
-    Idempotent and non-destructive: safe to call on every CLI startup to
-    guarantee the schema exists before writing. Existing tables and their
-    data are left untouched; only missing tables are created. The one
-    exception is an existing database whose ``adduct`` enum holds a strict
-    subset of ``adduct.ADDUCTS``: it is widened in place first, keeping every
-    stored row (ADR 0005). Pass the literal string ``":memory:"`` for an
-    in-memory database (used in tests).
+    Safe to call on every CLI startup to guarantee the schema exists before
+    writing. A new or empty database gets the tables; one that already has
+    them is left untouched. The one exception is an existing database whose
+    ``adduct`` enum holds a strict subset of ``adduct.ADDUCTS``: it is widened
+    in place, keeping every stored row (ADR 0005). Pass the literal string
+    ``":memory:"`` for an in-memory database (used in tests).
 
     Returns the :class:`~sqlalchemy.Engine` bound to the database, ready for
     callers to open sessions/connections against.
@@ -360,6 +377,8 @@ def create_database(db_path: str | Path) -> Engine:
     Raises:
         UnknownStoredAdductError: the database's ``adduct`` enum holds a value
             not in ``adduct.ADDUCTS``; the database is left as it was.
+        OutdatedDatabaseError: the database's layout is not the current one;
+            the database is left as it was.
     """
     if str(db_path) == ":memory:":
         engine = sa.create_engine("duckdb:///:memory:")
@@ -368,6 +387,8 @@ def create_database(db_path: str | Path) -> Engine:
         path.parent.mkdir(parents=True, exist_ok=True)
         engine = sa.create_engine(f"duckdb:///{path}")
     try:
+        _refuse_unknown_adducts(engine)
+        _refuse_other_layout(engine, db_path)
         _widen_adduct_enum(engine)
     except BaseException:
         engine.dispose()
@@ -381,10 +402,19 @@ def open_database_read_only(db_path: str | Path) -> Engine:
 
     Unlike :func:`create_database`, creates no file or table and widens no
     enum. The file must exist.
+
+    Raises:
+        OutdatedDatabaseError: the database's layout is not the current one.
     """
-    return sa.create_engine(
+    engine = sa.create_engine(
         f"duckdb:///{Path(db_path)}", connect_args={"read_only": True}
     )
+    try:
+        _refuse_other_layout(engine, db_path)
+    except BaseException:
+        engine.dispose()
+        raise
+    return engine
 
 
 def _stored_adducts(connection: sa.Connection) -> list[str] | None:
@@ -409,12 +439,69 @@ def _list_suffix(column: sa.Column[object]) -> str:
     return "[]" if isinstance(column.type, sa.ARRAY) else ""
 
 
+def _column_types(connection: sa.Connection) -> dict[tuple[str, str], str]:
+    """DuckDB's type of every column of the model tables the database has.
+
+    Keyed by (table, column). An enum's type lists its values. A column of
+    `adduct` values is given without them, because a narrower `adduct` enum is
+    not another layout: it is widened in place (ADR 0005).
+    """
+    rows = connection.exec_driver_sql(
+        "SELECT table_name, column_name, data_type FROM duckdb_columns() "
+        "WHERE database_name = current_database() "
+        "AND schema_name = current_schema()"
+    )
+    types: dict[tuple[str, str], str] = {}
+    for table_name, column_name, data_type in rows:
+        table = Base.metadata.tables.get(table_name)
+        if table is None:
+            continue
+        column = table.columns.get(column_name)
+        if (
+            column is not None
+            and _holds_adduct(column.type)
+            and data_type.startswith("ENUM(")
+        ):
+            data_type = f"ENUM{_list_suffix(column)}"
+        types[table_name, column_name] = data_type
+    return types
+
+
+def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
+    """Raise unless the database has the models' columns, or none of their tables.
+
+    The current layout is read back from an in-memory database created from the
+    models, so both sides are spelled by DuckDB.
+
+    Raises:
+        OutdatedDatabaseError: naming every column that differs.
+    """
+    with engine.connect() as connection:
+        stored = _column_types(connection)
+    if not stored:
+        return
+    reference = sa.create_engine("duckdb:///:memory:")
+    try:
+        with reference.begin() as connection:
+            Base.metadata.create_all(connection)
+            current = _column_types(connection)
+    finally:
+        reference.dispose()
+    differences = sorted(
+        f"{table}.{column}"
+        for table, column in stored.keys() | current.keys()
+        if stored.get((table, column)) != current.get((table, column))
+    )
+    if differences:
+        raise OutdatedDatabaseError(db_path, differences)
+
+
 def _tables_to_rebuild(connection: sa.Connection) -> list[sa.Table]:
     """Every existing table with an adduct column, and every one that references one of those.
 
     DuckDB can't change a column of a table another table's foreign key
     references, so those tables are rebuilt with it. Parents come first.
-    Tables the database file predates are left to `create_all`.
+    A file that has the type but no tables has nothing to rebuild.
     """
     inspector = sa.inspect(connection)
     tables = [
@@ -483,21 +570,27 @@ def _rebuild_with_current_adducts(connection: sa.Connection) -> None:
         connection.exec_driver_sql(f"DROP TABLE {parked(table)}")
 
 
-def _widen_adduct_enum(engine: Engine) -> None:
-    """Bring an existing database's `adduct` enum up to `ADDUCTS`, keeping its rows.
-
-    Does nothing when the database has no `adduct` type yet or holds exactly
-    `ADDUCTS`; the whole conversion is one transaction.
+def _refuse_unknown_adducts(engine: Engine) -> None:
+    """Refuse a database a newer version wrote, before judging its layout.
 
     Raises:
         UnknownStoredAdductError: the stored enum holds a value not in `ADDUCTS`.
     """
+    with engine.connect() as connection:
+        stored = _stored_adducts(connection) or []
+    unknown = [value for value in stored if value not in ADDUCTS]
+    if unknown:
+        raise UnknownStoredAdductError(unknown)
+
+
+def _widen_adduct_enum(engine: Engine) -> None:
+    """Bring an existing database's `adduct` enum up to `ADDUCTS`, keeping its rows.
+
+    Does nothing when the database has no `adduct` type yet or holds exactly
+    `ADDUCTS`; the whole conversion is one transaction. The stored values must
+    all be in `ADDUCTS`.
+    """
     with engine.begin() as connection:
         stored = _stored_adducts(connection)
-        if stored is None:
-            return
-        unknown = [value for value in stored if value not in ADDUCTS]
-        if unknown:
-            raise UnknownStoredAdductError(unknown)
-        if set(stored) != set(ADDUCTS):
+        if stored is not None and set(stored) != set(ADDUCTS):
             _rebuild_with_current_adducts(connection)

@@ -127,6 +127,27 @@ def _shut_down_started_sirius(request: pytest.FixtureRequest) -> Iterator[None]:
 
 
 @pytest.fixture
+def old_layout_database() -> Callable[[Path], bytes]:
+    """Create a database an older version of the code wrote, and return its bytes.
+
+    It has the current tables except that `compound_classes` lacks a column.
+    """
+
+    def create(db_path: Path) -> bytes:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        engine = sa.create_engine(f"duckdb:///{db_path}")
+        Base.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE compound_classes DROP COLUMN class_id"
+            )
+        engine.dispose()
+        return db_path.read_bytes()
+
+    return create
+
+
+@pytest.fixture
 def database_with_adducts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Callable[[Path, Sequence[str]], Engine]]:
