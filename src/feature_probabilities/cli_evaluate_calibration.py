@@ -1,14 +1,17 @@
-"""``evaluate-calibration``: held-out comparison of two ways to weight a Feature's candidates.
+"""``evaluate-calibration``: held-out comparison of ways to weight a Feature's candidates.
 
 Fetches the Training molecules first (`training_molecules`, a download on the
 first run only), so a problem with them shows before the long part. Then reads
 the ground-truth rows `fit-kde` reads (`cli_fit_kde.ground_truth_select`) with
 the inputs only the conditional logit needs, cross-validates the likelihood
-ratio against the conditional logit (`calibration_eval.evaluate_calibration`,
-issues #38 and #82) and prints both side by side to stdout, per Ionization mode
-and for seen and unseen Features apart, with the fitted rho (the likelihood
-ratio's unknown weight per candidate) and where each unseen held-out truth sits
-under the two weightings (above, on or below y = x). Everything is fitted on
+ratio, the conditional logit and the reduced logit
+(`calibration_eval.evaluate_calibration`, issues #38 and #82) and prints them
+side by side to stdout, per Ionization mode and for seen and unseen Features
+apart, with the fitted rho (the likelihood ratio's unknown weight per
+candidate) and where each unseen held-out truth sits under the likelihood ratio
+and the conditional logit (above, on or below y = x). It ends with whether the
+conditional logit passes the two checks for switching calibration to it, which
+does not change the exit status. Everything is fitted on
 unseen Features only. The DB is opened read-only, and no artifact or
 `kde_models` row is written. The only files written are the cached training
 structures and, with `--plot PATH`, that one file: the truth points of each
@@ -32,7 +35,9 @@ from sqlalchemy.orm import Session
 from tqdm import tqdm
 
 from feature_probabilities.calibration_eval import (
+    BOOTSTRAP_RESAMPLES,
     FOLDS,
+    RANK_1_TOLERANCE,
     CalibrationReport,
     EvaluationRow,
     IdentityShares,
@@ -42,6 +47,7 @@ from feature_probabilities.calibration_eval import (
     ModeReport,
     NoUsableUnseenFeaturesError,
     PopulationReport,
+    ReliabilityBin,
     TooFewMoleculesError,
     TruthPoint,
     eval_features,
@@ -148,49 +154,54 @@ def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
     ).rstrip()
 
 
-def _metric_rows(report: PopulationReport) -> list[str]:
-    ratio, logit, sirius = (
-        report.likelihood_ratio,
-        report.conditional_logit,
-        report.sirius,
-    )
+#: Column headers of :func:`_weightings`, in the same order.
+_WEIGHTING_NAMES = ("likelihood ratio", "conditional logit", "reduced logit")
 
-    def both(label: str, field: str, *, sirius_value: float | None = None) -> str:
+
+def _weightings(report: PopulationReport) -> tuple[MethodReport, ...]:
+    """The methods that yield posteriors, in column order."""
+    return (report.likelihood_ratio, report.conditional_logit, report.reduced_logit)
+
+
+def _metric_rows(report: PopulationReport) -> list[str]:
+    sirius = report.sirius
+    methods = _weightings(report)
+
+    def each(label: str, field: str, *, sirius_value: float | None = None) -> str:
         return _row(
             label,
-            _fmt(getattr(ratio, field)),
-            _fmt(getattr(logit, field)),
+            *(_fmt(getattr(method, field)) for method in methods),
             _fmt(sirius_value),
         )
 
     return [
-        both("top-1 accuracy", "top_1", sirius_value=sirius.top_1),
-        both("top-5 accuracy", "top_5", sirius_value=sirius.top_5),
-        both("rank-1 candidate, mean posterior", "mean_rank_1_posterior"),
-        _row("rank-1 candidate, fraction correct", *[_fmt(sirius.rank_1_correct)] * 3),
-        both("mean Unknown-molecule posterior", "mean_unknown_posterior"),
-        both("median Unknown-molecule posterior", "median_unknown_posterior"),
-        both("held-out log-loss", "log_loss"),
+        each("top-1 accuracy", "top_1", sirius_value=sirius.top_1),
+        each("top-5 accuracy", "top_5", sirius_value=sirius.top_5),
+        each("rank-1 candidate, mean posterior", "mean_rank_1_posterior"),
+        _row(
+            "rank-1 candidate, fraction correct",
+            *[_fmt(sirius.rank_1_correct)] * (len(methods) + 1),
+        ),
+        each("mean Unknown-molecule posterior", "mean_unknown_posterior"),
+        each("median Unknown-molecule posterior", "median_unknown_posterior"),
+        each("held-out log-loss", "log_loss"),
     ]
 
 
-def _reliability_cell(count: int, mean: float | None, correct: float | None) -> str:
-    if count == 0:
+def _reliability_cell(bin_: ReliabilityBin) -> str:
+    if bin_.count == 0:
         return "0"
-    return f"{count} / {_fmt(mean)} / {_fmt(correct)}"
+    return f"{bin_.count} / {_fmt(bin_.mean_posterior)} / {_fmt(bin_.fraction_correct)}"
 
 
-def _reliability_rows(ratio: MethodReport, logit: MethodReport) -> list[str]:
+def _reliability_rows(methods: Sequence[MethodReport]) -> list[str]:
     return [
         _row(
-            f"[{left.lower:.1f}, {left.upper:.1f}"
-            + ("]" if left.upper == 1.0 else ")"),
-            _reliability_cell(left.count, left.mean_posterior, left.fraction_correct),
-            _reliability_cell(
-                right.count, right.mean_posterior, right.fraction_correct
-            ),
+            f"[{bins[0].lower:.1f}, {bins[0].upper:.1f}"
+            + ("]" if bins[0].upper == 1.0 else ")"),
+            *(_reliability_cell(bin_) for bin_ in bins),
         )
-        for left, right in zip(ratio.reliability, logit.reliability, strict=True)
+        for bins in zip(*(method.reliability for method in methods), strict=True)
     ]
 
 
@@ -259,15 +270,15 @@ def _population_lines(name: str, mode: str, report: PopulationReport) -> list[st
             + ("n/a" if share is None else f"{100 * share:.1f} %")
         ),
         "",
-        _row("", "likelihood ratio", "conditional logit", "SIRIUS ranking"),
+        _row("", *_WEIGHTING_NAMES, "SIRIUS ranking"),
         *_metric_rows(report),
         "",
         (
             "Reliability over held-out candidate rows "
             "(count / mean posterior / fraction correct):"
         ),
-        _row("posterior bin", "likelihood ratio", "conditional logit"),
-        *_reliability_rows(report.likelihood_ratio, report.conditional_logit),
+        _row("posterior bin", *_WEIGHTING_NAMES),
+        *_reliability_rows(_weightings(report)),
         "",
     ]
 
@@ -311,8 +322,61 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
     ]
 
 
+def _mode_check_rows(report: ModeReport) -> list[str]:
+    """Both checks of one Ionization mode: pass or FAIL, then the numbers behind it."""
+
+    def row(check: int, passes: bool, numbers: str) -> str:
+        label = f"check {check}, {report.ionization_mode} mode"
+        return _row(label, f"{'pass' if passes else 'FAIL'}  {numbers}")
+
+    difference = report.log_loss_difference
+    unseen = report.unseen
+    return [
+        row(
+            1,
+            report.log_loss_check_passes,
+            f"difference {difference.mean:.4g}, 95% interval "
+            f"[{difference.lower:.4g}, {difference.upper:.4g}]",
+        ),
+        row(
+            2,
+            report.rank_1_check_passes,
+            f"mean posterior {_fmt(unseen.conditional_logit.mean_rank_1_posterior)}, "
+            f"fraction correct {_fmt(unseen.sirius.rank_1_correct)}, "
+            f"gap {report.rank_1_gap:+.4g}",
+        ),
+    ]
+
+
+def _check_lines(report: CalibrationReport) -> list[str]:
+    """Both checks for switching calibration, per Ionization mode, and the verdict."""
+    return [
+        (
+            "Checks for switching calibration from the likelihood ratio to the "
+            "conditional logit, over unseen held-out Features:"
+        ),
+        (
+            "Check 1: the 95% interval of the log-loss difference (conditional logit "
+            f"minus likelihood ratio), from {BOOTSTRAP_RESAMPLES} bootstrap resamples "
+            "of the true InChIKeys, lies entirely below zero."
+        ),
+        (
+            "Check 2: the conditional logit's mean rank-1 posterior is within "
+            f"{RANK_1_TOLERANCE:g} of the fraction of rank-1 candidates that is correct."
+        ),
+        *(row for mode in report.modes for row in _mode_check_rows(mode)),
+        (
+            "The conditional logit wins: both checks pass in both Ionization modes."
+            if report.logit_wins
+            else "The conditional logit does not win: that takes both checks passing "
+            "in both Ionization modes."
+        ),
+        "Whether to switch calibration stays a human decision.",
+    ]
+
+
 def format_report(report: CalibrationReport, *, seed: int) -> str:
-    """Both methods side by side, per Ionization mode and population, then what spans the modes."""
+    """Every method side by side, per Ionization mode and population, then what spans the modes."""
     return "\n".join(
         [
             f"Held-out evaluation, {report.folds} folds, seed {seed}.",
@@ -345,6 +409,8 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
                 "(the mean of g1/g0 should be about 1):"
             ),
             *_mass_band_lines(report.mass_bands),
+            "",
+            *_check_lines(report),
         ]
     )
 
@@ -436,7 +502,7 @@ def _check_plot_path(
     type=int,
     default=0,
     show_default=True,
-    help="Seed of the fold assignment and the incorrect-row subsample.",
+    help="Seed of the fold assignment, the incorrect-row subsample and the bootstrap.",
 )
 @click.option(
     "--plot",

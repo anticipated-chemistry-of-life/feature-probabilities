@@ -234,17 +234,19 @@ of each input file checksum, so a reprocessed mzML is never counted twice.
 
 ### Evaluating the weighting
 
-`evaluate-calibration` cross-validates two ways of weighting a Feature's
+`evaluate-calibration` cross-validates three ways of weighting a Feature's
 candidates on the Ground truth set: the **likelihood ratio**, correct density
-over incorrect density, with the Unknown molecule weighed the way the MRF does,
-and the **conditional logit**, one model that scores all candidates of a Feature
+over incorrect density, with the Unknown molecule weighed the way the MRF does;
+the **conditional logit**, one model that scores all candidates of a Feature
 and the Unknown molecule together, using the Confidence scores among other
-inputs. A third column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
+inputs; and the **reduced logit**, the same model without the inputs most likely
+to reflect MSnLib's composition. It ends with two checks that say whether the
+conditional logit beats the likelihood ratio. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
 reports only top-1, top-5 and how often the candidate SIRIUS ranks first is
 correct, which can differ from top-1 when scores tie (it has no weights, so no
 posterior or log-loss). It takes `--config`, `--db`,
 `--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
-and prints both methods side by side, per Ionization mode and for seen and
+and prints all methods side by side, per Ionization mode and for seen and
 unseen Features apart. Besides the cached training structures below, it writes
 nothing unless `--plot` is given: no artifact, no `kde_models` row, no file.
 `--plot PATH` writes exactly that one file, in the format its extension names
@@ -311,6 +313,13 @@ plus 1e-6 times the sum of the squared weights (intercept excepted). A NULL
 Confidence score, Expansive search state or normalized SIRIUS score on a Feature
 with candidates fails the run, naming the Feature.
 
+**Reduced logit.** The conditional logit without ln n_f, the ion mass and
+Expansive search in z, and otherwise identical: same Features, folds, scaling
+and fitting. Those three say whether the truth is among the candidates, not
+which candidate is right, and that may depend on which molecules MSnLib holds
+rather than carry over to field data. The gap in log-loss between the two logits
+is how much of the conditional logit's gain rests on them.
+
 Within the evaluation, a density is interpolated linearly in log space from an
 exactly evaluated grid over the score range, 25 points per kernel bandwidth,
 separately for seen and unseen Features. When that grid would need at least as
@@ -366,7 +375,21 @@ After the modes, the report gives:
   tail blow-up visible at once. Under the score-only model (ADR 0006) a mean
   of about 1.5–2.3 in the 600 Da and above bands, measured over seen and unseen
   Features together, is the accepted bias of fitting on score alone; a mean far
-  outside that, or one in the <600 Da band far from 1, is a problem.
+  outside that, or one in the <600 Da band far from 1, is a problem;
+- the two checks of the conditional logit against the likelihood ratio, per
+  Ionization mode, on unseen held-out Features, each printed as `pass` or `FAIL`
+  with its numbers:
+  1. the 95% interval of the log-loss difference, conditional logit minus
+     likelihood ratio, lies entirely below zero. The interval comes from 2,000
+     seeded bootstrap resamples of the true InChIKeys, each drawn with all its
+     Features, so repeated Features of one molecule do not narrow it;
+  2. the conditional logit's mean rank-1 posterior is within 0.02 of the
+     fraction of rank-1 candidates that is correct.
+
+  The conditional logit wins only if both checks pass in both Ionization modes,
+  and the report says whether it does. The reduced logit is not checked. The exit
+  status does not depend on the outcome, and switching calibration stays a human
+  decision.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys fails the run. So does a training split whose unseen Features leave an

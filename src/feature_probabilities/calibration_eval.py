@@ -1,6 +1,6 @@
 """Pure held-out evaluation of how a Feature's candidates are weighted.
 
-Cross-validates two weightings of a Feature's structure candidates and its
+Cross-validates three weightings of a Feature's structure candidates and its
 Unknown molecule on the Ground truth set (issues #38, #82), without touching
 DuckDB or SIRIUS:
 
@@ -9,9 +9,11 @@ DuckDB or SIRIUS:
   number of the Feature's candidates, as the MRF weighs it;
 - the **conditional logit**: w_j = exp(u_j), with the unknown weight
   exp(z_f). u_j and z_f are linear in the inputs :class:`_LogitInputs` lists,
-  the Confidence scores among them.
+  the Confidence scores among them;
+- the **reduced logit**: the same without ln n_f, ion mass and Expansive search
+  in z_f, the inputs most likely to reflect MSnLib's composition.
 
-Both are computed in log space with a uniform prior over candidates. With
+All are computed in log space with a uniform prior over candidates. With
 unknown weight v, a candidate's posterior is w_j / (sum of w + v) and the
 Unknown molecule's is v / (sum of w + v).
 
@@ -20,7 +22,7 @@ seeded shuffle, so no InChIKey spans training and test. Folds cover seen and
 unseen Features (GLOSSARY.md) alike, but nothing is fitted on a seen one: in
 every fold both densities are refitted on the unseen training Features by
 `kde.fit_stratified_kdes`, the function `fit-kde` fits with, so g0 is
-subsampled from their rows only, and rho and the logit's input scaling and
+subsampled from their rows only, and rho and the logits' input scaling and
 weights are fitted on the unseen training Features of each Ionization mode.
 All held-out Features are scored, by what was fitted for their own Ionization
 mode; densities are interpolated from a fine grid when that takes fewer kernel
@@ -32,6 +34,10 @@ records a :class:`TruthPoint`: where its truth sits below the Feature's best
 candidate under each weighting, from the same held-out weights. A point
 above the identity line y = x means the conditional logit puts the truth
 closer to the top than the likelihood ratio does.
+
+Two checks per Ionization mode, on unseen held-out Features, say whether the
+conditional logit beats the likelihood ratio (:class:`ModeReport`,
+:attr:`CalibrationReport.logit_wins`). They decide nothing by themselves.
 """
 
 from __future__ import annotations
@@ -94,6 +100,16 @@ IDENTITY_TOLERANCE = 1e-9
 #: Ion-mass band edges in Da of the mass-band diagnostic: <600, 600-1000, >=1000.
 #: A band's lower edge is inclusive.
 MASS_BAND_EDGES = (600.0, 1000.0)
+
+#: Resamples of the true InChIKeys behind the log-loss difference's interval.
+BOOTSTRAP_RESAMPLES = 2_000
+
+#: Percentiles of the resampled log-loss differences that bound its 95% interval.
+_INTERVAL_PERCENTILES = (2.5, 97.5)
+
+#: Largest gap between the conditional logit's mean rank-1 posterior and the
+#: observed fraction correct that passes the rank-1 check.
+RANK_1_TOLERANCE = 0.02
 
 #: Key of :attr:`CalibrationReport.identity_shares` pooling every Ionization mode.
 OVERALL = "overall"
@@ -223,6 +239,7 @@ class PopulationReport:
     n_listed: int
     likelihood_ratio: MethodReport
     conditional_logit: MethodReport
+    reduced_logit: MethodReport
     sirius: SiriusReport
 
     @property
@@ -237,8 +254,25 @@ class PopulationReport:
 
 
 @dataclass(frozen=True, slots=True)
+class LogLossDifference:
+    """The conditional logit's held-out log-loss less the likelihood ratio's.
+
+    `lower` and `upper` bound the 95% interval of the `mean` over Features,
+    from a bootstrap that resamples true InChIKeys, each with all its Features.
+    """
+
+    mean: float
+    lower: float
+    upper: float
+
+
+@dataclass(frozen=True, slots=True)
 class ModeReport:
     """One Ionization mode's held-out results, unseen and seen Features apart.
+
+    `log_loss_difference` is over the unseen Features. It and the unseen
+    Features' rank-1 metrics decide the two checks the conditional logit has
+    to pass to be worth switching calibration to.
 
     `fold_rho` holds the likelihood ratio's rho the comparison uses, in fold
     order, each fitted on the fold's unseen training Features. `rho` is
@@ -251,11 +285,34 @@ class ModeReport:
     rho: float
     unseen: PopulationReport
     seen: PopulationReport
+    log_loss_difference: LogLossDifference
+
+    @property
+    def log_loss_check_passes(self) -> bool:
+        """Whether the log-loss difference's interval lies entirely below zero."""
+        return self.log_loss_difference.upper < 0
+
+    @property
+    def rank_1_gap(self) -> float:
+        """The logit's mean rank-1 posterior less the fraction correct, on unseen Features.
+
+        Always defined: an Ionization mode without unseen Features is never
+        reported on.
+        """
+        return (
+            self.unseen.conditional_logit.mean_rank_1_posterior
+            - self.unseen.sirius.rank_1_correct
+        )
+
+    @property
+    def rank_1_check_passes(self) -> bool:
+        """Whether the rank-1 gap is within :data:`RANK_1_TOLERANCE` either way."""
+        return abs(self.rank_1_gap) <= RANK_1_TOLERANCE
 
 
 @dataclass(frozen=True, slots=True)
 class TruthPoint:
-    """One held-out Feature's correct assignment under both weightings.
+    """One held-out Feature's correct assignment under the likelihood ratio and the conditional logit.
 
     `x` is ln(LR / max LR), LR = g1 / g0, and `y` the conditional logit's
     u - max u, each against the Feature's own candidates. Both are <= 0, and 0 means that
@@ -312,7 +369,7 @@ class MassBandStats:
 
 @dataclass(frozen=True, slots=True)
 class CalibrationReport:
-    """Both weightings' held-out results over the same Features and folds."""
+    """Every method's held-out results over the same Features and folds."""
 
     folds: int
     #: One entry per Ionization mode, in :data:`kde.IONIZATION_MODES` order.
@@ -324,6 +381,14 @@ class CalibrationReport:
     truth_points: tuple[TruthPoint, ...]
     #: One entry per Ionization mode then mass band, lowest band first.
     mass_bands: tuple[MassBandStats, ...]
+
+    @property
+    def logit_wins(self) -> bool:
+        """Whether the conditional logit passes both checks in every Ionization mode."""
+        return all(
+            mode.log_loss_check_passes and mode.rank_1_check_passes
+            for mode in self.modes
+        )
 
     @property
     def identity_shares(self) -> dict[str, IdentityShares]:
@@ -384,16 +449,17 @@ def _assignment_rows(
 class _ModeRows:
     """One Ionization mode's Features, their candidates flattened into arrays.
 
-    `fold`, `seen`, `size`, `first`, `rank_1`, `listed`, the Confidence scores
-    and `expansive_search` have one entry per Feature: `size` is its number of
-    candidates, `first` and `rank_1` the positions of its first and of its
-    best candidate by SIRIUS rank, `listed` whether it has a correct
-    assignment. The other arrays have one entry per candidate, `feature` its
+    `fold`, `true_inchikey`, `seen`, `size`, `first`, `rank_1`, `listed`, the
+    Confidence scores and `expansive_search` have one entry per Feature:
+    `size` is its number of candidates, `first` and `rank_1` the positions of
+    its first and of its best candidate by SIRIUS rank, `listed` whether it has
+    a correct assignment. The other arrays have one entry per candidate, `feature` its
     Feature's position.
     """
 
     ionization_mode: str
     fold: NDArray[np.intp]
+    true_inchikey: NDArray[np.str_]
     seen: NDArray[np.bool_]
     size: NDArray[np.intp]
     first: NDArray[np.intp]
@@ -422,6 +488,7 @@ def _mode_rows(
     return _ModeRows(
         ionization_mode=ionization_mode,
         fold=np.array([fold_of[f.true_inchikey] for f in kept], dtype=np.intp),
+        true_inchikey=np.array([f.true_inchikey for f in kept], dtype=np.str_),
         seen=np.array([f.seen for f in kept], dtype=np.bool_),
         size=size,
         first=first,
@@ -663,13 +730,20 @@ class _LogitInputs:
     score), an indicator for SIRIUS's rank 1, and that indicator times each
     `confidence_score` column. The Unknown molecule's score z_f is linear in an
     intercept, its Feature's `confidence_score` row (log-odds of the exact and of the
-    approximate score, an indicator for `-Infinity`) and its `of_feature` row
-    (best CSI:FingerID score, ln n_f, ion mass, Expansive search).
+    approximate score, an indicator for `-Infinity`), its `best_score` row
+    (best CSI:FingerID score) and its `composition` row (ln n_f, ion mass,
+    Expansive search), the inputs most likely to reflect which molecules the
+    Ground truth set holds.
     """
 
     of_candidate: NDArray[np.float64]
     confidence_score: NDArray[np.float64]
-    of_feature: NDArray[np.float64]
+    best_score: NDArray[np.float64]
+    composition: NDArray[np.float64]
+
+    def reduced(self) -> _LogitInputs:
+        """The reduced logit's inputs: these without the `composition` columns."""
+        return replace(self, composition=self.composition[:, :0])
 
 
 def _confidence_score_log_odds(score: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -691,9 +765,9 @@ def _logit_inputs(rows: _ModeRows) -> _LogitInputs:
                 | np.isneginf(rows.confidence_score_approximate),
             ]
         ),
-        of_feature=np.column_stack(
+        best_score=best_score[:, np.newaxis],
+        composition=np.column_stack(
             [
-                best_score,
                 np.log(rows.size),
                 rows.ion_mass[rows.first],
                 rows.expansive_search,
@@ -718,7 +792,7 @@ def _standardised(
 def _fit_logit(
     rows: _ModeRows, inputs: _LogitInputs, training: NDArray[np.bool_]
 ) -> _Weights:
-    """Every Feature weighed by the conditional logit fitted on the `training` ones.
+    """Every Feature weighed by the logit over `inputs` fitted on the `training` ones.
 
     Input scaling comes from the training Features too. The coefficients
     minimise their mean -ln posterior of the truth plus a light L2 penalty, a
@@ -730,7 +804,8 @@ def _fit_logit(
         [
             np.ones(len(training)),
             confidence_score,
-            _standardised(inputs.of_feature, training),
+            _standardised(inputs.best_score, training),
+            _standardised(inputs.composition, training),
         ]
     )
     of_rank_1 = np.zeros((len(training_rows), 1 + confidence_score.shape[1]))
@@ -793,10 +868,14 @@ class _HeldOut:
         self.log_unknown[held_out] = weights.log_unknown[held_out]
         self.log_weight[held_out_rows] = weights.log_weight[held_out_rows]
 
+    def weights(self) -> _Weights:
+        """Every Feature's held-out weights, once every fold is added."""
+        return _weights(self.rows, self.log_weight, self.log_unknown)
+
     def report(self, population: NDArray[np.bool_]) -> MethodReport:
         """The held-out results on the Features `population` selects."""
         rows = self.rows
-        weights = _weights(rows, self.log_weight, self.log_unknown)
+        weights = self.weights()
         ranks = _truth_ranks(rows, self.log_weight)[population & rows.listed]
         posteriors = weights.candidate_posteriors()
         unknown = weights.unknown_posteriors()[population & ~rows.listed]
@@ -852,7 +931,10 @@ def _sirius_report(rows: _ModeRows, population: NDArray[np.bool_]) -> SiriusRepo
 
 
 def _population_report(
-    ratio: _HeldOut, logit: _HeldOut, population: NDArray[np.bool_]
+    ratio: _HeldOut,
+    logit: _HeldOut,
+    reduced: _HeldOut,
+    population: NDArray[np.bool_],
 ) -> PopulationReport:
     """Every method's results on the Features `population` selects."""
     rows = ratio.rows
@@ -861,7 +943,33 @@ def _population_report(
         n_listed=int((population & rows.listed).sum()),
         likelihood_ratio=ratio.report(population),
         conditional_logit=logit.report(population),
+        reduced_logit=reduced.report(population),
         sirius=_sirius_report(rows, population),
+    )
+
+
+def _log_loss_difference(
+    ratio: _HeldOut, logit: _HeldOut, seed: int
+) -> LogLossDifference:
+    """The :class:`LogLossDifference` over the unseen Features, from a seeded bootstrap.
+
+    A resample draws as many true InChIKeys as there are, with replacement,
+    and takes the mean over all the Features of the drawn ones.
+    """
+    rows = ratio.rows
+    unseen = ~rows.seen
+    difference = (logit.weights().truth_loss() - ratio.weights().truth_loss())[unseen]
+    _, molecule = np.unique(rows.true_inchikey[unseen], return_inverse=True)
+    n_features = np.bincount(molecule)
+    summed = np.bincount(molecule, weights=difference)
+    rng = np.random.default_rng(seed)
+    means = np.empty(BOOTSTRAP_RESAMPLES)
+    for i in range(BOOTSTRAP_RESAMPLES):
+        drawn = rng.integers(len(summed), size=len(summed))
+        means[i] = summed[drawn].sum() / n_features[drawn].sum()
+    lower, upper = np.percentile(means, _INTERVAL_PERCENTILES)
+    return LogLossDifference(
+        mean=float(np.mean(difference)), lower=float(lower), upper=float(upper)
     )
 
 
@@ -890,7 +998,7 @@ def evaluate_calibration(
     seed: int,
     progress: Callable[[int], None] | None = None,
 ) -> CalibrationReport:
-    """Cross-validate the likelihood ratio and the conditional logit on `features`.
+    """Cross-validate the likelihood ratio, the conditional and the reduced logit on `features`.
 
     Everything is fitted on unseen Features only. Features without candidates
     are excluded. The same `features` and `seed`
@@ -912,6 +1020,7 @@ def evaluate_calibration(
     logit_inputs = {mode: _logit_inputs(rows) for mode, rows in mode_rows.items()}
     ratios = {mode: _HeldOut(rows) for mode, rows in mode_rows.items()}
     logits = {mode: _HeldOut(rows) for mode, rows in mode_rows.items()}
+    reduced_logits = {mode: _HeldOut(rows) for mode, rows in mode_rows.items()}
     fold_rho: dict[str, list[float]] = {mode: [] for mode in mode_rows}
     for fold in range(FOLDS):
         for rows in mode_rows.values():
@@ -931,7 +1040,11 @@ def evaluate_calibration(
             )
             fold_rho[mode].append(float(np.exp(ln_rho)))
             ratios[mode].add_fold(fold, at_rho_1.scaled(ln_rho))
-            logits[mode].add_fold(fold, _fit_logit(rows, logit_inputs[mode], training))
+            inputs = logit_inputs[mode]
+            logits[mode].add_fold(fold, _fit_logit(rows, inputs, training))
+            reduced_logits[mode].add_fold(
+                fold, _fit_logit(rows, inputs.reduced(), training)
+            )
             if progress is not None:
                 progress(len(rows.csi_score))
 
@@ -939,7 +1052,7 @@ def evaluate_calibration(
     mass_bands: list[MassBandStats] = []
     modes: list[ModeReport] = []
     for mode, rows in mode_rows.items():
-        ratio, logit = ratios[mode], logits[mode]
+        ratio, logit, reduced = ratios[mode], logits[mode], reduced_logits[mode]
         truth_points += _truth_points(rows, ratio.log_weight, logit.log_weight)
         mass_bands += _mass_band_stats(rows, ratio.log_weight)
         modes.append(
@@ -947,8 +1060,9 @@ def evaluate_calibration(
                 ionization_mode=mode,
                 fold_rho=tuple(fold_rho[mode]),
                 rho=_fit_rho([ratio]),
-                unseen=_population_report(ratio, logit, ~rows.seen),
-                seen=_population_report(ratio, logit, rows.seen),
+                unseen=_population_report(ratio, logit, reduced, ~rows.seen),
+                seen=_population_report(ratio, logit, reduced, rows.seen),
+                log_loss_difference=_log_loss_difference(ratio, logit, seed),
             )
         )
     return CalibrationReport(

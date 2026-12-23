@@ -442,6 +442,194 @@ def test_ion_mass_does_not_change_the_likelihood_ratio_s_results() -> None:
     assert base.pooled_rho == shifted.pooled_rho
 
 
+def _features_with_unlisted_ones_marked_by(signal: str) -> list[EvalFeature]:
+    """Scores carry no signal; `signal` alone tells the Features without a correct assignment."""
+    rng = np.random.default_rng(8)
+    features = []
+    for mode in ("positive", "negative"):
+        for i in range(200):
+            unlisted = i % 2 == 0
+            size = 12 if unlisted and signal == "list length" else 3
+            feature = _feature(
+                rng,
+                index=i,
+                ionization_mode=mode,
+                correct_scores=[] if unlisted else [float(rng.normal())],
+                incorrect_scores=[
+                    float(x) for x in rng.normal(size=size if unlisted else size - 1)
+                ],
+            )
+            if unlisted and signal == "ion mass":
+                feature = replace(
+                    feature,
+                    candidates=tuple(
+                        replace(c, ion_mass=c.ion_mass + 1000.0)
+                        for c in feature.candidates
+                    ),
+                )
+            if signal == "Expansive search":
+                feature = replace(feature, expansive_search=unlisted)
+            features.append(feature)
+    return features
+
+
+@pytest.mark.parametrize("signal", ["list length", "ion mass", "Expansive search"])
+def test_only_the_full_logit_gains_from_the_inputs_the_reduced_one_drops(
+    signal: str,
+) -> None:
+    report = evaluate_calibration(
+        _features_with_unlisted_ones_marked_by(signal), seed=0
+    )
+
+    for mode in report.modes:
+        full, reduced = mode.unseen.conditional_logit, mode.unseen.reduced_logit
+        assert full.log_loss < reduced.log_loss - 0.2
+
+
+def test_ion_mass_and_expansive_search_do_not_change_the_reduced_logit_s_results() -> (
+    None
+):
+    """Ion mass and Expansive search tell unlisted truths in one set and nothing in the other."""
+    informative = [
+        replace(f, expansive_search=not any(c.correct for c in f.candidates))
+        for f in _features_with_unlisted_ones_marked_by("ion mass")
+    ]
+    constant = [
+        replace(
+            f,
+            expansive_search=False,
+            candidates=tuple(replace(c, ion_mass=300.0) for c in f.candidates),
+        )
+        for f in informative
+    ]
+
+    with_signal = evaluate_calibration(informative, seed=0)
+    without = evaluate_calibration(constant, seed=0)
+
+    for left, right in zip(with_signal.modes, without.modes, strict=True):
+        assert left.unseen.reduced_logit == right.unseen.reduced_logit
+        assert left.unseen.conditional_logit != right.unseen.conditional_logit
+
+
+def test_the_reduced_logit_still_uses_the_confidence_scores() -> None:
+    report = evaluate_calibration(_confidence_score_features(), seed=0)
+
+    for mode in report.modes:
+        reduced, ratio = mode.unseen.reduced_logit, mode.unseen.likelihood_ratio
+        assert reduced.log_loss < ratio.log_loss - 0.2
+
+
+def _without_a_gain_for_the_logit() -> list[EvalFeature]:
+    """The CSI score is all there is to use, and the likelihood ratio is the true one."""
+    return _gaussian_features(
+        {"positive": 0.25, "negative": 0.25},
+        list_sizes=[3],
+        correct_mean=1.0,
+        n_per_mode=200,
+    )
+
+
+def _of_mode(features: list[EvalFeature], ionization_mode: str) -> list[EvalFeature]:
+    return [f for f in features if f.ionization_mode == ionization_mode]
+
+
+def test_the_logit_wins_when_both_checks_pass_in_both_modes() -> None:
+    report = evaluate_calibration(_confidence_score_features(600), seed=0)
+
+    for mode in report.modes:
+        assert mode.log_loss_difference.upper < 0
+        assert mode.log_loss_check_passes
+        assert mode.rank_1_check_passes
+    assert report.logit_wins
+
+
+def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
+    report = evaluate_calibration(_without_a_gain_for_the_logit(), seed=0)
+
+    for mode in report.modes:
+        assert mode.log_loss_difference.upper > 0
+        assert not mode.log_loss_check_passes
+    assert not report.logit_wins
+
+
+def _one_molecule_with_half_the_features() -> list[EvalFeature]:
+    """Rank 1 is always right for one molecule's Features and always wrong for the others'.
+
+    No fold that scores that molecule has seen its like, and the other folds
+    learn too much from it, so rank 1 is mistrusted overall.
+    """
+    rng = np.random.default_rng(9)
+    features = []
+    for mode in ("positive", "negative"):
+        for i in range(200):
+            low, middle, high = sorted(float(x) for x in rng.normal(size=3))
+            one_molecule = i < 100
+            features.append(
+                _feature(
+                    rng,
+                    index=0 if one_molecule else i,
+                    ionization_mode=mode,
+                    correct_scores=[high if one_molecule else low],
+                    incorrect_scores=[middle, low if one_molecule else high],
+                )
+            )
+    return features
+
+
+def test_the_rank_1_check_fails_when_the_mean_posterior_is_off_the_fraction_correct() -> (
+    None
+):
+    report = evaluate_calibration(_one_molecule_with_half_the_features(), seed=0)
+
+    for mode in report.modes:
+        assert mode.unseen.sirius.rank_1_correct == 0.5
+        assert abs(mode.unseen.conditional_logit.mean_rank_1_posterior - 0.5) > 0.02
+        assert not mode.rank_1_check_passes
+    assert not report.logit_wins
+
+
+@pytest.mark.parametrize("failing", ["positive", "negative"])
+def test_one_failing_mode_prevents_a_win(failing: str) -> None:
+    passing = "negative" if failing == "positive" else "positive"
+    features = _of_mode(_confidence_score_features(600), passing) + _of_mode(
+        _without_a_gain_for_the_logit(), failing
+    )
+
+    report = evaluate_calibration(features, seed=0)
+
+    passes = {
+        mode.ionization_mode: mode.log_loss_check_passes and mode.rank_1_check_passes
+        for mode in report.modes
+    }
+    assert passes == {passing: True, failing: False}
+    assert not report.logit_wins
+
+
+def test_the_log_loss_difference_is_the_logit_s_less_the_likelihood_ratio_s() -> None:
+    report = evaluate_calibration(
+        _with_seen(_confidence_score_features(), every=3), seed=0
+    )
+
+    for mode in report.modes:
+        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        difference = mode.log_loss_difference
+        assert np.isclose(difference.mean, logit.log_loss - ratio.log_loss)
+        assert difference.lower < difference.mean < difference.upper
+
+
+def test_repeated_features_of_a_molecule_do_not_narrow_the_log_loss_interval() -> None:
+    """Were Features resampled rather than molecules, 9 copies of each would give a third of the width."""
+    features = _confidence_score_features()
+
+    once = evaluate_calibration(features, seed=0)
+    repeated = evaluate_calibration(features * 9, seed=0)
+
+    for one, many in zip(once.modes, repeated.modes, strict=True):
+        width = one.log_loss_difference.upper - one.log_loss_difference.lower
+        repeated_width = many.log_loss_difference.upper - many.log_loss_difference.lower
+        assert repeated_width > 0.7 * width
+
+
 def _with_seen(features: list[EvalFeature], every: int) -> list[EvalFeature]:
     """`features` with every `every`-th one, by position, marked as seen."""
     return [replace(f, seen=i % every == 0) for i, f in enumerate(features)]
@@ -487,6 +675,7 @@ def test_the_scores_of_seen_features_do_not_change_the_results_on_unseen_ones(
 
     for before, after in zip(base.modes, moved.modes, strict=True):
         assert after.unseen == before.unseen
+        assert after.log_loss_difference == before.log_loss_difference
         assert after.fold_rho == before.fold_rho
         assert after.rho == before.rho
         assert after.seen != before.seen

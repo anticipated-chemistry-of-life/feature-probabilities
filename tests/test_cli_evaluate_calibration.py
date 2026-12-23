@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from feature_probabilities import cli_evaluate_calibration, training_molecules
 from feature_probabilities.calibration_eval import (
     CalibrationReport,
+    LogLossDifference,
     MassBandStats,
     MethodReport,
     ModeReport,
@@ -198,12 +199,15 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
 
     assert result.exit_code == 0, result.output
     assert "conditional logit" in result.output
+    assert "reduced logit" in result.output
     assert "likelihood ratio" in result.output
     assert "SIRIUS ranking" in result.output
     assert "top-1 accuracy" in result.output
     for mode in ("positive", "negative"):
         assert f"Ionization mode: {mode}" in result.output
         assert f"rho, {mode} mode" in result.output
+        assert f"check 1, {mode} mode" in result.output
+        assert f"check 2, {mode} mode" in result.output
         assert (
             f"Unseen Features, {mode} mode: 15 (12 with a correct assignment, "
             "3 without)"
@@ -362,9 +366,25 @@ def _population(**overrides: object) -> PopulationReport:
         "n_listed": 6,
         "likelihood_ratio": _method_report(),
         "conditional_logit": _method_report(),
+        "reduced_logit": _method_report(),
         "sirius": SiriusReport(top_1=0.5, top_5=1.0, rank_1_correct=0.375),
     }
     return PopulationReport(**(values | overrides))
+
+
+def _mode_report(**overrides: object) -> ModeReport:
+    """A mode that passes both checks."""
+    values = {
+        "ionization_mode": "negative",
+        "fold_rho": (1.1, 1.3),
+        "rho": 1.25,
+        "unseen": _population(
+            conditional_logit=_method_report(mean_rank_1_posterior=0.385)
+        ),
+        "seen": _population(),
+        "log_loss_difference": LogLossDifference(-0.16, -0.2, -0.12),
+    }
+    return ModeReport(**(values | overrides))
 
 
 def _report(
@@ -388,19 +408,18 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
     )
     report = _report(
         modes=(
-            ModeReport(
-                ionization_mode="negative",
-                fold_rho=(1.1, 1.3),
-                rho=1.25,
+            _mode_report(
                 unseen=_population(
                     likelihood_ratio=_method_report(mean_rank_1_posterior=0.31),
                     conditional_logit=_method_report(mean_rank_1_posterior=0.42),
+                    reduced_logit=_method_report(mean_rank_1_posterior=0.43),
                 ),
                 seen=_population(
                     n_features=0,
                     n_listed=0,
                     likelihood_ratio=_method_report(**no_metrics),
                     conditional_logit=_method_report(**no_metrics),
+                    reduced_logit=_method_report(**no_metrics),
                     sirius=SiriusReport(None, None, None),
                 ),
             ),
@@ -420,14 +439,77 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
     assert cells("rank-1 candidate, mean posterior", unseen) == [
         "0.3100",
         "0.4200",
+        "0.4300",
         "n/a",
     ]
-    assert cells("rank-1 candidate, fraction correct", unseen) == ["0.3750"] * 3
+    assert cells("rank-1 candidate, fraction correct", unseen) == ["0.3750"] * 4
     for label in ("rank-1 candidate, fraction correct", "held-out log-loss"):
-        assert cells(label, seen) == ["n/a"] * 3
+        assert cells(label, seen) == ["n/a"] * 4
     assert cells("fold 2", lines) == ["rho", "1.3"]
     assert cells("rho, negative mode", lines) == ["1.25"]
     assert cells("rho, both modes", lines) == ["1.5"]
+
+
+#: Overrides of `_mode_report` that fail exactly one check.
+_FAILS_CHECK = {
+    1: {"log_loss_difference": LogLossDifference(-0.01, -0.03, 0.01)},
+    2: {
+        "unseen": _population(
+            conditional_logit=_method_report(mean_rank_1_posterior=0.3)
+        )
+    },
+}
+
+
+def _check_lines(output: str) -> dict[str, str]:
+    """What the report prints for each check and mode, by its label."""
+    lines = [line for line in output.splitlines() if line.startswith("check ")]
+    return {line[:22].strip(): line[22:].strip() for line in lines}
+
+
+def test_report_prints_each_check_with_its_numbers_and_a_win_when_all_pass() -> None:
+    report = _report(modes=(_mode_report(ionization_mode="positive"), _mode_report()))
+
+    output = format_report(report, seed=0)
+
+    checks = _check_lines(output)
+    assert list(checks) == [
+        "check 1, positive mode",
+        "check 2, positive mode",
+        "check 1, negative mode",
+        "check 2, negative mode",
+    ]
+    assert all(line.startswith("pass") for line in checks.values())
+    for number in ("-0.16", "-0.2", "-0.12"):
+        assert number in checks["check 1, negative mode"]
+    for number in ("0.3850", "0.3750", "+0.01"):
+        assert number in checks["check 2, negative mode"]
+    assert "The conditional logit wins" in output
+    assert "does not win" not in output
+
+
+@pytest.mark.parametrize("check", [1, 2])
+@pytest.mark.parametrize("mode", ["positive", "negative"])
+def test_report_prints_no_win_when_one_check_fails_in_one_mode(
+    check: int, mode: str
+) -> None:
+    report = _report(
+        modes=tuple(
+            _mode_report(
+                ionization_mode=m, **(_FAILS_CHECK[check] if m == mode else {})
+            )
+            for m in ("positive", "negative")
+        )
+    )
+
+    output = format_report(report, seed=0)
+
+    failed = [
+        label for label, line in _check_lines(output).items() if line.startswith("FAIL")
+    ]
+    assert failed == [f"check {check}, {mode} mode"]
+    assert "The conditional logit does not win" in output
+    assert "The conditional logit wins" not in output
 
 
 def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_points() -> (
