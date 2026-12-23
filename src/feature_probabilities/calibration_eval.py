@@ -125,7 +125,7 @@ class MethodReport:
     `top_1` and `top_5` are over Features with a correct assignment, ranking
     candidates only. `reliability` covers every held-out candidate row. The
     Unknown-molecule posteriors are over Features without a correct
-    assignment, None when there are none. `fitted_unknown_weight` is each
+    assignment, None when there are none. `fitted_unknown_scale` is each
     fold's c (baseline) or rho (likelihood ratio), in fold order. `log_loss`
     is the mean -ln posterior of the truth and `mean_rank_1_posterior` the
     mean posterior of SIRIUS's rank-1 candidate, both over all held-out
@@ -134,7 +134,7 @@ class MethodReport:
 
     top_1: float
     top_5: float
-    fitted_unknown_weight: tuple[float, ...]
+    fitted_unknown_scale: tuple[float, ...]
     reliability: tuple[ReliabilityBin, ...]
     mean_unknown_posterior: float | None
     median_unknown_posterior: float | None
@@ -361,6 +361,10 @@ def _log_density(kde: gaussian_kde, scores: NDArray[np.float64]) -> NDArray[np.f
     there are scores, the scores are evaluated exactly instead. `logpdf`
     rather than `pdf`: far from the training data a density underflows to
     0.0, whose log is -inf.
+
+    ADR 0004 rejects grid KDEs for calibration. This is not one: the density
+    stays the exact `gaussian_kde`, and the grid spans every score, so neither
+    density has a grid edge to differ at.
     """
     low, high = scores.min(), scores.max()
     bandwidth = float(np.sqrt(kde.covariance[0, 0]))
@@ -580,7 +584,7 @@ class _HeldOut:
         return MethodReport(
             top_1=float(np.mean(ranks <= 1)),
             top_5=float(np.mean(ranks <= 5)),
-            fitted_unknown_weight=tuple(self.scales),
+            fitted_unknown_scale=tuple(self.scales),
             reliability=_reliability(posteriors, rows.correct),
             mean_unknown_posterior=float(np.mean(unknown)) if unknown.size else None,
             median_unknown_posterior=float(np.median(unknown))

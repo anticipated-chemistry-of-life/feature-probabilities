@@ -276,7 +276,8 @@ Per Ionization mode, pooled over the held-out folds, the report gives:
   candidates only, ties broken by input order;
 - the rank-1 candidate (highest CSI:FingerID score), over all Features: its mean
   posterior under each weighting against the fraction that is correct. A mean
-  above the fraction means top hits are over-trusted, below it under-trusted;
+  above the fraction means rank-1 candidates are over-trusted, below it
+  under-trusted;
 - the mean and median Unknown-molecule posterior over Features without a
   correct assignment;
 - the held-out mean log-loss, and each fold's fitted c or ρ;

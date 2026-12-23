@@ -106,8 +106,8 @@ def test_rho_and_c_rise_with_the_share_of_features_without_a_correct_assignment(
     for few_mode, many_mode in zip(few.modes, many.modes, strict=True):
         assert many_mode.rho > few_mode.rho
         for method in ("baseline", "likelihood_ratio"):
-            assert np.mean(getattr(many_mode, method).fitted_unknown_weight) > np.mean(
-                getattr(few_mode, method).fitted_unknown_weight
+            assert np.mean(getattr(many_mode, method).fitted_unknown_scale) > np.mean(
+                getattr(few_mode, method).fitted_unknown_scale
             )
     assert many.pooled_rho > few.pooled_rho
 
@@ -166,7 +166,7 @@ def test_rho_is_the_unknown_weight_per_candidate_of_each_mode() -> None:
     )
     for mode, expected in ((positive, 1.0), (negative, 0.25)):
         assert np.isclose(mode.rho, expected, rtol=0.2)
-        for fitted in mode.likelihood_ratio.fitted_unknown_weight:
+        for fitted in mode.likelihood_ratio.fitted_unknown_scale:
             assert np.isclose(fitted, expected, rtol=0.3)
     assert negative.rho < report.pooled_rho < positive.rho
 

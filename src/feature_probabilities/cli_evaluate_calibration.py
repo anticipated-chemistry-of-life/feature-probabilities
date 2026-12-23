@@ -125,8 +125,8 @@ def _metric_rows(report: ModeReport) -> list[str]:
             _row(f"fitted c or rho, fold {fold}", f"c {c:.4g}", f"rho {rho:.4g}", "n/a")
             for fold, (c, rho) in enumerate(
                 zip(
-                    baseline.fitted_unknown_weight,
-                    ratio.fitted_unknown_weight,
+                    baseline.fitted_unknown_scale,
+                    ratio.fitted_unknown_scale,
                     strict=True,
                 ),
                 start=1,
@@ -245,10 +245,11 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
         ),
         _row("rho, both modes", f"{report.pooled_rho:.4g}"),
         (
-            "The value for both modes is for the MRF and is not used in this "
-            "comparison. Read it as a lower bound for field data, not an estimate: "
-            "ground truth structures are library compounds, which SIRIUS's structure "
-            "databases are more likely to contain."
+            "These are fitted on all held-out Features and are not used in the "
+            "comparison, which uses each mode's rho per fold above. The value for both "
+            "modes is for the MRF. Read it as a lower bound for field data, not an "
+            "estimate: ground truth structures are library compounds, which SIRIUS's "
+            "structure databases are more likely to contain."
         ),
         "",
     ]

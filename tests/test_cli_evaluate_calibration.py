@@ -239,7 +239,7 @@ def _method_report(**overrides: float) -> MethodReport:
     values = {
         "top_1": 0.5,
         "top_5": 1.0,
-        "fitted_unknown_weight": (1.0,),
+        "fitted_unknown_scale": (1.0,),
         "reliability": (),
         "mean_unknown_posterior": None,
         "median_unknown_posterior": None,
