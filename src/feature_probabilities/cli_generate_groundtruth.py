@@ -90,6 +90,7 @@ from feature_probabilities.run_cache import (
 )
 from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
+    OutdatedDatabaseError,
     UnknownStoredAdductError,
     create_database,
 )
@@ -116,6 +117,7 @@ _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
     MsnlibFetchError,
     MsnlibParseError,
+    OutdatedDatabaseError,
     RunCacheError,
     SiriusCredentialsError,
     SiriusShutdownError,

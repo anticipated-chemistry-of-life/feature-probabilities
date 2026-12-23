@@ -86,6 +86,19 @@ An existing database is not migrated when the version number changes:
 regenerate it into a fresh database, running `generate-groundtruth`, then
 `fit-kde`, then `annotate`.
 
+## Database layout
+
+Every command that opens a database (`generate-groundtruth`, `fit-kde`,
+`evaluate-calibration`, `annotate` and `export-scores`) first compares its
+columns and closed enums with the current schema. A database written by a
+version of the code with another layout is refused, before any SIRIUS work,
+with an error that names it and the columns that differ. It is left unchanged,
+so it can still be queried, and it is not migrated (ADR 0007): regenerate it
+into a new database, running `generate-groundtruth`, then `fit-kde`, then
+`annotate`. A new or empty database is created normally by the commands that
+write one. The one difference that is not refused is a narrower `adduct` enum
+(below).
+
 ## Adduct enum
 
 Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
@@ -153,9 +166,6 @@ A database created before MSnLib ground truth is not migrated: delete it
 and rerun `generate-groundtruth` and `annotate` (ADR 0002). Ground truth
 runs from before measured MS1 are not replaced by a rerun, and `fit-kde`
 reads every ground truth run: regenerate into a fresh database (ADR 0003).
-A database created before True adducts lacks `features.true_adduct`, which
-every command reads: regenerate it into a fresh database, running
-`generate-groundtruth`, then `fit-kde`, then `annotate`.
 
 ## Calibration
 

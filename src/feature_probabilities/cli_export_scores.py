@@ -43,6 +43,7 @@ from feature_probabilities.metadata import (
 )
 from feature_probabilities.schema import (
     Extract,
+    OutdatedDatabaseError,
     SiriusRun,
     Species,
     open_database_read_only,
@@ -440,6 +441,7 @@ def main(
         MetadataError,
         MzmlDirectoryError,
         NoKdeModelError,
+        OutdatedDatabaseError,
     ) as exc:
         raise click.ClickException(str(exc)) from exc
 
