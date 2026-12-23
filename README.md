@@ -242,33 +242,62 @@ column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
 reports only top-1, top-5 and how often its rank-1 candidate is correct (it has
 no weights, so no posterior or log-loss). It takes `--config`, `--db`,
 `--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
-and prints both methods side by side, per Ionization mode. It writes nothing unless `--plot` is
-given: no artifact, no `kde_models` row, no file. `--plot PATH` writes exactly
-that one file, in the format its extension names (`.png`, `.pdf`, `.svg`, ...;
+and prints both methods side by side, per Ionization mode and for seen and
+unseen Features apart. Besides the cached training structures below, it writes
+nothing unless `--plot` is given: no artifact, no `kde_models` row, no file.
+`--plot PATH` writes exactly that one file, in the format its extension names
+(`.png`, `.pdf`, `.svg`, ...;
 a path without one is rejected before the run): one panel per Ionization mode
 plotting the truth points described below against the identity line y = x, on
 linear axes sharing limits set from the finite points. A mode with no finite
 point gets an empty panel titled "no data". With no ground truth in the DB it
 fails and points at `generate-groundtruth`.
 
-Each distinct true InChIKey goes to exactly one of 5 folds by a seeded
-shuffle. In every fold both densities are refitted on the training Features
-with the function `fit-kde` uses, so the incorrect density is subsampled from
-training rows only. Weights are w_j = g1_j / g0_j (likelihood ratio) or
+A Feature is **seen** when its true structure is a Training molecule, one of the
+structures SIRIUS trained CSI:FingerID on, and **unseen** otherwise. Training
+molecules appearing as wrong candidates do not make a Feature seen. SIRIUS
+publishes one list of training structures per CSI:FingerID predictor (1 and 2);
+a structure on either counts in both Ionization modes, compared by InChIKey first
+block. It is not confirmed that the lists match the models of the installed
+SIRIUS, so "unseen" means absent from the published lists. The first run
+downloads both lists (7 MB) into
+`~/.cache/feature-probabilities/training-structures/`; later runs work offline.
+Their SHA-256, over the decompressed content, are pinned in `config.toml`, which
+only `evaluate-calibration` needs:
+
+```toml
+[training_structures]
+predictor_1_sha256 = "..."
+predictor_2_sha256 = "..."
+```
+
+A missing key, a failed download, a list with another checksum or an InChI RDKit
+cannot convert fails the run before the ground truth is read, and no partial
+file is left. A cached list that does not match the pinned checksum is downloaded
+again.
+
+Each distinct true InChIKey, seen or unseen, goes to exactly one of 5 folds by a
+seeded shuffle. In every fold both densities are refitted on the unseen training
+Features with the function `fit-kde` uses, so the incorrect density is
+subsampled from their rows only; all held-out Features are scored. Nothing is
+ever fitted on a seen Feature. Weights are w_j = g1_j / g0_j (likelihood ratio) or
 w_j = g1_j / max_k g1_k (baseline), with a uniform prior over candidates. With
 unknown weight v, a candidate's posterior is w_j / (Σw + v) and the Unknown
 molecule's is v / (Σw + v). The likelihood ratio uses v = ρ·n_f, n_f being the
 number of the Feature's candidates; the baseline uses one constant, v = c. ρ and
-c are fitted per Ionization mode and fold on the training Features, by a bounded
-1-D search over ln ρ or ln c minimising the mean −ln posterior of the truth (the
-Unknown molecule for a Feature without a correct assignment).
+c are fitted per Ionization mode and fold on the unseen training Features, by a
+bounded 1-D search over ln ρ or ln c minimising the mean −ln posterior of the
+truth (the Unknown molecule for a Feature without a correct assignment).
 
 Within the evaluation, a density is interpolated linearly in log space from an
-exactly evaluated grid over the score range, 25 points per kernel bandwidth.
-When that grid would need at least as many points as there are candidates, they
-are evaluated exactly. `fit-kde` and `annotate` always evaluate exactly.
+exactly evaluated grid over the score range, 25 points per kernel bandwidth,
+separately for seen and unseen Features. When that grid would need at least as
+many points as there are candidates, they are evaluated exactly. `fit-kde` and
+`annotate` always evaluate exactly.
 
-Per Ionization mode, pooled over the held-out folds, the report gives:
+Per Ionization mode, the report gives each fold's fitted c and ρ, then, for
+unseen and for seen Features separately, pooled over the held-out folds (`n/a`
+for a metric over no Features):
 
 - the number of Features, and the percentage without a correct assignment
   (truth not in Top-k);
@@ -280,20 +309,20 @@ Per Ionization mode, pooled over the held-out folds, the report gives:
   under-trusted;
 - the mean and median Unknown-molecule posterior over Features without a
   correct assignment;
-- the held-out mean log-loss, and each fold's fitted c or ρ;
+- the held-out mean log-loss;
 - a 10-bin equal-width reliability table over all held-out candidate rows:
   count, mean posterior, fraction correct.
 
 After the modes, the report gives:
 
 - the fitted ρ (`rho`) per Ionization mode, and one ρ over both modes for the
-  MRF, which takes a single value. Each is fitted on all held-out likelihood
-  ratios at once, and none is used in the comparison, which uses the ρ of each
-  mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
+  MRF, which takes a single value. Each is fitted on all unseen Features'
+  held-out likelihood ratios at once, and none is used in the comparison, which
+  uses the ρ of each mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
   truth structures are library compounds, which SIRIUS's structure databases are
   more likely to contain;
-- where the truth sits under each weighting: for every Feature with a correct
-  assignment, one point x = ln(g1 / max g1) and y = ln(LR / max LR), LR =
+- where the truth sits under each weighting: for every unseen Feature with a
+  correct assignment, one point x = ln(g1 / max g1) and y = ln(LR / max LR), LR =
   g1 / g0, both against the Feature's own candidates (with several correct
   candidates, the best-weighted one under each weighting). Both are ≤ 0, and 0
   means that weighting ranks the truth first. The report gives the share of
@@ -305,21 +334,22 @@ After the modes, the report gives:
   The shares only say how the truth ranks: the normalization by the Feature's
   best row removes the likelihood ratio's absolute scale, which is what
   weighs the Unknown molecule, so they say nothing about calibration.
-- a mass-band table per Ionization mode, over the held-out incorrect rows
-  pooled over all folds, in three ion-mass bands: <600, 600–1000 and ≥1000 Da
-  (a band's lower edge is inclusive). Each band gives the number of rows, the
+- a mass-band table per Ionization mode, over the held-out incorrect rows of
+  unseen Features pooled over all folds, in three ion-mass bands: <600, 600–1000
+  and ≥1000 Da (a band's lower edge is inclusive). Each band gives the number of rows, the
   mean of g1/g0 (computed in log space, as log-sum-exp minus ln n) and the
   maximum ln(g1/g0); a band with no incorrect rows shows `n/a`. For incorrect
   rows E_g0[g1/g0] = 1, so a mean far from 1 means the fitted densities
   disagree with the held-out rows in that band, and a large maximum makes a
   tail blow-up visible at once. Under the score-only model (ADR 0006) a mean
-  of about 1.5–2.3 in the 600 Da and above bands is the accepted bias of
-  fitting on score alone; a mean far outside that, or one in the <600 Da band
-  far from 1, is a problem.
+  of about 1.5–2.3 in the 600 Da and above bands, measured over seen and unseen
+  Features together, is the accepted bias of fitting on score alone; a mean far
+  outside that, or one in the <600 Da band far from 1, is a problem.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
-InChIKeys, or a training split left without an Ionization mode's correct or
-incorrect candidates, fails the run.
+InChIKeys fails the run. So does a training split whose unseen Features leave an
+Ionization mode fewer than two distinct scores of correct or of incorrect
+candidates: the error names the mode and points at `generate-groundtruth`.
 
 ## Annotate
 

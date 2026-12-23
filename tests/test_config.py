@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from feature_probabilities.adduct import resolve_adduct
-from feature_probabilities.config import Config, ConfigError, load_config
+from feature_probabilities.config import (
+    Config,
+    ConfigError,
+    load_config,
+    training_structure_checksums,
+)
 
 SAMPLE_TOML = """
 db_path = "db/database.duckdb"
@@ -153,6 +158,45 @@ def test_spectra_per_ionization_mode_that_is_not_a_positive_integer_raises(
         load_config(config_path)
 
 
+def test_training_structure_checksums_are_read_per_predictor(tmp_path: Path) -> None:
+    config_path = write_config(
+        tmp_path,
+        text=SAMPLE_TOML
+        + """
+[training_structures]
+predictor_1_sha256 = "aaa"
+predictor_2_sha256 = "bbb"
+""",
+    )
+
+    checksums = training_structure_checksums(load_config(config_path))
+
+    assert checksums == {1: "aaa", 2: "bbb"}
+
+
+@pytest.mark.parametrize(
+    ("section", "missing"),
+    [
+        ("", ["predictor_1_sha256", "predictor_2_sha256"]),
+        (
+            '[training_structures]\npredictor_1_sha256 = "aaa"\n',
+            ["predictor_2_sha256"],
+        ),
+    ],
+)
+def test_a_missing_training_structure_checksum_is_named_only_when_asked_for(
+    tmp_path: Path, section: str, missing: list[str]
+) -> None:
+    """Commands that need no Training molecules load the same config without error."""
+    config = load_config(write_config(tmp_path, text=SAMPLE_TOML + section))
+
+    with pytest.raises(ConfigError, match="training_structures") as error:
+        training_structure_checksums(config)
+
+    named = [f"predictor_{n}_sha256" for n in (1, 2)]
+    assert [key for key in named if key in str(error.value)] == missing
+
+
 def test_checked_in_repo_config_loads_successfully() -> None:
     repo_config_path = Path(__file__).parent.parent / "config.toml"
 
@@ -160,6 +204,7 @@ def test_checked_in_repo_config_loads_successfully() -> None:
 
     assert isinstance(config, Config)
     assert config.db_path
+    assert set(training_structure_checksums(config)) == {1, 2}
 
 
 def test_every_checked_in_config_adduct_has_an_adduct_enum_value() -> None:

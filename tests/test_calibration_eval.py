@@ -9,15 +9,19 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from feature_probabilities.calibration_eval import (
     EvalCandidate,
     EvalFeature,
     IdentityShares,
+    NoUsableUnseenFeaturesError,
     TruthPoint,
+    eval_features,
     evaluate_calibration,
     identity_shares,
 )
+from feature_probabilities.groundtruth import GroundTruthAnnotationRow
 
 
 def _feature(
@@ -27,6 +31,7 @@ def _feature(
     ionization_mode: str,
     correct_scores: list[float],
     incorrect_scores: list[float],
+    seen: bool = False,
 ) -> EvalFeature:
     """A Feature at a random ion mass; correct candidates first, then incorrect ones.
 
@@ -39,6 +44,7 @@ def _feature(
     return EvalFeature(
         true_inchikey=f"{ionization_mode[0].upper()}{index:013d}",
         ionization_mode=ionization_mode,
+        seen=seen,
         candidates=tuple(candidates),
     )
 
@@ -72,7 +78,7 @@ def test_likelihood_ratio_beats_baseline_top_1_when_incorrect_candidates_crowd_t
     report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
 
     for mode in report.modes:
-        assert mode.likelihood_ratio.top_1 > mode.baseline.top_1 + 0.2
+        assert mode.unseen.likelihood_ratio.top_1 > mode.unseen.baseline.top_1 + 0.2
 
 
 def _features_with_unlisted_share(
@@ -105,10 +111,8 @@ def test_rho_and_c_rise_with_the_share_of_features_without_a_correct_assignment(
 
     for few_mode, many_mode in zip(few.modes, many.modes, strict=True):
         assert many_mode.rho > few_mode.rho
-        for method in ("baseline", "likelihood_ratio"):
-            assert np.mean(getattr(many_mode, method).fitted_unknown_scale) > np.mean(
-                getattr(few_mode, method).fitted_unknown_scale
-            )
+        assert np.mean(many_mode.fold_c) > np.mean(few_mode.fold_c)
+        assert np.mean(many_mode.fold_rho) > np.mean(few_mode.fold_rho)
     assert many.pooled_rho > few.pooled_rho
 
 
@@ -166,7 +170,7 @@ def test_rho_is_the_unknown_weight_per_candidate_of_each_mode() -> None:
     )
     for mode, expected in ((positive, 1.0), (negative, 0.25)):
         assert np.isclose(mode.rho, expected, rtol=0.2)
-        for fitted in mode.likelihood_ratio.fitted_unknown_scale:
+        for fitted in mode.fold_rho:
             assert np.isclose(fitted, expected, rtol=0.3)
     assert negative.rho < report.pooled_rho < positive.rho
 
@@ -193,7 +197,7 @@ def test_log_loss_on_many_candidates_matches_the_true_likelihood_ratio() -> None
             truth = feature.candidates[0].correct
             weight = ratios[0] if truth else unknown
             losses.append(-np.log(weight / (sum(ratios) + unknown)))
-        assert abs(mode.likelihood_ratio.log_loss - np.mean(losses)) < 0.01
+        assert abs(mode.unseen.likelihood_ratio.log_loss - np.mean(losses)) < 0.01
 
 
 def test_rank_1_correctness_is_predicted_and_observed_over_every_feature() -> None:
@@ -208,16 +212,17 @@ def test_rank_1_correctness_is_predicted_and_observed_over_every_feature() -> No
     report = evaluate_calibration(features, seed=0)
 
     for mode in report.modes:
-        assert abs(mode.likelihood_ratio.mean_rank_1_posterior - 0.125) < 0.02
-        assert abs(mode.sirius.rank_1_correct - 0.125) < 0.04
+        assert abs(mode.unseen.likelihood_ratio.mean_rank_1_posterior - 0.125) < 0.02
+        assert abs(mode.unseen.sirius.rank_1_correct - 0.125) < 0.04
 
 
 def test_report_counts_features_and_the_share_without_a_correct_assignment() -> None:
     report = evaluate_calibration(_features_with_unlisted_share(0.25), seed=0)
 
     for mode in report.modes:
-        assert (mode.n_features, mode.n_listed, mode.n_unlisted) == (60, 45, 15)
-        assert mode.unlisted_share == 0.25
+        unseen = mode.unseen
+        assert (unseen.n_features, unseen.n_listed, unseen.n_unlisted) == (60, 45, 15)
+        assert unseen.unlisted_share == 0.25
 
 
 def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -> None:
@@ -231,7 +236,7 @@ def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -
             for feature in features
             if feature.ionization_mode == mode.ionization_mode
         )
-        for method in (mode.baseline, mode.likelihood_ratio):
+        for method in (mode.unseen.baseline, mode.unseen.likelihood_ratio):
             assert len(method.reliability) == 10
             assert sum(bin_.count for bin_ in method.reliability) == n_candidates
 
@@ -260,9 +265,9 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
     report = evaluate_calibration(features, seed=0)
 
     for mode in report.modes:
-        assert mode.sirius.top_1 == 0.6
-        assert mode.sirius.top_5 == 1.0
-        assert mode.sirius.rank_1_correct == 0.6
+        assert mode.unseen.sirius.top_1 == 0.6
+        assert mode.unseen.sirius.top_5 == 1.0
+        assert mode.unseen.sirius.rank_1_correct == 0.6
 
 
 def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihood_ratio_promotes_the_truth() -> (
@@ -270,7 +275,9 @@ def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihoo
 ):
     report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
 
-    assert len(report.truth_points) == sum(mode.n_listed for mode in report.modes)
+    assert len(report.truth_points) == sum(
+        mode.unseen.n_listed for mode in report.modes
+    )
     for key in ("positive", "negative", "overall"):
         shares = report.identity_shares[key]
         assert shares.n + shares.n_non_finite == sum(
@@ -304,6 +311,153 @@ def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
     assert base.truth_points == shifted.truth_points
     assert base.modes == shifted.modes
     assert base.pooled_rho == shifted.pooled_rho
+
+
+def _with_seen(features: list[EvalFeature], every: int) -> list[EvalFeature]:
+    """`features` with every `every`-th one, by position, marked as seen."""
+    return [replace(f, seen=i % every == 0) for i, f in enumerate(features)]
+
+
+def _with_seen_scores_moved(features: list[EvalFeature]) -> list[EvalFeature]:
+    """`features` with the CSI scores of the seen ones reversed and spread far apart."""
+    return [
+        replace(
+            feature,
+            candidates=tuple(
+                replace(c, csi_score=-20.0 * c.csi_score) for c in feature.candidates
+            ),
+        )
+        if feature.seen
+        else feature
+        for feature in features
+    ]
+
+
+@pytest.mark.parametrize("n_per_mode", [60, 600])
+def test_the_scores_of_seen_features_do_not_change_the_results_on_unseen_ones(
+    n_per_mode: int,
+) -> None:
+    """Also with enough candidates that the densities are interpolated."""
+    features = _with_seen(
+        _gaussian_features(
+            {"positive": 0.25, "negative": 0.25},
+            list_sizes=[4],
+            correct_mean=1.0,
+            n_per_mode=n_per_mode,
+        ),
+        every=3,
+    )
+
+    base = evaluate_calibration(features, seed=0)
+    moved = evaluate_calibration(_with_seen_scores_moved(features), seed=0)
+
+    for before, after in zip(base.modes, moved.modes, strict=True):
+        assert after.unseen == before.unseen
+        assert after.fold_c == before.fold_c
+        assert after.fold_rho == before.fold_rho
+        assert after.rho == before.rho
+        assert after.seen != before.seen
+    assert moved.pooled_rho == base.pooled_rho
+    assert moved.truth_points == base.truth_points
+    assert moved.mass_bands == base.mass_bands
+
+
+def test_seen_and_unseen_features_are_each_counted_and_scored_apart() -> None:
+    """Unseen: every truth ranks first. Seen: half unlisted, half ranked last of 4."""
+    rng = np.random.default_rng(5)
+    features = []
+    for mode in ("positive", "negative"):
+        for i in range(40):
+            seen = i < 10
+            correct = [float(rng.normal(-5.0 if seen else 5.0, 0.1))]
+            features.append(
+                _feature(
+                    rng,
+                    index=i,
+                    ionization_mode=mode,
+                    correct_scores=[] if i < 5 else correct,
+                    incorrect_scores=[float(x) for x in rng.normal(0.0, 1.0, 3)],
+                    seen=seen,
+                )
+            )
+
+    report = evaluate_calibration(features, seed=0)
+
+    for mode in report.modes:
+        assert (mode.unseen.n_features, mode.unseen.n_listed) == (30, 30)
+        assert (mode.seen.n_features, mode.seen.n_listed) == (10, 5)
+        assert mode.unseen.sirius.top_1 == 1.0
+        assert mode.seen.sirius.top_1 == 0.0
+        assert mode.seen.sirius.top_5 == 1.0
+        assert mode.unseen.unlisted_share == 0.0
+        assert mode.seen.unlisted_share == 0.5
+        ratio = mode.seen.likelihood_ratio
+        assert sum(bin_.count for bin_ in ratio.reliability) == 5 * 3 + 5 * 4
+        assert ratio.log_loss > mode.unseen.likelihood_ratio.log_loss
+    assert len(report.truth_points) == 2 * 30
+    assert sum(band.n for band in report.mass_bands) == 2 * 30 * 3
+
+
+def test_a_mode_without_seen_features_reports_zero_of_them_and_no_metrics() -> None:
+    report = evaluate_calibration(_features_with_unlisted_share(0.2), seed=0)
+
+    for mode in report.modes:
+        assert mode.seen.n_features == 0
+        assert mode.seen.unlisted_share is None
+        assert mode.seen.sirius.top_1 is None
+        assert mode.seen.likelihood_ratio.log_loss is None
+
+
+@pytest.mark.parametrize("unusable", ["absent", "all seen", "all unlisted", "one left"])
+def test_a_mode_without_usable_unseen_features_fails_naming_the_mode(
+    unusable: str,
+) -> None:
+    features = []
+    for i, feature in enumerate(_features_with_unlisted_share(0.0)):
+        if feature.ionization_mode == "negative":
+            if unusable == "absent":
+                continue
+            if unusable == "all unlisted":
+                incorrect = tuple(c for c in feature.candidates if not c.correct)
+                feature = replace(feature, candidates=incorrect)
+            if unusable == "all seen" or (unusable == "one left" and i != 60):
+                feature = replace(feature, seen=True)
+        features.append(feature)
+
+    with pytest.raises(NoUsableUnseenFeaturesError, match="negative") as error:
+        evaluate_calibration(features, seed=0)
+
+    assert "positive" not in str(error.value)
+    assert "generate-groundtruth" in str(error.value)
+
+
+def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> None:
+    def row(
+        feature_id: int, true_inchikey: str, candidate: str
+    ) -> GroundTruthAnnotationRow:
+        return GroundTruthAnnotationRow(
+            feature_id=feature_id,
+            candidate_inchikey=candidate,
+            true_inchikey=true_inchikey,
+            adduct="[M + H]+",
+            ionization_mode="positive",
+            ion_mass=300.0,
+            csi_score=-100.0,
+        )
+
+    features = eval_features(
+        [
+            row(1, "TRAINING", "OTHER"),
+            row(2, "NOVEL", "TRAINING"),
+            row(2, "NOVEL", "NOVEL"),
+        ],
+        frozenset({"TRAINING"}),
+    )
+
+    assert {f.true_inchikey: f.seen for f in features} == {
+        "TRAINING": True,
+        "NOVEL": False,
+    }
 
 
 def test_a_mode_without_truth_points_has_no_shares() -> None:
@@ -355,6 +509,7 @@ def _mass_independent_features(
                     EvalFeature(
                         true_inchikey=f"{mode[0].upper()}{mass_index}{i:012d}",
                         ionization_mode=mode,
+                        seen=False,
                         candidates=tuple(candidates),
                     )
                 )

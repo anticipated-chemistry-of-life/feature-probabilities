@@ -1,13 +1,16 @@
 """``evaluate-calibration``: held-out comparison of two ways to weight a Feature's candidates.
 
-Reads the ground-truth rows already in the DB the way `fit-kde` does
+Fetches the Training molecules first (`training_molecules`, a download on the
+first run only), so a problem with them shows before the long part. Then reads
+the ground-truth rows already in the DB the way `fit-kde` does
 (`cli_fit_kde.read_ground_truth_rows`), cross-validates the best-row baseline
 against the likelihood ratio (`calibration_eval.evaluate_calibration`, issues
-#38 and #83) and prints both side by side to stdout, per Ionization mode, with
-the fitted rho (the likelihood ratio's unknown weight per candidate) and where
-each held-out truth sits under the two weightings (above, on or below y = x).
-Read-only by default: the DB is opened read-only, and no artifact, `kde_models` row or file
-is written. Only `--plot PATH` writes, and only that one file: the truth points
+#38 and #83) and prints both side by side to stdout, per Ionization mode and
+for seen and unseen Features apart, with the fitted rho (the likelihood ratio's
+unknown weight per candidate) and where each unseen held-out truth sits under
+the two weightings (above, on or below y = x). Everything is fitted on unseen
+Features only. The DB is opened read-only, and beyond the cached training
+structures no artifact, `kde_models` row or file is written. Only `--plot PATH` writes, and only that one file: the truth points
 of each Ionization mode against the identity line, in the format named by the
 file extension (:func:`truth_points_figure`).
 
@@ -33,6 +36,8 @@ from feature_probabilities.calibration_eval import (
     MassBandStats,
     MethodReport,
     ModeReport,
+    NoUsableUnseenFeaturesError,
+    PopulationReport,
     TooFewMoleculesError,
     TruthPoint,
     eval_features,
@@ -46,22 +51,29 @@ from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
     ConfigError,
     load_config,
+    training_structure_checksums,
 )
 from feature_probabilities.groundtruth import GroundTruthAnnotationRow
-from feature_probabilities.kde import IONIZATION_MODES, EmptyStratumError
+from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.schema import (
     OutdatedDatabaseError,
     open_database_read_only,
+)
+from feature_probabilities.training_molecules import (
+    TRAINING_STRUCTURES_CACHE_DIR,
+    TrainingStructuresError,
+    fetch_training_molecules,
 )
 
 #: Every error this CLI's `main` treats as a clean, actionable failure
 #: rather than a raw traceback.
 _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
-    EmptyStratumError,
     NoGroundTruthDataError,
+    NoUsableUnseenFeaturesError,
     OutdatedDatabaseError,
     TooFewMoleculesError,
+    TrainingStructuresError,
 )
 
 _NO_GROUND_TRUTH = (
@@ -102,7 +114,7 @@ def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
     ).rstrip()
 
 
-def _metric_rows(report: ModeReport) -> list[str]:
+def _metric_rows(report: PopulationReport) -> list[str]:
     baseline, ratio, sirius = report.baseline, report.likelihood_ratio, report.sirius
 
     def both(label: str, field: str, *, sirius_value: float | None = None) -> str:
@@ -121,17 +133,6 @@ def _metric_rows(report: ModeReport) -> list[str]:
         both("mean Unknown-molecule posterior", "mean_unknown_posterior"),
         both("median Unknown-molecule posterior", "median_unknown_posterior"),
         both("held-out log-loss", "log_loss"),
-        *(
-            _row(f"fitted c or rho, fold {fold}", f"c {c:.4g}", f"rho {rho:.4g}", "n/a")
-            for fold, (c, rho) in enumerate(
-                zip(
-                    baseline.fitted_unknown_scale,
-                    ratio.fitted_unknown_scale,
-                    strict=True,
-                ),
-                start=1,
-            )
-        ),
     ]
 
 
@@ -207,17 +208,17 @@ def _mass_band_lines(bands: Sequence[MassBandStats]) -> list[str]:
     return lines
 
 
-def _mode_lines(report: ModeReport) -> list[str]:
-    """One Ionization mode's metrics and reliability table."""
+def _population_lines(name: str, mode: str, report: PopulationReport) -> list[str]:
+    """One population's metrics and reliability table."""
+    share = report.unlisted_share
     return [
-        f"Ionization mode: {report.ionization_mode}",
         (
-            f"{report.n_features} Features ({report.n_listed} with a correct "
-            f"assignment, {report.n_unlisted} without)"
+            f"{name} Features, {mode} mode: {report.n_features} ({report.n_listed} "
+            f"with a correct assignment, {report.n_unlisted} without)"
         ),
         (
             "Features without a correct assignment (truth not in Top-k): "
-            f"{100 * report.unlisted_share:.1f} %"
+            + ("n/a" if share is None else f"{100 * share:.1f} %")
         ),
         "",
         _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
@@ -233,6 +234,26 @@ def _mode_lines(report: ModeReport) -> list[str]:
     ]
 
 
+def _mode_lines(report: ModeReport) -> list[str]:
+    """One Ionization mode's fitted scales, then its unseen and its seen Features."""
+    mode = report.ionization_mode
+    return [
+        f"Ionization mode: {mode}",
+        "",
+        "Fitted on the unseen training Features of each fold:",
+        _row("", "baseline", "likelihood ratio"),
+        *(
+            _row(f"fold {fold}", f"c {c:.4g}", f"rho {rho:.4g}")
+            for fold, (c, rho) in enumerate(
+                zip(report.fold_c, report.fold_rho, strict=True), start=1
+            )
+        ),
+        "",
+        *_population_lines("Unseen", mode, report.unseen),
+        *_population_lines("Seen", mode, report.seen),
+    ]
+
+
 def _rho_lines(report: CalibrationReport) -> list[str]:
     return [
         (
@@ -245,7 +266,7 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
         ),
         _row("rho, both modes", f"{report.pooled_rho:.4g}"),
         (
-            "These are fitted on all held-out Features and are not used in the "
+            "These are fitted on all unseen held-out Features and are not used in the "
             "comparison, which uses each mode's rho per fold above. The value for both "
             "modes is for the MRF. Read it as a lower bound for field data, not an "
             "estimate: ground truth structures are library compounds, which SIRIUS's "
@@ -256,15 +277,20 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
 
 
 def format_report(report: CalibrationReport, *, seed: int) -> str:
-    """Both methods side by side, per Ionization mode, then what spans the modes."""
+    """Both methods side by side, per Ionization mode and population, then what spans the modes."""
     return "\n".join(
         [
             f"Held-out evaluation, {report.folds} folds, seed {seed}.",
+            (
+                "A Feature is seen when its true structure is a Training molecule "
+                "(on one of SIRIUS's published lists of CSI:FingerID training "
+                "structures), unseen otherwise. Nothing is fitted on seen Features."
+            ),
             "",
             *(line for mode in report.modes for line in _mode_lines(mode)),
             *_rho_lines(report),
             (
-                "Truth position, likelihood ratio against baseline "
+                "Truth position over unseen Features, likelihood ratio against baseline "
                 "(above y = x: the likelihood ratio puts the truth closer to the top):"
             ),
             _row(
@@ -279,7 +305,7 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
             *_shares_rows(report.identity_shares),
             "",
             (
-                "Held-out incorrect rows by ion-mass band "
+                "Held-out incorrect rows of unseen Features by ion-mass band "
                 "(the mean of g1/g0 should be about 1):"
             ),
             *_mass_band_lines(report.mass_bands),
@@ -322,7 +348,7 @@ def truth_points_figure(points: Sequence[TruthPoint]) -> Figure:
         ax.plot([low, high], [low, high], color="grey", linewidth=1, label="y = x")
         if finite:
             ax.scatter([p.x for p in finite], [p.y for p in finite], s=8, alpha=0.5)
-            ax.set_title(f"{mode} (n = {len(finite)})")
+            ax.set_title(f"{mode}, unseen Features (n = {len(finite)})")
         else:
             ax.set_title(f"{mode}: no data")
         ax.set_xlim(low, high)
@@ -383,7 +409,7 @@ def _check_plot_path(
     default=None,
     callback=_check_plot_path,
     help=(
-        "Write the truth points against y = x, one panel per Ionization mode, "
+        "Write the unseen Features' truth points against y = x, one panel per Ionization mode, "
         "to this file; the extension sets the format (.png, .pdf, .svg, ...)."
     ),
 )
@@ -396,7 +422,10 @@ def main(
             config_path if config_path is not None else DEFAULT_CONFIG_PATH,
             overrides={"db_path": db_path},
         )
-        features = eval_features(_read_ground_truth(config.db_path))
+        training_molecules = fetch_training_molecules(
+            training_structure_checksums(config), TRAINING_STRUCTURES_CACHE_DIR
+        )
+        features = eval_features(_read_ground_truth(config.db_path), training_molecules)
         if not features:
             raise NoGroundTruthDataError(_NO_GROUND_TRUTH)
         total_rows = FOLDS * sum(len(f.candidates) for f in features)

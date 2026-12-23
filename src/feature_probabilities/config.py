@@ -18,6 +18,10 @@ The optional ``[smoke_test]`` section configures every CLI's ``--smoke-test``
 mode (:class:`SmokeTestConfig`, :func:`for_smoke_test`); when present, every
 one of its keys is required.
 
+The ``[training_structures]`` section holds the checksums only
+``evaluate-calibration`` needs, so loading does not check it;
+:func:`training_structure_checksums` does.
+
 A missing or malformed config file raises :class:`ConfigError` with an
 actionable message instead of letting a raw ``tomllib`` traceback surface.
 """
@@ -36,6 +40,10 @@ type TOMLTable = dict[str, TOMLValue]
 DEFAULT_CONFIG_PATH = Path("config.toml")
 
 _REQUIRED_KEYS = ("db_path", "required_sirius_version", "ground_truth_revision")
+
+#: CSI:FingerID predictors SIRIUS publishes a list of training structures for,
+#: with the ``[training_structures]`` key that pins each list's SHA-256.
+TRAINING_STRUCTURE_KEYS = {1: "predictor_1_sha256", 2: "predictor_2_sha256"}
 
 _SMOKE_TEST_STRING_KEYS = (
     "db_path",
@@ -102,6 +110,9 @@ class Config:
     kde_output_path: str
     sirius: SiriusConfig
     smoke_test: SmokeTestConfig | None = None
+    #: The ``[training_structures]`` section as read, unchecked:
+    #: :func:`training_structure_checksums` reads it.
+    training_structures: TOMLValue = None
 
 
 def _deep_merge(base: TOMLTable, overlay: TOMLTable) -> TOMLTable:
@@ -163,6 +174,7 @@ def load_config(
             import_params=dict(sirius_data.get("import_params") or {}),
         ),
         smoke_test=_smoke_test_config(merged.get("smoke_test"), path),
+        training_structures=merged.get("training_structures"),
     )
 
 
@@ -211,6 +223,26 @@ def _smoke_test_config(data: TOMLValue, path: Path) -> SmokeTestConfig | None:
         **{key: str(data[key]) for key in _SMOKE_TEST_STRING_KEYS},
         spectra_per_ionization_mode=spectra_per_ionization_mode,
     )
+
+
+def training_structure_checksums(config: Config) -> dict[int, str]:
+    """The pinned SHA-256 of each predictor's published training structures.
+
+    Raises:
+        ConfigError: the ``[training_structures]`` section lacks a key.
+    """
+    section = config.training_structures
+    values = section if isinstance(section, dict) else {}
+    missing = [key for key in TRAINING_STRUCTURE_KEYS.values() if not values.get(key)]
+    if missing:
+        raise ConfigError(
+            "The config file's [training_structures] section is missing required "
+            f"key(s): {', '.join(missing)}"
+        )
+    return {
+        predictor: str(values[key])
+        for predictor, key in TRAINING_STRUCTURE_KEYS.items()
+    }
 
 
 def for_smoke_test(config: Config) -> tuple[Config, SmokeTestConfig]:

@@ -7,6 +7,7 @@ SQLAlchemy models; the evaluation maths is covered at the core seam in
 
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,13 +16,16 @@ import numpy as np
 import pytest
 from click.testing import CliRunner, Result
 from db_helpers import add_formula_candidate
+from rdkit import Chem
 from sqlalchemy.orm import Session
 
+from feature_probabilities import cli_evaluate_calibration, training_molecules
 from feature_probabilities.calibration_eval import (
     CalibrationReport,
     MassBandStats,
     MethodReport,
     ModeReport,
+    PopulationReport,
     SiriusReport,
     TruthPoint,
 )
@@ -44,8 +48,52 @@ if TYPE_CHECKING:
 
 _ADDUCT_BY_MODE = {"positive": "[M+H]+", "negative": "[M-H]-"}
 
+#: Alkanes of 1 to 10 carbons: the first half is on predictor 1's list, the
+#: second on predictor 2's.
+_TRAINING_INCHIS = [
+    Chem.MolToInchi(Chem.MolFromSmiles("C" * carbons)) for carbons in range(1, 11)
+]
+_TRAINING_LISTS = {
+    1: "".join(f"{inchi}\n" for inchi in _TRAINING_INCHIS[:5]).encode(),
+    2: "".join(f"{inchi}\n" for inchi in _TRAINING_INCHIS[5:]).encode(),
+}
+#: Per mode, the true structures of its seen Features: some of each list.
+_SEEN_INCHIKEYS = {
+    mode: [Chem.InchiToInchiKey(inchi)[:14] for inchi in _TRAINING_INCHIS[start::2]]
+    for start, mode in enumerate(_ADDUCT_BY_MODE)
+}
 
-def _write_config(tmp_path: Path, db_path: Path) -> Path:
+
+@pytest.fixture(autouse=True)
+def _cached_training_structures(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both published lists already cached; a download fails the test."""
+    cache_dir = tmp_path_factory.mktemp("training-structures")
+    for predictor, content in _TRAINING_LISTS.items():
+        (cache_dir / f"predictor-{predictor}.txt").write_bytes(content)
+    monkeypatch.setattr(
+        cli_evaluate_calibration, "TRAINING_STRUCTURES_CACHE_DIR", cache_dir
+    )
+
+    def no_network(url: str, timeout: float) -> None:
+        raise OSError(f"no network in tests: {url}")
+
+    monkeypatch.setattr(training_molecules.urllib.request, "urlopen", no_network)
+
+
+def _write_config(
+    tmp_path: Path, db_path: Path, checksums: dict[int, str] | None = None
+) -> Path:
+    if checksums is None:
+        checksums = {
+            predictor: hashlib.sha256(content).hexdigest()
+            for predictor, content in _TRAINING_LISTS.items()
+        }
+    pins = "\n".join(
+        f'predictor_{predictor}_sha256 = "{sha256}"'
+        for predictor, sha256 in checksums.items()
+    )
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         f"""
@@ -56,13 +104,19 @@ kde_output_path = "{tmp_path / "model.pkl"}"
 
 [sirius]
 top_k = 200
+
+[training_structures]
+{pins}
 """
     )
     return config_path
 
 
 def _seed_ground_truth(session: Session) -> None:
-    """Per mode, 15 Features of one correct and two incorrect candidates, 3 with no correct one."""
+    """Per mode, 15 unseen and 5 seen Features of one correct and two incorrect candidates.
+
+    3 unseen Features and 1 seen one have no correct candidate.
+    """
     rng = np.random.default_rng(0)
     for mode, adduct in _ADDUCT_BY_MODE.items():
         run = SiriusRun(
@@ -79,8 +133,9 @@ def _seed_ground_truth(session: Session) -> None:
         )
         session.add(run)
         session.flush()
-        for i in range(15):
-            true_inchikey = f"{mode[0].upper()}{i:013d}"
+        true_inchikeys = [f"{mode[0].upper()}{i:013d}" for i in range(15)]
+        true_inchikeys += _SEEN_INCHIKEYS[mode]
+        for i, true_inchikey in enumerate(true_inchikeys):
             feature = Feature(
                 run_id=run.run_id,
                 external_feature_id=f"feature-{mode}-{i}",
@@ -95,7 +150,7 @@ def _seed_ground_truth(session: Session) -> None:
                 session, feature.feature_id, adduct=adduct
             )
             candidates = [(f"{mode[0].upper()}X{j}{i:011d}", 0.2) for j in range(2)]
-            if i >= 3:
+            if i >= 3 and i != 15:
                 candidates.append((true_inchikey, 0.8))
             for rank, (inchikey, score) in enumerate(candidates, start=1):
                 molecule = Molecule(
@@ -127,7 +182,7 @@ def _seeded_db(tmp_path: Path) -> tuple[Path, Path]:
     return _write_config(tmp_path, db_path), db_path
 
 
-def test_prints_both_methods_per_mode_and_leaves_the_database_and_directory_untouched(
+def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_directory_untouched(
     tmp_path: Path,
 ) -> None:
     config_path, db_path = _seeded_db(tmp_path)
@@ -144,10 +199,13 @@ def test_prints_both_methods_per_mode_and_leaves_the_database_and_directory_unto
     for mode in ("positive", "negative"):
         assert f"Ionization mode: {mode}" in result.output
         assert f"rho, {mode} mode" in result.output
-    assert (
-        result.output.count("without a correct assignment (truth not in Top-k): 20.0 %")
-        == 2
-    )
+        assert (
+            f"Unseen Features, {mode} mode: 15 (12 with a correct assignment, "
+            "3 without)"
+        ) in result.output
+        assert (
+            f"Seen Features, {mode} mode: 5 (4 with a correct assignment, 1 without)"
+        ) in result.output
     assert "rho, both modes" in result.output
     assert "lower bound" in result.output
     shares_rows = {
@@ -164,6 +222,32 @@ def test_prints_both_methods_per_mode_and_leaves_the_database_and_directory_unto
     }
     assert db_path.read_bytes() == db_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def test_a_training_structures_error_comes_before_the_ground_truth_is_read(
+    tmp_path: Path,
+) -> None:
+    """The DB does not exist, so reading it first would report that instead."""
+    config_path = _write_config(
+        tmp_path, tmp_path / "database.duckdb", {1: "another", 2: "checksum"}
+    )
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code == 1
+    assert "Could not download the training structures" in result.output
+    assert "generate-groundtruth" not in result.output
+
+
+def test_a_config_without_a_training_structure_checksum_names_the_key(
+    tmp_path: Path,
+) -> None:
+    config_path = _write_config(tmp_path, tmp_path / "database.duckdb", {1: "aaa"})
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code == 1
+    assert "predictor_2_sha256" in result.output
 
 
 @pytest.mark.parametrize("create_empty_database", [True, False])
@@ -239,7 +323,6 @@ def _method_report(**overrides: float) -> MethodReport:
     values = {
         "top_1": 0.5,
         "top_5": 1.0,
-        "fitted_unknown_scale": (1.0,),
         "reliability": (),
         "mean_unknown_posterior": None,
         "median_unknown_posterior": None,
@@ -247,6 +330,17 @@ def _method_report(**overrides: float) -> MethodReport:
         "mean_rank_1_posterior": 0.5,
     }
     return MethodReport(**(values | overrides))
+
+
+def _population(**overrides: object) -> PopulationReport:
+    values = {
+        "n_features": 8,
+        "n_listed": 6,
+        "baseline": _method_report(),
+        "likelihood_ratio": _method_report(),
+        "sirius": SiriusReport(top_1=0.5, top_5=1.0, rank_1_correct=0.375),
+    }
+    return PopulationReport(**(values | overrides))
 
 
 def _report(
@@ -264,31 +358,53 @@ def _report(
     )
 
 
-def test_report_prints_predicted_and_observed_rank_1_correctness_and_rho() -> None:
+def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
+    no_metrics = dict.fromkeys(
+        ("top_1", "top_5", "log_loss", "mean_rank_1_posterior"), None
+    )
     report = _report(
         modes=(
             ModeReport(
                 ionization_mode="negative",
-                n_features=8,
-                n_listed=6,
+                fold_c=(0.5, 0.7),
+                fold_rho=(1.1, 1.3),
                 rho=1.25,
-                baseline=_method_report(mean_rank_1_posterior=0.31),
-                likelihood_ratio=_method_report(mean_rank_1_posterior=0.42),
-                sirius=SiriusReport(top_1=0.5, top_5=1.0, rank_1_correct=0.375),
+                unseen=_population(
+                    baseline=_method_report(mean_rank_1_posterior=0.31),
+                    likelihood_ratio=_method_report(mean_rank_1_posterior=0.42),
+                ),
+                seen=_population(
+                    n_features=0,
+                    n_listed=0,
+                    baseline=_method_report(**no_metrics),
+                    likelihood_ratio=_method_report(**no_metrics),
+                    sirius=SiriusReport(None, None, None),
+                ),
             ),
         )
     )
 
     lines = format_report(report, seed=0).splitlines()
 
-    def cells(label: str) -> list[str]:
+    def cells(label: str, lines: list[str]) -> list[str]:
         (line,) = [line for line in lines if line.startswith(label)]
         return line.removeprefix(label).split()
 
-    assert cells("rank-1 candidate, mean posterior") == ["0.3100", "0.4200", "n/a"]
-    assert cells("rank-1 candidate, fraction correct") == ["0.3750"] * 3
-    assert cells("rho, negative mode") == ["1.25"]
-    assert cells("rho, both modes") == ["1.5"]
+    seen_start = next(
+        i for i, line in enumerate(lines) if line.startswith("Seen Features")
+    )
+    unseen, seen = lines[:seen_start], lines[seen_start:]
+    assert cells("rank-1 candidate, mean posterior", unseen) == [
+        "0.3100",
+        "0.4200",
+        "n/a",
+    ]
+    assert cells("rank-1 candidate, fraction correct", unseen) == ["0.3750"] * 3
+    for label in ("rank-1 candidate, fraction correct", "held-out log-loss"):
+        assert cells(label, seen) == ["n/a"] * 3
+    assert cells("fold 2", lines) == ["c", "0.7", "rho", "1.3"]
+    assert cells("rho, negative mode", lines) == ["1.25"]
+    assert cells("rho, both modes", lines) == ["1.5"]
 
 
 def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_points() -> (
