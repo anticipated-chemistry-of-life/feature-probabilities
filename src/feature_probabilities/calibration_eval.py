@@ -75,10 +75,10 @@ GRID_POINTS_PER_BANDWIDTH = 25
 
 #: Confidence scores are clipped to this range before the logit takes their
 #: log-odds, which are infinite at 0 and 1.
-CONFIDENCE_CLIP = (0.005, 0.9995)
+CONFIDENCE_SCORE_CLIP = (0.005, 0.9995)
 
 #: Stands in for a `-Infinity` Confidence score, next to its own indicator.
-MINUS_INFINITY_CONFIDENCE = 0.01
+MINUS_INFINITY_CONFIDENCE_SCORE = 0.01
 
 #: L2 penalty on the conditional logit's weights, intercept excepted, added to
 #: the mean loss. Only there to keep weights finite when inputs separate the
@@ -107,7 +107,7 @@ class NoUsableUnseenFeaturesError(Exception):
     """Raised when an Ionization mode has too few unseen Features to fit on."""
 
 
-class MissingEvidenceError(Exception):
+class MissingLogitInputError(Exception):
     """Raised when a Feature with candidates lacks a value the conditional logit needs."""
 
 
@@ -115,15 +115,15 @@ class MissingEvidenceError(Exception):
 class EvaluationRow(GroundTruthAnnotationRow):
     """A ground truth row with what the evaluation needs beyond `fit-kde`.
 
-    `rank` is the candidate's SIRIUS rank and `formula_score` its Formula
+    `rank` is the candidate's SIRIUS rank and `formula_candidate_score` its Formula
     candidate's normalized SIRIUS score; the others are its Feature's. None is
     a NULL in the database.
     """
 
     rank: int
-    formula_score: float | None
-    confidence_exact: float | None
-    confidence_approximate: float | None
+    formula_candidate_score: float | None
+    confidence_score_exact: float | None
+    confidence_score_approximate: float | None
     expansive_search_state: str | None
 
 
@@ -131,7 +131,7 @@ class EvaluationRow(GroundTruthAnnotationRow):
 class EvalCandidate:
     """One structure candidate of a Feature, with its truth.
 
-    `rank` is its SIRIUS rank, 1 the best, and `formula_score` its Formula
+    `rank` is its SIRIUS rank, 1 the best, and `formula_candidate_score` its Formula
     candidate's normalized SIRIUS score.
     """
 
@@ -139,7 +139,7 @@ class EvalCandidate:
     csi_score: float
     correct: bool
     rank: int
-    formula_score: float
+    formula_candidate_score: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +156,8 @@ class EvalFeature:
     true_inchikey: str
     ionization_mode: str
     seen: bool
-    confidence_exact: float
-    confidence_approximate: float
+    confidence_score_exact: float
+    confidence_score_approximate: float
     expansive_search: bool
     candidates: tuple[EvalCandidate, ...]
 
@@ -205,7 +205,8 @@ class SiriusReport:
     It yields no weights, so there is no unknown weight, posterior,
     reliability table or log-loss: only the accuracy over Features with a
     correct assignment, as for the other methods, and `rank_1_correct`, the
-    share of all Features whose rank-1 candidate is correct. A metric over no
+    share of all Features whose rank-1 candidate, by the rank SIRIUS gives, is
+    correct. Candidates with equal scores can make it differ from `top_1`. A metric over no
     Features is None.
     """
 
@@ -398,13 +399,13 @@ class _ModeRows:
     first: NDArray[np.intp]
     rank_1: NDArray[np.intp]
     listed: NDArray[np.bool_]
-    confidence_exact: NDArray[np.float64]
-    confidence_approximate: NDArray[np.float64]
+    confidence_score_exact: NDArray[np.float64]
+    confidence_score_approximate: NDArray[np.float64]
     expansive_search: NDArray[np.bool_]
     feature: NDArray[np.intp]
     csi_score: NDArray[np.float64]
     ion_mass: NDArray[np.float64]
-    formula_score: NDArray[np.float64]
+    formula_candidate_score: NDArray[np.float64]
     correct: NDArray[np.bool_]
 
 
@@ -426,13 +427,17 @@ def _mode_rows(
         first=first,
         rank_1=np.lexsort((rank, feature))[first],
         listed=np.logical_or.reduceat(correct, first),
-        confidence_exact=np.array([f.confidence_exact for f in kept]),
-        confidence_approximate=np.array([f.confidence_approximate for f in kept]),
+        confidence_score_exact=np.array([f.confidence_score_exact for f in kept]),
+        confidence_score_approximate=np.array(
+            [f.confidence_score_approximate for f in kept]
+        ),
         expansive_search=np.array([f.expansive_search for f in kept], dtype=np.bool_),
         feature=feature,
         csi_score=np.array([c.csi_score for c in candidates]),
         ion_mass=np.array([c.ion_mass for c in candidates]),
-        formula_score=np.array([c.formula_score for c in candidates]),
+        formula_candidate_score=np.array(
+            [c.formula_candidate_score for c in candidates]
+        ),
         correct=correct,
     )
 
@@ -653,40 +658,40 @@ def _fit_ln_rho(truth_loss: Callable[[float], NDArray[np.float64]]) -> float:
 class _LogitInputs:
     """The conditional logit's inputs over a mode's Features, before scaling.
 
-    A candidate's score u_j is linear in its `candidate` row (CSI:FingerID
+    A candidate's score u_j is linear in its `of_candidate` row (CSI:FingerID
     score less the Feature's best, Formula candidate's normalized SIRIUS
     score), an indicator for SIRIUS's rank 1, and that indicator times each
-    `confidence` column. The Unknown molecule's score z_f is linear in an
-    intercept, its Feature's `confidence` row (log-odds of the exact and of the
-    approximate score, an indicator for `-Infinity`) and its `feature` row
+    `confidence_score` column. The Unknown molecule's score z_f is linear in an
+    intercept, its Feature's `confidence_score` row (log-odds of the exact and of the
+    approximate score, an indicator for `-Infinity`) and its `of_feature` row
     (best CSI:FingerID score, ln n_f, ion mass, Expansive search).
     """
 
-    candidate: NDArray[np.float64]
-    confidence: NDArray[np.float64]
-    feature: NDArray[np.float64]
+    of_candidate: NDArray[np.float64]
+    confidence_score: NDArray[np.float64]
+    of_feature: NDArray[np.float64]
 
 
-def _confidence_log_odds(score: NDArray[np.float64]) -> NDArray[np.float64]:
-    finite = np.where(np.isneginf(score), MINUS_INFINITY_CONFIDENCE, score)
-    return log_odds(np.clip(finite, *CONFIDENCE_CLIP))
+def _confidence_score_log_odds(score: NDArray[np.float64]) -> NDArray[np.float64]:
+    finite = np.where(np.isneginf(score), MINUS_INFINITY_CONFIDENCE_SCORE, score)
+    return log_odds(np.clip(finite, *CONFIDENCE_SCORE_CLIP))
 
 
 def _logit_inputs(rows: _ModeRows) -> _LogitInputs:
     best_score = np.maximum.reduceat(rows.csi_score, rows.first)
     return _LogitInputs(
-        candidate=np.column_stack(
-            [rows.csi_score - best_score[rows.feature], rows.formula_score]
+        of_candidate=np.column_stack(
+            [rows.csi_score - best_score[rows.feature], rows.formula_candidate_score]
         ),
-        confidence=np.column_stack(
+        confidence_score=np.column_stack(
             [
-                _confidence_log_odds(rows.confidence_exact),
-                _confidence_log_odds(rows.confidence_approximate),
-                np.isneginf(rows.confidence_exact)
-                | np.isneginf(rows.confidence_approximate),
+                _confidence_score_log_odds(rows.confidence_score_exact),
+                _confidence_score_log_odds(rows.confidence_score_approximate),
+                np.isneginf(rows.confidence_score_exact)
+                | np.isneginf(rows.confidence_score_approximate),
             ]
         ),
-        feature=np.column_stack(
+        of_feature=np.column_stack(
             [
                 best_score,
                 np.log(rows.size),
@@ -720,15 +725,19 @@ def _fit_logit(
     convex problem, so where the search starts does not matter.
     """
     training_rows = training[rows.feature]
-    confidence = _standardised(inputs.confidence, training)
+    confidence_score = _standardised(inputs.confidence_score, training)
     of_unknown = np.column_stack(
-        [np.ones(len(training)), confidence, _standardised(inputs.feature, training)]
+        [
+            np.ones(len(training)),
+            confidence_score,
+            _standardised(inputs.of_feature, training),
+        ]
     )
-    of_rank_1 = np.zeros((len(training_rows), 1 + confidence.shape[1]))
+    of_rank_1 = np.zeros((len(training_rows), 1 + confidence_score.shape[1]))
     of_rank_1[rows.rank_1, 0] = 1.0
-    of_rank_1[rows.rank_1, 1:] = confidence
+    of_rank_1[rows.rank_1, 1:] = confidence_score
     of_candidate = np.column_stack(
-        [_standardised(inputs.candidate, training_rows), of_rank_1]
+        [_standardised(inputs.of_candidate, training_rows), of_rank_1]
     )
     n_candidate_inputs = of_candidate.shape[1]
     n_training = int(training.sum())
@@ -955,10 +964,10 @@ def _present[T](value: T | None, name: str, row: EvaluationRow) -> T:
     """`value`, which the database holds as `name`, unless it is NULL.
 
     Raises:
-        MissingEvidenceError: naming `row`'s Feature.
+        MissingLogitInputError: naming `row`'s Feature.
     """
     if value is None:
-        raise MissingEvidenceError(
+        raise MissingLogitInputError(
             f"Feature {row.feature_id} (Ionization mode {row.ionization_mode!r}) has "
             f"structure candidates but no {name}, which the conditional logit needs."
         )
@@ -973,11 +982,11 @@ def _eval_feature(rows: Sequence[EvaluationRow], *, seen: bool) -> EvalFeature:
         true_inchikey=first.true_inchikey,
         ionization_mode=first.ionization_mode,
         seen=seen,
-        confidence_exact=_present(
-            first.confidence_exact, "exact Confidence score", first
+        confidence_score_exact=_present(
+            first.confidence_score_exact, "exact Confidence score", first
         ),
-        confidence_approximate=_present(
-            first.confidence_approximate, "approximate Confidence score", first
+        confidence_score_approximate=_present(
+            first.confidence_score_approximate, "approximate Confidence score", first
         ),
         expansive_search=state != _EXPANSIVE_SEARCH_OFF,
         candidates=tuple(
@@ -986,8 +995,8 @@ def _eval_feature(rows: Sequence[EvaluationRow], *, seen: bool) -> EvalFeature:
                 csi_score=row.csi_score,
                 correct=is_correct_assignment(row),
                 rank=row.rank,
-                formula_score=_present(
-                    row.formula_score,
+                formula_candidate_score=_present(
+                    row.formula_candidate_score,
                     f"normalized SIRIUS score for the Formula candidate of "
                     f"{row.candidate_inchikey}",
                     row,
@@ -1012,7 +1021,7 @@ def eval_features(
     each Feature's candidates by InChIKey, whatever `rows`' order.
 
     Raises:
-        MissingEvidenceError: a kept Feature has a NULL among the inputs of the
+        MissingLogitInputError: a kept Feature has a NULL among the inputs of the
             conditional logit.
     """
     rows = list(rows)

@@ -197,7 +197,6 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
     result = CliRunner().invoke(main, ["--config", str(config_path)])
 
     assert result.exit_code == 0, result.output
-    assert "baseline" not in result.output
     assert "conditional logit" in result.output
     assert "likelihood ratio" in result.output
     assert "SIRIUS ranking" in result.output

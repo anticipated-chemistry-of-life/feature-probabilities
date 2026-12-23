@@ -38,7 +38,7 @@ from feature_probabilities.calibration_eval import (
     IdentityShares,
     MassBandStats,
     MethodReport,
-    MissingEvidenceError,
+    MissingLogitInputError,
     ModeReport,
     NoUsableUnseenFeaturesError,
     PopulationReport,
@@ -73,7 +73,7 @@ from feature_probabilities.training_molecules import (
 #: rather than a raw traceback.
 _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
-    MissingEvidenceError,
+    MissingLogitInputError,
     NoGroundTruthDataError,
     NoUsableUnseenFeaturesError,
     OutdatedDatabaseError,
@@ -104,9 +104,9 @@ def _read_evaluation_rows(session: Session) -> list[EvaluationRow]:
             ion_mass=feature.ion_mass,
             csi_score=annotation.csi_score,
             rank=annotation.rank,
-            formula_score=formula_score,
-            confidence_exact=feature.confidence_score_exact,
-            confidence_approximate=feature.confidence_score_approximate,
+            formula_candidate_score=formula_candidate_score,
+            confidence_score_exact=feature.confidence_score_exact,
+            confidence_score_approximate=feature.confidence_score_approximate,
             expansive_search_state=feature.expansive_search_state,
         )
         for (
@@ -115,7 +115,7 @@ def _read_evaluation_rows(session: Session) -> list[EvaluationRow]:
             molecule,
             sirius_run,
             adduct,
-            formula_score,
+            formula_candidate_score,
         ) in session.execute(stmt).all()
     ]
 

@@ -240,8 +240,9 @@ over incorrect density, with the Unknown molecule weighed the way the MRF does,
 and the **conditional logit**, one model that scores all candidates of a Feature
 and the Unknown molecule together, using the Confidence scores among other
 inputs. A third column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
-reports only top-1, top-5 and how often its rank-1 candidate is correct (it has
-no weights, so no posterior or log-loss). It takes `--config`, `--db`,
+reports only top-1, top-5 and how often the candidate SIRIUS ranks first is
+correct, which can differ from top-1 when scores tie (it has no weights, so no
+posterior or log-loss). It takes `--config`, `--db`,
 `--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
 and prints both methods side by side, per Ionization mode and for seen and
 unseen Features apart. Besides the cached training structures below, it writes
@@ -297,10 +298,10 @@ molecule, P(j) = exp(u_j) / (exp(z) + Σ_k exp(u_k)) and P(Unknown) = exp(z) /
 
 - u_j: the CSI:FingerID score less the Feature's best, the normalized SIRIUS
   score of the candidate's Formula candidate, an indicator for SIRIUS's rank 1,
-  and that indicator times each confidence input;
-- z: an intercept, the confidence inputs, the Feature's best CSI:FingerID score,
+  and that indicator times each Confidence score input;
+- z: an intercept, the Confidence score inputs, the Feature's best CSI:FingerID score,
   ln n_f, the ion mass, and whether Expansive search widened the search;
-- the confidence inputs: the log-odds of the exact and of the approximate
+- the Confidence score inputs: the log-odds of the exact and of the approximate
   Confidence score, clipped to [0.005, 0.9995], and an indicator that is 1 when
   either is `-Infinity`, which itself counts as a score of 0.01.
 

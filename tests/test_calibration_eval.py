@@ -16,7 +16,7 @@ from feature_probabilities.calibration_eval import (
     EvalFeature,
     EvaluationRow,
     IdentityShares,
-    MissingEvidenceError,
+    MissingLogitInputError,
     NoUsableUnseenFeaturesError,
     TruthPoint,
     eval_features,
@@ -39,7 +39,7 @@ def _candidates(
             csi_score=score,
             correct=i < len(correct_scores),
             rank=by_score.index(i) + 1,
-            formula_score=0.5,
+            formula_candidate_score=0.5,
         )
         for i, score in enumerate(scores)
     )
@@ -63,8 +63,8 @@ def _feature(
         true_inchikey=f"{ionization_mode[0].upper()}{index:013d}",
         ionization_mode=ionization_mode,
         seen=seen,
-        confidence_exact=0.5,
-        confidence_approximate=0.5,
+        confidence_score_exact=0.5,
+        confidence_score_approximate=0.5,
         expansive_search=False,
         candidates=_candidates(
             float(rng.uniform(200.0, 400.0)), correct_scores, incorrect_scores
@@ -290,10 +290,10 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
         assert mode.unseen.sirius.rank_1_correct == 0.6
 
 
-def _confidence_features(
+def _confidence_score_features(
     n_per_mode: int = 200, *, minus_infinity_every: int | None = None
 ) -> list[EvalFeature]:
-    """The Confidence scores tell a right top hit from a wrong one; the CSI scores do not.
+    """The Confidence scores tell a correct rank-1 candidate from an incorrect one; the CSI scores do not.
 
     A quarter of the truths are unlisted. Every `minus_infinity_every`-th
     Feature has `-Infinity` for both Confidence scores.
@@ -316,17 +316,17 @@ def _confidence_features(
             features.append(
                 replace(
                     feature,
-                    confidence_exact=confidence,
-                    confidence_approximate=confidence,
+                    confidence_score_exact=confidence,
+                    confidence_score_approximate=confidence,
                 )
             )
     return features
 
 
-def test_the_logit_has_the_lower_log_loss_when_only_confidence_separates_top_hits() -> (
+def test_the_logit_has_the_lower_log_loss_when_only_confidence_scores_separate_rank_1() -> (
     None
 ):
-    report = evaluate_calibration(_confidence_features(), seed=0)
+    report = evaluate_calibration(_confidence_score_features(), seed=0)
 
     for mode in report.modes:
         logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
@@ -341,7 +341,7 @@ def test_a_feature_with_a_minus_infinity_confidence_score_gets_finite_probabilit
     every: int,
 ) -> None:
     """With one per mode, no fold that scores it has seen the case in training."""
-    features = _confidence_features(minus_infinity_every=every)
+    features = _confidence_score_features(minus_infinity_every=every)
 
     report = evaluate_calibration(features, seed=0)
 
@@ -354,16 +354,16 @@ def test_a_feature_with_a_minus_infinity_confidence_score_gets_finite_probabilit
 
 
 def test_a_minus_infinity_score_is_not_a_very_low_score() -> None:
-    """`-Infinity` marks right top hits here, and low finite scores wrong ones."""
+    """`-Infinity` marks correct rank-1 candidates here, and low finite scores incorrect ones."""
     features = [
         replace(
             f,
-            confidence_exact=float("-inf")
+            confidence_score_exact=float("-inf")
             if any(c.correct and c.rank == 1 for c in f.candidates)
             else 0.01,
-            confidence_approximate=0.5,
+            confidence_score_approximate=0.5,
         )
-        for f in _confidence_features()
+        for f in _confidence_score_features()
     ]
 
     report = evaluate_calibration(features, seed=0)
@@ -386,7 +386,12 @@ def test_truth_points_off_the_identity_line_lie_above_it_when_the_logit_promotes
         n_per_mode=100,
     ):
         candidates = tuple(
-            replace(c, formula_score=float(rng.normal(0.8 if c.correct else 0.2, 0.1)))
+            replace(
+                c,
+                formula_candidate_score=float(
+                    rng.normal(0.8 if c.correct else 0.2, 0.1)
+                ),
+            )
             for c in feature.candidates
         )
         features.append(replace(feature, candidates=candidates))
@@ -408,8 +413,8 @@ def test_truth_points_off_the_identity_line_lie_above_it_when_the_logit_promotes
 
 
 def test_same_features_and_seed_give_an_identical_report() -> None:
-    first = evaluate_calibration(_confidence_features(), seed=7)
-    second = evaluate_calibration(_confidence_features(), seed=7)
+    first = evaluate_calibration(_confidence_score_features(), seed=7)
+    second = evaluate_calibration(_confidence_score_features(), seed=7)
 
     assert first == second
 
@@ -450,8 +455,8 @@ def _with_seen_scores_moved(features: list[EvalFeature]) -> list[EvalFeature]:
     return [
         replace(
             feature,
-            confidence_exact=0.99,
-            confidence_approximate=float("-inf"),
+            confidence_score_exact=0.99,
+            confidence_score_approximate=float("-inf"),
             candidates=tuple(
                 replace(c, csi_score=-20.0 * c.csi_score) for c in feature.candidates
             ),
@@ -572,9 +577,9 @@ def _evaluation_row(
         "ion_mass": 300.0,
         "csi_score": -100.0,
         "rank": 1,
-        "formula_score": 0.5,
-        "confidence_exact": 0.5,
-        "confidence_approximate": 0.5,
+        "formula_candidate_score": 0.5,
+        "confidence_score_exact": 0.5,
+        "confidence_score_approximate": 0.5,
         "expansive_search_state": "OFF",
     }
     return EvaluationRow(**(values | overrides))
@@ -612,10 +617,10 @@ def test_expansive_search_widened_the_search_unless_its_state_is_off(
 @pytest.mark.parametrize(
     ("field", "named"),
     [
-        ("confidence_exact", "exact Confidence score"),
-        ("confidence_approximate", "approximate Confidence score"),
+        ("confidence_score_exact", "exact Confidence score"),
+        ("confidence_score_approximate", "approximate Confidence score"),
         ("expansive_search_state", "Expansive search state"),
-        ("formula_score", "normalized SIRIUS score"),
+        ("formula_candidate_score", "normalized SIRIUS score"),
     ],
 )
 def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) -> None:
@@ -624,7 +629,7 @@ def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) 
         _evaluation_row(42, "TRUE", "TRUE", **{field: None}),
     ]
 
-    with pytest.raises(MissingEvidenceError, match="42") as error:
+    with pytest.raises(MissingLogitInputError, match="42") as error:
         eval_features(rows, frozenset())
 
     assert named in str(error.value)
@@ -634,7 +639,7 @@ def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) 
 def test_a_missing_input_on_a_feature_the_deduplication_drops_is_no_error() -> None:
     rows = [
         _evaluation_row(1, "TRUE", "TRUE"),
-        _evaluation_row(2, "TRUE", "TRUE", confidence_exact=None),
+        _evaluation_row(2, "TRUE", "TRUE", confidence_score_exact=None),
     ]
 
     assert len(eval_features(rows, frozenset())) == 1
@@ -690,8 +695,8 @@ def _mass_independent_features(
                         true_inchikey=f"{mode[0].upper()}{mass_index}{i:012d}",
                         ionization_mode=mode,
                         seen=False,
-                        confidence_exact=0.5,
-                        confidence_approximate=0.5,
+                        confidence_score_exact=0.5,
+                        confidence_score_approximate=0.5,
                         expansive_search=False,
                         candidates=candidates,
                     )
