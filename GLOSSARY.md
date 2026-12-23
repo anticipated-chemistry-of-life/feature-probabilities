@@ -38,6 +38,10 @@ _Avoid_: candidate cap, candidate limit, max candidates
 The `ALL_ENERGIES` spectra of MSnLib (each a merge of one compound's MS2 scans across all collision energies) at a pinned dataset revision, in both Ionization modes, all acquired on Orbitrap. Excludes spectra whose identity is ambiguous (matched to more than one library compound) and spectra whose adduct SIRIUS cannot detect. Each is given to SIRIUS with the measured MS1 scan around its precursor, from MSnLib's raw mzML files. Used to fit the correct density and the incorrect density.
 _Avoid_: MassSpecGym (the former ground truth set)
 
+**Training molecule**:
+A **Molecule** whose skeleton (InChIKey first block) is among the training structures SIRIUS publishes for CSI:FingerID, in either **Ionization mode**. A ground truth **Feature** is **seen** when its true structure is a Training molecule and **unseen** otherwise, whatever its structure candidates are.
+_Avoid_: known molecule, library molecule, leaked molecule
+
 **Ionization mode**:
 The charge polarity, positive or negative, a spectrum was acquired in. A property of the SIRIUS run, not of the Extract: one mzML is acquired in one Ionization mode, and the same Extract may be run in both. Calibration is split by Ionization mode and by nothing else.
 _Avoid_: polarity, ion mode, ionisation mode
