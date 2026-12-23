@@ -17,6 +17,7 @@ from PySirius import (
     CompoundClasses,
     CompoundClassType,
     DataQuality,
+    DBLink,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -36,6 +37,7 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Feature,
     Molecule,
+    MoleculeLink,
     SiriusRun,
     create_database,
 )
@@ -810,12 +812,114 @@ def test_unparseable_smiles_is_stored_verbatim_without_failing_the_run(
         session.commit()
 
         assert len(result.annotations) == 2
-        smiles_by_inchikey = {
-            molecule.inchikey: molecule.smiles
+        molecules = {
+            molecule.inchikey: molecule
             for molecule in session.scalars(select(Molecule))
         }
-        assert smiles_by_inchikey["BADSMILESKEY01"] == bad_smiles
-        assert smiles_by_inchikey["ALANINEKEY0001"] == "CC(N)C(=O)O"
+        assert molecules["BADSMILESKEY01"].smiles == bad_smiles
+        assert molecules["BADSMILESKEY01"].inchi is None
+        assert molecules["ALANINEKEY0001"].smiles == "CC(N)C(=O)O"
+        # Computed before stereochemistry is stripped.
+        assert molecules["ALANINEKEY0001"].inchi == (
+            "InChI=1S/C3H7NO2/c1-2(4)3(5)6/h2H,4H2,1H3,(H,5,6)/t2-/m0/s1"
+        )
+
+
+def _stored_links(session: Session) -> list[tuple[str, str, str | None]]:
+    """(InChIKey, database, id) of every stored link, one per row."""
+    rows = session.execute(
+        select(Molecule.inchikey, MoleculeLink.database, MoleculeLink.link_id).join(
+            MoleculeLink, MoleculeLink.molecule_id == Molecule.molecule_id
+        )
+    )
+    return sorted(rows.tuples().all(), key=repr)
+
+
+def test_a_molecules_name_and_links_are_stored_once_however_many_features_share_it(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    feature_a = _feature("feat-a", ion_mass=100.0)
+    feature_b = _feature("feat-b", ion_mass=200.0)
+    candidate = _candidate(
+        "SAMEINCHIKEY01",
+        structure_name="ethanol",
+        db_links=[
+            DBLink(name="PubChem", id="702"),
+            DBLink(name="PubChem", id="10129899"),
+            DBLink(name="PubChem", id="702"),
+            DBLink(name="KEGG", id="null"),
+        ],
+    )
+    fake = FakeSirius(
+        canned_features={input_file: [feature_a, feature_b]},
+        canned_results={
+            input_file: [
+                FeatureStructureCandidate(feature=feature_a, candidate=candidate),
+                FeatureStructureCandidate(feature=feature_b, candidate=candidate),
+            ]
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file))
+        session.commit()
+
+        molecule = session.scalars(select(Molecule)).one()
+        assert molecule.name == "ethanol"
+        assert molecule.inchi == "InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3"
+        assert _stored_links(session) == [
+            ("SAMEINCHIKEY01", "KEGG", None),
+            ("SAMEINCHIKEY01", "PubChem", "10129899"),
+            ("SAMEINCHIKEY01", "PubChem", "702"),
+        ]
+
+
+def test_a_molecule_keeps_the_name_and_links_of_the_first_run_that_stored_it(
+    tmp_path: Path,
+) -> None:
+    input_file_a = _write_input_file(tmp_path, name="a.mzml", content=b"aaa")
+    input_file_b = _write_input_file(tmp_path, name="b.mzml", content=b"bbb")
+    feature = _feature("feat-1", ion_mass=100.0)
+
+    def results(name: str, pubchem_id: str) -> list[FeatureStructureCandidate]:
+        candidate = _candidate(
+            "SAMEINCHIKEY01",
+            structure_name=name,
+            db_links=[DBLink(name="PubChem", id=pubchem_id)],
+        )
+        return [FeatureStructureCandidate(feature=feature, candidate=candidate)]
+
+    fake = FakeSirius(
+        canned_features={input_file_a: [feature], input_file_b: [feature]},
+        canned_results={
+            input_file_a: results("ethanol", "702"),
+            input_file_b: results("ethyl alcohol", "999"),
+        },
+    )
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, fake, _request(tmp_path, input_file_a))
+        session.commit()
+        get_or_create_run(session, fake, _request(tmp_path, input_file_b))
+        session.commit()
+
+        assert session.scalars(select(Molecule.name)).all() == ["ethanol"]
+        assert _stored_links(session) == [("SAMEINCHIKEY01", "PubChem", "702")]
+
+
+def test_molecules_and_links_are_dropped_with_the_callers_transaction(
+    tmp_path: Path,
+) -> None:
+    input_file = _write_input_file(tmp_path)
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        get_or_create_run(session, FakeSirius(), _request(tmp_path, input_file))
+        assert _stored_links(session)
+        session.rollback()
+
+        assert session.scalars(select(Molecule)).all() == []
+        assert session.scalars(select(MoleculeLink)).all() == []
 
 
 def _class(

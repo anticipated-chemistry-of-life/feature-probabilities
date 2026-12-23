@@ -58,6 +58,7 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    DBLink,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -101,6 +102,8 @@ DEFAULT_RESULTS: tuple[FeatureStructureCandidate, ...] = (
             adduct="[M+H]+",
             formula_id="fake-formula-1",
             xlog_p=0.5,
+            structure_name="ethanol",
+            db_links=[DBLink(name="PubChem", id="702")],
         ),
     ),
 )
