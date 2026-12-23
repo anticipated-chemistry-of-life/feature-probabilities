@@ -27,6 +27,7 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Feature,
+    FormulaCandidate,
     KdeModel,
     Molecule,
     SiriusRun,
@@ -121,6 +122,30 @@ def _insert_feature(
     return feature
 
 
+def _formula_candidate(
+    session: Session, feature: Feature, adduct: str
+) -> FormulaCandidate:
+    """`feature`'s formula candidate for `adduct`, inserted if it has none yet."""
+    formula_id = f"formula-{adduct}"
+    formula_candidate = session.scalars(
+        select(FormulaCandidate).where(
+            FormulaCandidate.feature_id == feature.feature_id,
+            FormulaCandidate.formula_id == formula_id,
+        )
+    ).one_or_none()
+    if formula_candidate is None:
+        formula_candidate = FormulaCandidate(
+            feature_id=feature.feature_id,
+            formula_id=formula_id,
+            molecular_formula="C2H6O",
+            adduct=adduct,
+            rank=1,
+        )
+        session.add(formula_candidate)
+        session.flush()
+    return formula_candidate
+
+
 def _insert_candidate(
     session: Session,
     *,
@@ -144,6 +169,7 @@ def _insert_candidate(
         )
         session.add(molecule)
         session.flush()
+    formula_candidate = _formula_candidate(session, feature, adduct)
     session.add(
         Annotation(
             feature_id=feature.feature_id,
@@ -153,8 +179,7 @@ def _insert_candidate(
             tanimoto_similarity=1.0,
             mces_dist_to_top_hit=0.0,
             xlogp=1.0,
-            adduct=adduct,
-            formula_id="formula-1",
+            formula_candidate_id=formula_candidate.formula_candidate_id,
         )
     )
     session.flush()
@@ -777,6 +802,7 @@ def _seed_oversized_positive_incorrect_set(session: Session) -> None:
             for i in range(_OVERSIZE)
         ],
     )
+    formula_candidate = _formula_candidate(session, feature, "[M+H]+")
     session.execute(
         sa_insert(Annotation),
         [
@@ -788,8 +814,7 @@ def _seed_oversized_positive_incorrect_set(session: Session) -> None:
                 "tanimoto_similarity": 1.0,
                 "mces_dist_to_top_hit": 0.0,
                 "xlogp": 1.0,
-                "adduct": "[M+H]+",
-                "formula_id": "formula-1",
+                "formula_candidate_id": formula_candidate.formula_candidate_id,
             }
             for i in range(_OVERSIZE)
         ],

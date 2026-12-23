@@ -60,6 +60,7 @@ from feature_probabilities.schema import (
     CompoundClass,
     Extract,
     Feature,
+    FormulaCandidate,
     Molecule,
     SiriusRun,
     Species,
@@ -444,6 +445,15 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
         )
         session.add(feature)
         session.flush()
+        formula_candidate = FormulaCandidate(
+            feature_id=feature.feature_id,
+            formula_id="gt-formula-1",
+            molecular_formula="C2H6O",
+            adduct="[M+H-H2O]+",
+            rank=1,
+        )
+        session.add(formula_candidate)
+        session.flush()
         annotation = Annotation(
             feature_id=feature.feature_id,
             molecule_id=molecule.molecule_id,
@@ -451,15 +461,13 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
             csi_score=-50.0,
             tanimoto_similarity=0.8,
             xlogp=0.1,
-            adduct="[M+H-H2O]+",
-            formula_id="gt-formula-1",
+            formula_candidate_id=formula_candidate.formula_candidate_id,
         )
         session.add_all(
             [
                 annotation,
                 CompoundClass(
-                    feature_id=feature.feature_id,
-                    formula_id="gt-formula-1",
+                    formula_candidate_id=formula_candidate.formula_candidate_id,
                     slot=SLOT_NPC_PATHWAY,
                     name="Alkaloids",
                 ),
@@ -510,9 +518,16 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
         [annotation] = session.scalars(
             select(Annotation).where(Annotation.feature_id == stored.feature_id)
         ).all()
-        assert annotation.adduct == "[M+H-H2O]+"
+        formula_candidate = session.get(
+            FormulaCandidate, annotation.formula_candidate_id
+        )
+        assert formula_candidate is not None
+        assert formula_candidate.adduct == "[M+H-H2O]+"
         [compound_class] = session.scalars(
-            select(CompoundClass).where(CompoundClass.feature_id == stored.feature_id)
+            select(CompoundClass).where(
+                CompoundClass.formula_candidate_id
+                == formula_candidate.formula_candidate_id
+            )
         ).all()
         assert compound_class.name == "Alkaloids"
         densities = session.get(
@@ -531,7 +546,11 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
         new_annotation = session.scalars(
             select(Annotation).where(Annotation.feature_id == new_feature.feature_id)
         ).one()
-        assert new_annotation.adduct == new_adduct
+        new_formula_candidate = session.get(
+            FormulaCandidate, new_annotation.formula_candidate_id
+        )
+        assert new_formula_candidate is not None
+        assert new_formula_candidate.adduct == new_adduct
 
 
 def test_a_database_holding_an_unknown_adduct_is_refused_before_any_sirius_work(

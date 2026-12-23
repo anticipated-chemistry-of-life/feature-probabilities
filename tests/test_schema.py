@@ -26,6 +26,7 @@ from feature_probabilities.schema import (
     CompoundClass,
     Extract,
     Feature,
+    FormulaCandidate,
     KdeModel,
     Molecule,
     OutdatedDatabaseError,
@@ -45,11 +46,22 @@ EXPECTED_TABLE_NAMES = {
     "sirius_runs",
     "features",
     "molecules",
+    "formula_candidates",
     "annotations",
     "compound_classes",
     "kde_models",
     "calibration_densities",
 }
+
+
+def _formula_candidate(feature_id: int, *, adduct: str = "[M+H]+") -> FormulaCandidate:
+    return FormulaCandidate(
+        feature_id=feature_id,
+        formula_id="formula-1",
+        molecular_formula="C2H6O",
+        adduct=adduct,
+        rank=1,
+    )
 
 
 def _insert_full_graph(session: Session) -> dict[str, int]:
@@ -108,6 +120,10 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
     session.add_all([feature, molecule])
     session.flush()
 
+    formula_candidate = _formula_candidate(feature.feature_id)
+    session.add(formula_candidate)
+    session.flush()
+
     annotation = Annotation(
         feature_id=feature.feature_id,
         molecule_id=molecule.molecule_id,
@@ -116,8 +132,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         tanimoto_similarity=0.8,
         mces_dist_to_top_hit=0.0,
         xlogp=1.2,
-        adduct="[M+H]+",
-        formula_id="formula-1",
+        formula_candidate_id=formula_candidate.formula_candidate_id,
     )
     session.add(annotation)
     session.flush()
@@ -147,6 +162,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         "run_id": run.run_id,
         "feature_id": feature.feature_id,
         "molecule_id": molecule.molecule_id,
+        "formula_candidate_id": formula_candidate.formula_candidate_id,
         "annotation_id": annotation.annotation_id,
         "kde_model_id": kde_model.kde_model_id,
     }
@@ -193,7 +209,7 @@ def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
                 "SELECT table_name || '.' || column_name, data_type "
                 "FROM information_schema.columns "
                 "WHERE (table_name, column_name) IN "
-                "(('annotations', 'adduct'), ('features', 'detected_adducts'), "
+                "(('formula_candidates', 'adduct'), ('features', 'detected_adducts'), "
                 "('features', 'true_adduct'))"
             ).all()
         )
@@ -204,7 +220,7 @@ def test_create_database_stores_every_adduct_column_as_the_adduct_enum(
         )
     engine.dispose()
 
-    assert column_types["annotations.adduct"].startswith("ENUM(")
+    assert column_types["formula_candidates.adduct"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].startswith("ENUM(")
     assert column_types["features.detected_adducts"].endswith(")[]")
     assert column_types["features.true_adduct"].startswith("ENUM(")
@@ -316,8 +332,7 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
         ids = _insert_full_graph(session)
         session.add(
             CompoundClass(
-                feature_id=ids["feature_id"],
-                formula_id="formula-1",
+                formula_candidate_id=ids["formula_candidate_id"],
                 slot=SLOT_NPC_PATHWAY,
                 name="Alkaloids",
             )
@@ -340,6 +355,9 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
         )
         session.add(feature)
         session.flush()
+        formula_candidate = _formula_candidate(feature.feature_id, adduct=new_adduct)
+        session.add(formula_candidate)
+        session.flush()
         session.add(
             Annotation(
                 feature_id=feature.feature_id,
@@ -348,8 +366,7 @@ def test_opening_a_database_with_a_narrower_adduct_enum_widens_it_keeping_every_
                 csi_score=0.7,
                 tanimoto_similarity=0.6,
                 xlogp=1.2,
-                adduct=new_adduct,
-                formula_id="formula-2",
+                formula_candidate_id=formula_candidate.formula_candidate_id,
             )
         )
         session.commit()
@@ -381,6 +398,7 @@ def test_inserting_one_valid_row_per_table_succeeds() -> None:
         assert session.get(SiriusRun, ids["run_id"]) is not None
         assert session.get(Feature, ids["feature_id"]) is not None
         assert session.get(Molecule, ids["molecule_id"]) is not None
+        assert session.get(FormulaCandidate, ids["formula_candidate_id"]) is not None
         assert session.get(Annotation, ids["annotation_id"]) is not None
         assert session.get(KdeModel, ids["kde_model_id"]) is not None
         densities = session.get(
@@ -446,8 +464,47 @@ def test_duplicate_feature_molecule_annotation_pair_is_rejected() -> None:
                 tanimoto_similarity=0.5,
                 mces_dist_to_top_hit=1.0,
                 xlogp=0.5,
-                adduct="[M+Na]+",
-                formula_id="formula-2",
+                formula_candidate_id=ids["formula_candidate_id"],
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.commit()
+
+
+def test_duplicate_formula_id_within_a_feature_is_rejected() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        session.commit()
+
+        session.add(_formula_candidate(ids["feature_id"]))
+        with pytest.raises(sa.exc.IntegrityError):
+            session.commit()
+
+
+def test_an_annotation_cannot_use_another_features_formula_candidate() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        other = Feature(
+            run_id=ids["run_id"],
+            external_feature_id="feature-2",
+            ion_mass=323.1,
+            charge=1,
+            detected_adducts=["[M+H]+"],
+        )
+        session.add(other)
+        session.commit()
+
+        session.add(
+            Annotation(
+                feature_id=other.feature_id,
+                molecule_id=ids["molecule_id"],
+                rank=1,
+                csi_score=0.5,
+                tanimoto_similarity=0.5,
+                xlogp=0.5,
+                formula_candidate_id=ids["formula_candidate_id"],
             )
         )
         with pytest.raises(sa.exc.IntegrityError):
@@ -568,5 +625,5 @@ def test_duplicate_calibration_densities_for_same_annotation_and_kde_model_is_re
             session.commit()
 
 
-def test_schema_metadata_lists_exactly_the_nine_expected_tables() -> None:
+def test_schema_metadata_lists_exactly_the_ten_expected_tables() -> None:
     assert set(Base.metadata.tables) == EXPECTED_TABLE_NAMES

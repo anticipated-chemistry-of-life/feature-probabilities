@@ -26,6 +26,14 @@ real wrapper, only each such feature's Top-k: its canned rows stand for
 SIRIUS's full candidate list, of which the `top_k` best by CSI:FingerID
 score come back, best first.
 
+`get_formula_candidates` mirrors SIRIUS's invariant that every structure
+candidate belongs to a formula candidate: each requested feature's canned
+structure candidates (all of them, not only the Top-k) imply their formula
+candidates, ranked in order of appearance. `canned_formula_candidates`
+(falling back to `default_formula_candidates`), each a mapping from
+`(aligned_feature_id, formula_id)`, adds formula candidates without a
+structure candidate and replaces implied ones.
+
 `get_compound_classes` results are keyed the same way
 (`canned_compound_classes`, falling back to `default_compound_classes`),
 each a mapping from `(aligned_feature_id, formula_id)` to that formula
@@ -58,6 +66,7 @@ from PySirius import (
     CompoundClass,
     CompoundClasses,
     CompoundClassType,
+    FormulaCandidate,
     JobSubmission,
     LcmsSubmissionParameters,
     StructureCandidateFormula,
@@ -136,6 +145,12 @@ class FakeSirius:
     )
     default_results: list[FeatureStructureCandidate] = field(
         default_factory=lambda: list(DEFAULT_RESULTS)
+    )
+    canned_formula_candidates: dict[
+        Path, dict[FormulaCandidateKey, FormulaCandidate]
+    ] = field(default_factory=dict)
+    default_formula_candidates: dict[FormulaCandidateKey, FormulaCandidate] = field(
+        default_factory=dict
     )
     canned_compound_classes: dict[Path, dict[FormulaCandidateKey, CompoundClasses]] = (
         field(default_factory=dict)
@@ -221,10 +236,51 @@ class FakeSirius:
                 return list(canned)
         return list(self.default_features)
 
+    def get_formula_candidates(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+        self._require_project()
+        explicit = self.default_formula_candidates
+        if self._current_spectra_file is not None:
+            explicit = self.canned_formula_candidates.get(
+                self._current_spectra_file, explicit
+            )
+        candidates: dict[FormulaCandidateKey, FormulaCandidate] = {}
+        for aligned_feature_id, rows in self._rows_by_feature(features).items():
+            rank = 0
+            for row in rows:
+                key = (aligned_feature_id, row.candidate.formula_id)
+                if row.candidate.formula_id is None or key in candidates:
+                    continue
+                rank += 1
+                candidates[key] = FormulaCandidate(
+                    formula_id=row.candidate.formula_id,
+                    molecular_formula=row.candidate.molecular_formula,
+                    adduct=row.candidate.adduct,
+                    rank=rank,
+                )
+        requested = {feature.aligned_feature_id for feature in features}
+        candidates.update(
+            (key, candidate)
+            for key, candidate in explicit.items()
+            if key[0] in requested
+        )
+        return candidates
+
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
     ) -> list[FeatureStructureCandidate]:
         self._require_project()
+        return [
+            row
+            for feature_rows in self._rows_by_feature(features).values()
+            for row in sorted(feature_rows, key=_best_csi_score_first)[:top_k]
+        ]
+
+    def _rows_by_feature(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[str | None, list[FeatureStructureCandidate]]:
+        """The current file's canned structure candidates of `features`."""
         rows = self.default_results
         if self._current_spectra_file is not None:
             rows = self.canned_results.get(self._current_spectra_file, rows)
@@ -236,11 +292,7 @@ class FakeSirius:
                 rows_by_feature.setdefault(row.feature.aligned_feature_id, []).append(
                     row
                 )
-        return [
-            row
-            for feature_rows in rows_by_feature.values()
-            for row in sorted(feature_rows, key=_best_csi_score_first)[:top_k]
-        ]
+        return rows_by_feature
 
     def get_compound_classes(
         self, formula_candidates: Sequence[FormulaCandidateKey]

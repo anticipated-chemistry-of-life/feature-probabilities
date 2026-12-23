@@ -35,6 +35,7 @@ from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
     Annotation,
     Feature,
+    FormulaCandidate,
     KdeModel,
     SiriusRun,
     create_database,
@@ -170,12 +171,29 @@ def annotate_and_check(
                     .where(Feature.run_id == run.run_id)
                 )
             )
+            formula_candidates = session.scalars(
+                select(FormulaCandidate)
+                .join(Feature, FormulaCandidate.feature_id == Feature.feature_id)
+                .where(Feature.run_id == run.run_id)
+            ).all()
+            annotated_formula_candidate_ids = set(
+                session.scalars(select(Annotation.formula_candidate_id))
+            )
     finally:
         engine.dispose()
 
     assert features
     detected = [adduct for feature in features for adduct in feature.detected_adducts]
     assert set(detected) <= set(ADDUCTS)
+
+    assert formula_candidates
+    assert all(
+        candidate.molecular_formula and candidate.adduct and candidate.rank >= 1
+        for candidate in formula_candidates
+    )
+    assert annotated_formula_candidate_ids <= {
+        candidate.formula_candidate_id for candidate in formula_candidates
+    }
 
     assert export_path.exists()
     exported_annotation_ids = set(pd.read_csv(export_path)["annotation_id"])

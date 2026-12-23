@@ -133,6 +133,7 @@ from feature_probabilities.schema import (
     CalibrationDensities,
     Extract,
     Feature,
+    FormulaCandidate,
     Molecule,
     OutdatedDatabaseError,
     SiriusRun,
@@ -313,7 +314,7 @@ def _export_rows(
             Molecule.smiles,
             Annotation.csi_score,
             Annotation.rank,
-            Annotation.adduct,
+            FormulaCandidate.adduct,
             CalibrationDensities.log_correct_density,
             CalibrationDensities.log_incorrect_density,
         )
@@ -321,6 +322,10 @@ def _export_rows(
         .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
         .join(Extract, SiriusRun.extract_id == Extract.extract_id)
         .join(Molecule, Annotation.molecule_id == Molecule.molecule_id)
+        .join(
+            FormulaCandidate,
+            Annotation.formula_candidate_id == FormulaCandidate.formula_candidate_id,
+        )
         .join(
             CalibrationDensities,
             (CalibrationDensities.annotation_id == Annotation.annotation_id)

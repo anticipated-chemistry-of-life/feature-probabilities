@@ -32,6 +32,7 @@ from feature_probabilities.cli_generate_groundtruth import main
 from feature_probabilities.schema import (
     Annotation,
     Feature,
+    FormulaCandidate,
     SiriusRun,
     create_database,
 )
@@ -355,7 +356,11 @@ def test_a_ground_truth_feature_stores_its_true_adduct_as_an_adduct_enum_value(
         feature = session.scalars(select(Feature)).one()
         annotation = session.scalars(select(Annotation)).one()
         assert feature.true_adduct == "[M+FA]-"
-        assert feature.true_adduct == annotation.adduct
+        formula_candidate = session.get(
+            FormulaCandidate, annotation.formula_candidate_id
+        )
+        assert formula_candidate is not None
+        assert feature.true_adduct == formula_candidate.adduct
 
 
 def test_each_ionization_mode_gets_its_own_chunk_charge_and_run(

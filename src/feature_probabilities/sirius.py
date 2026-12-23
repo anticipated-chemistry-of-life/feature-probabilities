@@ -2,13 +2,12 @@
 
 Covers exactly the SIRIUS interaction itself -- attach-or-start plus login,
 shutdown (and lazy restart after it), project lifecycle, importing spectra
-(both the pre-picked and mzML/peak-picking paths), submitting an analysis
-job (with a stall watchdog that kills a deadlocked SIRIUS), and reading back
-each feature's Top-k structure candidates joined with its ion mass and the
-best-matching compound classes of formula candidates. It deliberately does
-**not** know about rerun-avoidance caching or DuckDB persistence
-(`sirius_runs` cache lookups and `features`/`annotations`/`molecules`/
-`compound_classes` row persistence): that ties this wrapper together with
+(both the pre-picked and mzML/peak-picking paths), submitting an analysis job (with a stall watchdog that kills a deadlocked SIRIUS), and reading back
+each feature's formula candidates, its Top-k structure candidates joined with its
+ion mass, and the best-matching compound classes of formula candidates. It
+deliberately does **not** know about rerun-avoidance caching or DuckDB
+persistence (`sirius_runs` cache lookups and `features`/`formula_candidates`/
+`annotations`/`molecules`/`compound_classes` row persistence): that ties this wrapper together with
 `checksums.py` and `schema.py` in a later ticket (#19). This module never
 imports either.
 
@@ -40,6 +39,7 @@ from PySirius import (
     AccountCredentials,
     AlignedFeature,
     CompoundClasses,
+    FormulaCandidate,
     JobProgress,
     JobState,
     JobSubmission,
@@ -196,6 +196,18 @@ class SiriusInterface(Protocol):
         """
         ...
 
+    def get_formula_candidates(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+        """Every Formula candidate of each of `features` in the current project.
+
+        All of them, with or without structure candidates, keyed as
+        `get_compound_classes` takes them (CONTEXT.md's Formula candidate). A
+        feature without any contributes no entry. Callers pass only the
+        features the analysis job ran on.
+        """
+        ...
+
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
     ) -> list[FeatureStructureCandidate]:
@@ -331,6 +343,11 @@ def _credentials_from_env() -> AccountCredentials:
 #: that one, returning the *worst* candidates first (ADR 0001).
 _BEST_CSI_SCORE_FIRST = "csiScore,desc"
 
+#: Page size for reading a feature's formula candidates, all of them: SIRIUS
+#: computes only a handful per feature (`number_of_candidates`), so one page
+#: normally holds them.
+_FORMULA_CANDIDATES_PAGE_SIZE = 100
+
 
 #: How long an analysis job's progress may stand still before `Sirius.run`
 #: declares SIRIUS deadlocked and kills it. SIRIUS 6.5.4 can park every
@@ -450,6 +467,29 @@ class Sirius:
     def get_features(self) -> list[AlignedFeature]:
         project_id = self._require_project_id()
         return self._api.features().get_aligned_features(project_id)
+
+    def get_formula_candidates(
+        self, features: Sequence[AlignedFeature]
+    ) -> dict[FormulaCandidateKey, FormulaCandidate]:
+        project_id = self._require_project_id()
+        features_api = self._api.features()
+        candidates: dict[FormulaCandidateKey, FormulaCandidate] = {}
+        for feature in features:
+            page_number, page_count = 0, 1
+            while page_number < page_count:
+                page = features_api.get_formula_candidates_page(
+                    project_id,
+                    feature.aligned_feature_id,
+                    page=page_number,
+                    size=_FORMULA_CANDIDATES_PAGE_SIZE,
+                )
+                for candidate in page.content or []:
+                    candidates[(feature.aligned_feature_id, candidate.formula_id)] = (
+                        candidate
+                    )
+                page_count = page.page.total_pages
+                page_number += 1
+        return candidates
 
     def get_structure_candidates(
         self, features: Sequence[AlignedFeature], *, top_k: int
