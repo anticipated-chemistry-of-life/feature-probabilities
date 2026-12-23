@@ -28,6 +28,7 @@ from feature_probabilities.schema import (
     Feature,
     KdeModel,
     Molecule,
+    MoleculeLink,
     OutdatedDatabaseError,
     SiriusRun,
     Species,
@@ -45,6 +46,7 @@ EXPECTED_TABLE_NAMES = {
     "sirius_runs",
     "features",
     "molecules",
+    "molecule_links",
     "annotations",
     "compound_classes",
     "kde_models",
@@ -104,8 +106,17 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         inchikey="AXFAVZQXPFQIEI",
         smiles="CCO",
         molecular_formula="C2H6O",
+        name="ethanol",
+        inchi="InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3",
     )
     session.add_all([feature, molecule])
+    session.flush()
+
+    session.add(
+        MoleculeLink(
+            molecule_id=molecule.molecule_id, database="PubChem", link_id="702"
+        )
+    )
     session.flush()
 
     annotation = Annotation(
@@ -152,7 +163,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
     }
 
 
-def test_create_database_creates_a_file_containing_all_nine_tables(
+def test_create_database_creates_a_file_containing_every_table(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "fresh" / "database.duckdb"
@@ -568,5 +579,18 @@ def test_duplicate_calibration_densities_for_same_annotation_and_kde_model_is_re
             session.commit()
 
 
-def test_schema_metadata_lists_exactly_the_nine_expected_tables() -> None:
+def test_a_duplicate_molecule_link_is_rejected() -> None:
+    engine = create_database(":memory:")
+    with Session(engine) as session:
+        ids = _insert_full_graph(session)
+        session.add(
+            MoleculeLink(
+                molecule_id=ids["molecule_id"], database="PubChem", link_id="702"
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            session.commit()
+
+
+def test_schema_metadata_lists_exactly_the_expected_tables() -> None:
     assert set(Base.metadata.tables) == EXPECTED_TABLE_NAMES

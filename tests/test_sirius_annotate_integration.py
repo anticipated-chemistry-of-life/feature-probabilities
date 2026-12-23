@@ -36,6 +36,8 @@ from feature_probabilities.schema import (
     Annotation,
     Feature,
     KdeModel,
+    Molecule,
+    MoleculeLink,
     SiriusRun,
     create_database,
 )
@@ -170,6 +172,8 @@ def annotate_and_check(
                     .where(Feature.run_id == run.run_id)
                 )
             )
+            molecules = session.scalars(select(Molecule)).all()
+            links = session.scalars(select(MoleculeLink)).all()
     finally:
         engine.dispose()
 
@@ -187,6 +191,15 @@ def annotate_and_check(
         assert feature.expanded_databases is not None
     detected = [adduct for feature in features for adduct in feature.detected_adducts]
     assert set(detected) <= set(ADDUCTS)
+    assert any(molecule.name for molecule in molecules)
+    assert any(molecule.inchi for molecule in molecules)
+    assert all(
+        molecule.inchi.startswith("InChI=1S/")
+        for molecule in molecules
+        if molecule.inchi
+    )
+    assert any(link.database == "PubChem" and link.link_id for link in links)
+    assert all(link.link_id != "null" for link in links)
 
     assert export_path.exists()
     exported_annotation_ids = set(pd.read_csv(export_path)["annotation_id"])

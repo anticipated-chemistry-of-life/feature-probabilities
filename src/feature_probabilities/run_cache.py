@@ -17,8 +17,9 @@ actual rerun-avoidance behavior both `generate-groundtruth` and
   any), and run it, then persist a new `sirius_runs` row plus those
   `features`, the annotations of each one's `top_k` best-ranked structure
   candidates (CONTEXT.md's Top-k), (deduplicated globally by `inchikey`)
-  `molecules` rows, and the best-matching `compound_classes` of exactly the
-  formula candidates those annotations reference. The quality filter,
+  `molecules` rows with each new one's `molecule_links`, and the
+  best-matching `compound_classes` of exactly the formula candidates those
+  annotations reference. The quality filter,
   `top_k` and `SAVED_DATA_VERSION` are all part of
   `analysis_params_checksum`, so runs differing in any of them never share
   a cache identity.
@@ -33,15 +34,18 @@ character -- no truncation step), and `smiles` is RDKit-canonicalized with
 stereochemistry stripped before insert -- or stored verbatim when RDKit
 can't parse it (SIRIUS's candidate databases contain valence-violating
 structures, e.g. a divalent `[Cl-]`), so one bad candidate never fails a run.
+Its `inchi` is computed from SIRIUS's SMILES before that stripping, and is NULL
+when RDKit can't produce one. A Molecule keeps the name, InChI and links of the
+first run that stored it, as it does its SMILES.
 
 Callers control the transaction: this module `flush`es (so newly-inserted
 rows get their autoincrement ids) but never `commit`s, matching
 `metadata.py`'s convention.
 
-A run's `molecules` and `annotations` are written in bulk (issue #27): one
-set-based lookup of the run's already-stored molecules, then Arrow-backed
-`INSERT`s with ids drawn from the tables' own sequences, all on the
-session's DuckDB connection and so inside the caller's transaction. A
+A run's `molecules`, `molecule_links` and `annotations` are written in bulk
+(issue #27): one set-based lookup of the run's already-stored molecules, then
+Arrow-backed `INSERT`s with ids drawn from the tables' own sequences, all on
+the session's DuckDB connection and so inside the caller's transaction. A
 per-candidate lookup cannot be used: DuckDB's unique index on `inchikey`
 only covers committed rows, so each lookup also scans every molecule
 inserted earlier in the same transaction, which made persisting one chunk
@@ -57,7 +61,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import pyarrow as pa
 from PySirius import FeatureAnnotations
-from rdkit import Chem
+from rdkit import Chem, rdBase
 from sqlalchemy import func, select
 
 from feature_probabilities.adduct import resolve_adduct
@@ -70,6 +74,7 @@ from feature_probabilities.schema import (
     ANNOTATION_ID_SEQUENCE,
     COMPOUND_CLASS_ID_SEQUENCE,
     MOLECULE_ID_SEQUENCE,
+    MOLECULE_LINK_ID_SEQUENCE,
     SLOT_CLASSYFIRE_ALTERNATIVE,
     SLOT_CLASSYFIRE_LINEAGE,
     SLOT_NPC_CLASS,
@@ -79,6 +84,7 @@ from feature_probabilities.schema import (
     CompoundClass,
     Feature,
     Molecule,
+    MoleculeLink,
     SiriusRun,
 )
 
@@ -185,19 +191,31 @@ class SiriusRunResult:
     from_cache: bool
 
 
-def _canonical_smiles(smiles: str) -> str:
-    """RDKit-canonicalized, stereochemistry-stripped form of `smiles`.
+class _Structure(NamedTuple):
+    """What RDKit derives from a structure candidate's SMILES."""
 
-    Returns `smiles` unchanged when RDKit can't parse it: SIRIUS's candidate
-    databases contain chemically invalid structures (e.g. `C[Cl-]N`,
-    `C=BrC`), and rejecting them would discard every other candidate in
-    the run along with them.
+    smiles: str
+    inchi: str | None
+
+
+def _structure(smiles: str) -> _Structure:
+    """The stored SMILES and InChI of `smiles`.
+
+    The SMILES is RDKit-canonicalized with stereochemistry stripped; the InChI
+    is computed before that, so it keeps the stereochemistry. When RDKit can't
+    parse `smiles` it is returned unchanged, without an InChI: SIRIUS's
+    candidate databases contain chemically invalid structures (e.g.
+    `C[Cl-]N`, `C=BrC`), and rejecting them would discard every other
+    candidate in the run along with them.
     """
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        return smiles
+        return _Structure(smiles, None)
+    # Thousands of candidates would each log e.g. "Omitted undefined stereo".
+    with rdBase.BlockLogs():
+        inchi = Chem.MolToInchi(mol) or None
     Chem.RemoveStereochemistry(mol)
-    return Chem.MolToSmiles(mol, canonical=True)
+    return _Structure(Chem.MolToSmiles(mol, canonical=True), inchi)
 
 
 class _Checksums(NamedTuple):
@@ -286,6 +304,8 @@ def _persist_candidates(
 ) -> None:
     """Bulk-insert `candidate_rows` as `annotations`, adding any `molecules` not yet stored.
 
+    Each added molecule gets its `molecule_links` too.
+
     `candidate_adducts` holds each row's `adduct` enum value, in row order.
 
     Ids are allocated in candidate order -- a molecule's at its first
@@ -314,6 +334,20 @@ def _persist_candidates(
         Molecule,
         _molecule_rows(new_molecule_ids, new_molecule_candidates),
     )
+    links = [
+        (molecule_id, database, link_id)
+        for molecule_id, candidate in zip(
+            new_molecule_ids, new_molecule_candidates, strict=True
+        )
+        for database, link_id in _links(candidate)
+    ]
+    _insert_arrow(
+        connection,
+        MoleculeLink,
+        _molecule_link_rows(
+            _next_ids(session, MOLECULE_LINK_ID_SEQUENCE, len(links)), links
+        ),
+    )
     molecule_id_by_inchikey.update(
         zip(
             (candidate.inchi_key for candidate in new_molecule_candidates),
@@ -341,16 +375,43 @@ def _molecule_rows(
     molecule_ids: list[int], first_candidates: list[StructureCandidateFormula]
 ) -> pa.Table:
     """`molecules` rows for new molecules, each built from its first structure candidate."""
+    structures = [_structure(c.smiles) for c in first_candidates]
     return pa.table(
         {
             "molecule_id": pa.array(molecule_ids, pa.int32()),
             "inchikey": pa.array([c.inchi_key for c in first_candidates], pa.string()),
-            "smiles": pa.array(
-                [_canonical_smiles(c.smiles) for c in first_candidates], pa.string()
-            ),
+            "smiles": pa.array([s.smiles for s in structures], pa.string()),
             "molecular_formula": pa.array(
                 [c.molecular_formula for c in first_candidates], pa.string()
             ),
+            "name": pa.array([c.structure_name for c in first_candidates], pa.string()),
+            "inchi": pa.array([s.inchi for s in structures], pa.string()),
+        }
+    )
+
+
+def _links(candidate: StructureCandidateFormula) -> list[tuple[str, str | None]]:
+    """Each distinct (database, id) `candidate` links to, in SIRIUS's order."""
+    return list(
+        dict.fromkeys(
+            # SIRIUS returns the text `null` as the id of some links.
+            (link.name, None if link.id == "null" else link.id)
+            for link in candidate.db_links or []
+            if link is not None
+        )
+    )
+
+
+def _molecule_link_rows(
+    link_ids: list[int], links: list[tuple[int, str, str | None]]
+) -> pa.Table:
+    """`molecule_links` rows, one per (molecule_id, database, id) of `links`."""
+    return pa.table(
+        {
+            "molecule_link_id": pa.array(link_ids, pa.int32()),
+            "molecule_id": pa.array([link[0] for link in links], pa.int32()),
+            "database": pa.array([link[1] for link in links], pa.string()),
+            "link_id": pa.array([link[2] for link in links], pa.string()),
         }
     )
 
@@ -539,7 +600,7 @@ def _next_ids(session: Session, sequence: IdSequence, count: int) -> list[int]:
 
 def _insert_arrow(
     connection: _DuckDBConnection,
-    model: type[Molecule | Annotation | CompoundClass],
+    model: type[Molecule | MoleculeLink | Annotation | CompoundClass],
     rows: pa.Table,
 ) -> None:
     """Append `rows` to `model`'s table, matching columns by name."""
@@ -693,9 +754,9 @@ def get_or_create_run(
     at all. Otherwise runs SIRIUS via `sirius` and persists a new,
     coexisting `sirius_runs` row plus its `features` (only those passing
     `request.annotated_qualities`, if set), `annotations`,
-    (deduplicated globally by `inchikey`) `molecules` rows, and the
-    best-matching `compound_classes` of the formula candidates those
-    `annotations` reference.
+    (deduplicated globally by `inchikey`) `molecules` rows with each new one's
+    `molecule_links`, and the best-matching `compound_classes` of the formula
+    candidates those `annotations` reference.
     """
     checksums = _checksums(request)
 
