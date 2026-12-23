@@ -15,4 +15,4 @@ set -euo pipefail
 
 uv run generate-groundtruth ;
 uv run fit-kde ;
-uv run evaluate-calibration --plot lr_vs_baseline.svg ;
+uv run evaluate-calibration --plot logit_vs_lr.svg ;

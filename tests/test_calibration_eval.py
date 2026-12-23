@@ -14,14 +14,35 @@ import pytest
 from feature_probabilities.calibration_eval import (
     EvalCandidate,
     EvalFeature,
+    EvaluationRow,
     IdentityShares,
+    MissingEvidenceError,
     NoUsableUnseenFeaturesError,
     TruthPoint,
     eval_features,
     evaluate_calibration,
     identity_shares,
 )
-from feature_probabilities.groundtruth import GroundTruthAnnotationRow
+
+
+def _candidates(
+    ion_mass: float,
+    correct_scores: list[float],
+    incorrect_scores: list[float],
+) -> tuple[EvalCandidate, ...]:
+    """Correct candidates first, then incorrect ones, ranked by CSI score as SIRIUS does."""
+    scores = [*correct_scores, *incorrect_scores]
+    by_score = sorted(range(len(scores)), key=lambda i: -scores[i])
+    return tuple(
+        EvalCandidate(
+            ion_mass=ion_mass,
+            csi_score=score,
+            correct=i < len(correct_scores),
+            rank=by_score.index(i) + 1,
+            formula_score=0.5,
+        )
+        for i, score in enumerate(scores)
+    )
 
 
 def _feature(
@@ -35,17 +56,19 @@ def _feature(
 ) -> EvalFeature:
     """A Feature at a random ion mass; correct candidates first, then incorrect ones.
 
-    Ion mass is drawn independently of correctness, so only the CSI score
-    carries signal.
+    Ion mass is drawn independently of correctness and everything else is
+    constant, so only the CSI score carries signal.
     """
-    ion_mass = float(rng.uniform(200.0, 400.0))
-    candidates = [EvalCandidate(ion_mass, score, True) for score in correct_scores]
-    candidates += [EvalCandidate(ion_mass, score, False) for score in incorrect_scores]
     return EvalFeature(
         true_inchikey=f"{ionization_mode[0].upper()}{index:013d}",
         ionization_mode=ionization_mode,
         seen=seen,
-        candidates=tuple(candidates),
+        confidence_exact=0.5,
+        confidence_approximate=0.5,
+        expansive_search=False,
+        candidates=_candidates(
+            float(rng.uniform(200.0, 400.0)), correct_scores, incorrect_scores
+        ),
     )
 
 
@@ -53,8 +76,8 @@ def _tilted_incorrect_features(n_per_mode: int = 60) -> list[EvalFeature]:
     """Correct scores are broad around 0; incorrect ones sit in a narrow band at higher scores.
 
     The correct density is broad, so a correct candidate with a high score
-    has a low density and loses to incorrect ones on the best-row baseline;
-    the likelihood ratio sees that the incorrect density is lower still.
+    has a low density, and SIRIUS ranks it below the incorrect ones; the
+    likelihood ratio sees that the incorrect density is lower still.
     """
     rng = np.random.default_rng(1)
     features = []
@@ -72,13 +95,13 @@ def _tilted_incorrect_features(n_per_mode: int = 60) -> list[EvalFeature]:
     return features
 
 
-def test_likelihood_ratio_beats_baseline_top_1_when_incorrect_candidates_crowd_the_correct_peak() -> (
+def test_likelihood_ratio_beats_sirius_top_1_when_incorrect_candidates_score_higher() -> (
     None
 ):
     report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
 
     for mode in report.modes:
-        assert mode.unseen.likelihood_ratio.top_1 > mode.unseen.baseline.top_1 + 0.2
+        assert mode.unseen.likelihood_ratio.top_1 > mode.unseen.sirius.top_1 + 0.2
 
 
 def _features_with_unlisted_share(
@@ -103,15 +126,12 @@ def _features_with_unlisted_share(
     return features
 
 
-def test_rho_and_c_rise_with_the_share_of_features_without_a_correct_assignment() -> (
-    None
-):
+def test_rho_rises_with_the_share_of_features_without_a_correct_assignment() -> None:
     few = evaluate_calibration(_features_with_unlisted_share(0.1), seed=0)
     many = evaluate_calibration(_features_with_unlisted_share(0.5), seed=0)
 
     for few_mode, many_mode in zip(few.modes, many.modes, strict=True):
         assert many_mode.rho > few_mode.rho
-        assert np.mean(many_mode.fold_c) > np.mean(few_mode.fold_c)
         assert np.mean(many_mode.fold_rho) > np.mean(few_mode.fold_rho)
     assert many.pooled_rho > few.pooled_rho
 
@@ -236,7 +256,7 @@ def test_reliability_bin_counts_sum_to_the_number_of_held_out_candidate_rows() -
             for feature in features
             if feature.ionization_mode == mode.ionization_mode
         )
-        for method in (mode.unseen.baseline, mode.unseen.likelihood_ratio):
+        for method in (mode.unseen.likelihood_ratio, mode.unseen.conditional_logit):
             assert len(method.reliability) == 10
             assert sum(bin_.count for bin_ in method.reliability) == n_candidates
 
@@ -270,14 +290,115 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
         assert mode.unseen.sirius.rank_1_correct == 0.6
 
 
-def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihood_ratio_promotes_the_truth() -> (
+def _confidence_features(
+    n_per_mode: int = 200, *, minus_infinity_every: int | None = None
+) -> list[EvalFeature]:
+    """The Confidence scores tell a right top hit from a wrong one; the CSI scores do not.
+
+    A quarter of the truths are unlisted. Every `minus_infinity_every`-th
+    Feature has `-Infinity` for both Confidence scores.
+    """
+    rng = np.random.default_rng(6)
+    features = []
+    for mode in ("positive", "negative"):
+        for i in range(n_per_mode):
+            feature = _feature(
+                rng,
+                index=i,
+                ionization_mode=mode,
+                correct_scores=[] if i % 4 == 0 else [float(rng.normal())],
+                incorrect_scores=[float(x) for x in rng.normal(size=2)],
+            )
+            right = any(c.correct and c.rank == 1 for c in feature.candidates)
+            confidence = float(rng.uniform(0.6, 1.0) if right else rng.uniform(0, 0.5))
+            if minus_infinity_every and i % minus_infinity_every == 0:
+                confidence = float("-inf")
+            features.append(
+                replace(
+                    feature,
+                    confidence_exact=confidence,
+                    confidence_approximate=confidence,
+                )
+            )
+    return features
+
+
+def test_the_logit_has_the_lower_log_loss_when_only_confidence_separates_top_hits() -> (
     None
 ):
-    report = evaluate_calibration(_tilted_incorrect_features(), seed=0)
+    report = evaluate_calibration(_confidence_features(), seed=0)
+
+    for mode in report.modes:
+        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        assert logit.log_loss < ratio.log_loss - 0.2
+        assert (
+            abs(logit.mean_rank_1_posterior - mode.unseen.sirius.rank_1_correct) < 0.05
+        )
+
+
+@pytest.mark.parametrize("every", [5, 200], ids=["many", "one per mode"])
+def test_a_feature_with_a_minus_infinity_confidence_score_gets_finite_probabilities(
+    every: int,
+) -> None:
+    """With one per mode, no fold that scores it has seen the case in training."""
+    features = _confidence_features(minus_infinity_every=every)
+
+    report = evaluate_calibration(features, seed=0)
+
+    assert all(point.is_finite for point in report.truth_points)
+    for mode in report.modes:
+        logit = mode.unseen.conditional_logit
+        assert np.isfinite(logit.log_loss)
+        assert 0.0 <= logit.mean_rank_1_posterior <= 1.0
+        assert 0.0 <= logit.mean_unknown_posterior <= 1.0
+
+
+def test_a_minus_infinity_score_is_not_a_very_low_score() -> None:
+    """`-Infinity` marks right top hits here, and low finite scores wrong ones."""
+    features = [
+        replace(
+            f,
+            confidence_exact=float("-inf")
+            if any(c.correct and c.rank == 1 for c in f.candidates)
+            else 0.01,
+            confidence_approximate=0.5,
+        )
+        for f in _confidence_features()
+    ]
+
+    report = evaluate_calibration(features, seed=0)
+
+    for mode in report.modes:
+        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        assert logit.log_loss < ratio.log_loss - 0.2
+
+
+def test_truth_points_off_the_identity_line_lie_above_it_when_the_logit_promotes_the_truth() -> (
+    None
+):
+    """Only the Formula candidate's score tells the truth from the other candidates."""
+    rng = np.random.default_rng(7)
+    features = []
+    for feature in _gaussian_features(
+        {"positive": 0.2, "negative": 0.2},
+        list_sizes=[4],
+        correct_mean=0.0,
+        n_per_mode=100,
+    ):
+        candidates = tuple(
+            replace(c, formula_score=float(rng.normal(0.8 if c.correct else 0.2, 0.1)))
+            for c in feature.candidates
+        )
+        features.append(replace(feature, candidates=candidates))
+
+    report = evaluate_calibration(features, seed=0)
 
     assert len(report.truth_points) == sum(
         mode.unseen.n_listed for mode in report.modes
     )
+    for mode in report.modes:
+        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        assert logit.top_1 > ratio.top_1 + 0.2
     for key in ("positive", "negative", "overall"):
         shares = report.identity_shares[key]
         assert shares.n + shares.n_non_finite == sum(
@@ -287,13 +408,13 @@ def test_most_truth_points_off_the_identity_line_lie_above_it_when_the_likelihoo
 
 
 def test_same_features_and_seed_give_an_identical_report() -> None:
-    first = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
-    second = evaluate_calibration(_features_with_unlisted_share(0.2), seed=7)
+    first = evaluate_calibration(_confidence_features(), seed=7)
+    second = evaluate_calibration(_confidence_features(), seed=7)
 
     assert first == second
 
 
-def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
+def test_ion_mass_does_not_change_the_likelihood_ratio_s_results() -> None:
     features = _features_with_unlisted_share(0.2)
     moved = [
         replace(
@@ -308,8 +429,11 @@ def test_ion_mass_does_not_change_the_held_out_evaluation() -> None:
     base = evaluate_calibration(features, seed=7)
     shifted = evaluate_calibration(moved, seed=7)
 
-    assert base.truth_points == shifted.truth_points
-    assert base.modes == shifted.modes
+    assert [p.x for p in base.truth_points] == [p.x for p in shifted.truth_points]
+    for before, after in zip(base.modes, shifted.modes, strict=True):
+        assert after.unseen.likelihood_ratio == before.unseen.likelihood_ratio
+        assert after.fold_rho == before.fold_rho
+        assert after.rho == before.rho
     assert base.pooled_rho == shifted.pooled_rho
 
 
@@ -319,10 +443,15 @@ def _with_seen(features: list[EvalFeature], every: int) -> list[EvalFeature]:
 
 
 def _with_seen_scores_moved(features: list[EvalFeature]) -> list[EvalFeature]:
-    """`features` with the CSI scores of the seen ones reversed and spread far apart."""
+    """`features` with the CSI scores of the seen ones reversed and spread far apart.
+
+    Their Confidence scores move too.
+    """
     return [
         replace(
             feature,
+            confidence_exact=0.99,
+            confidence_approximate=float("-inf"),
             candidates=tuple(
                 replace(c, csi_score=-20.0 * c.csi_score) for c in feature.candidates
             ),
@@ -353,7 +482,6 @@ def test_the_scores_of_seen_features_do_not_change_the_results_on_unseen_ones(
 
     for before, after in zip(base.modes, moved.modes, strict=True):
         assert after.unseen == before.unseen
-        assert after.fold_c == before.fold_c
         assert after.fold_rho == before.fold_rho
         assert after.rho == before.rho
         assert after.seen != before.seen
@@ -406,6 +534,7 @@ def test_a_mode_without_seen_features_reports_zero_of_them_and_no_metrics() -> N
         assert mode.seen.unlisted_share is None
         assert mode.seen.sirius.top_1 is None
         assert mode.seen.likelihood_ratio.log_loss is None
+        assert mode.seen.conditional_logit.log_loss is None
 
 
 @pytest.mark.parametrize("unusable", ["absent", "all seen", "all unlisted", "one left"])
@@ -431,25 +560,32 @@ def test_a_mode_without_usable_unseen_features_fails_naming_the_mode(
     assert "generate-groundtruth" in str(error.value)
 
 
-def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> None:
-    def row(
-        feature_id: int, true_inchikey: str, candidate: str
-    ) -> GroundTruthAnnotationRow:
-        return GroundTruthAnnotationRow(
-            feature_id=feature_id,
-            candidate_inchikey=candidate,
-            true_inchikey=true_inchikey,
-            adduct="[M + H]+",
-            ionization_mode="positive",
-            ion_mass=300.0,
-            csi_score=-100.0,
-        )
+def _evaluation_row(
+    feature_id: int, true_inchikey: str, candidate: str, **overrides: float | str | None
+) -> EvaluationRow:
+    values = {
+        "feature_id": feature_id,
+        "candidate_inchikey": candidate,
+        "true_inchikey": true_inchikey,
+        "adduct": "[M + H]+",
+        "ionization_mode": "positive",
+        "ion_mass": 300.0,
+        "csi_score": -100.0,
+        "rank": 1,
+        "formula_score": 0.5,
+        "confidence_exact": 0.5,
+        "confidence_approximate": 0.5,
+        "expansive_search_state": "OFF",
+    }
+    return EvaluationRow(**(values | overrides))
 
+
+def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> None:
     features = eval_features(
         [
-            row(1, "TRAINING", "OTHER"),
-            row(2, "NOVEL", "TRAINING"),
-            row(2, "NOVEL", "NOVEL"),
+            _evaluation_row(1, "TRAINING", "OTHER"),
+            _evaluation_row(2, "NOVEL", "TRAINING"),
+            _evaluation_row(2, "NOVEL", "NOVEL"),
         ],
         frozenset({"TRAINING"}),
     )
@@ -458,6 +594,50 @@ def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> No
         "TRAINING": True,
         "NOVEL": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("state", "widened"), [("OFF", False), ("EXACT", True), ("APPROXIMATE", True)]
+)
+def test_expansive_search_widened_the_search_unless_its_state_is_off(
+    state: str, widened: bool
+) -> None:
+    (feature,) = eval_features(
+        [_evaluation_row(1, "TRUE", "TRUE", expansive_search_state=state)], frozenset()
+    )
+
+    assert feature.expansive_search is widened
+
+
+@pytest.mark.parametrize(
+    ("field", "named"),
+    [
+        ("confidence_exact", "exact Confidence score"),
+        ("confidence_approximate", "approximate Confidence score"),
+        ("expansive_search_state", "Expansive search state"),
+        ("formula_score", "normalized SIRIUS score"),
+    ],
+)
+def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) -> None:
+    rows = [
+        _evaluation_row(41, "OTHER", "OTHER"),
+        _evaluation_row(42, "TRUE", "TRUE", **{field: None}),
+    ]
+
+    with pytest.raises(MissingEvidenceError, match="42") as error:
+        eval_features(rows, frozenset())
+
+    assert named in str(error.value)
+    assert "41" not in str(error.value)
+
+
+def test_a_missing_input_on_a_feature_the_deduplication_drops_is_no_error() -> None:
+    rows = [
+        _evaluation_row(1, "TRUE", "TRUE"),
+        _evaluation_row(2, "TRUE", "TRUE", confidence_exact=None),
+    ]
+
+    assert len(eval_features(rows, frozenset())) == 1
 
 
 def test_a_mode_without_truth_points_has_no_shares() -> None:
@@ -500,17 +680,20 @@ def _mass_independent_features(
     for mode in ("positive", "negative"):
         for mass_index, mass in enumerate(masses):
             for i in range(n_per_mode_and_mass):
-                candidates = [EvalCandidate(mass, float(rng.normal(0.5, 1.0)), True)]
-                candidates += [
-                    EvalCandidate(mass, float(s), False)
-                    for s in rng.normal(-0.5, 1.0, size=3)
-                ]
+                candidates = _candidates(
+                    mass,
+                    [float(rng.normal(0.5, 1.0))],
+                    [float(s) for s in rng.normal(-0.5, 1.0, size=3)],
+                )
                 features.append(
                     EvalFeature(
                         true_inchikey=f"{mode[0].upper()}{mass_index}{i:012d}",
                         ionization_mode=mode,
                         seen=False,
-                        candidates=tuple(candidates),
+                        confidence_exact=0.5,
+                        confidence_approximate=0.5,
+                        expansive_search=False,
+                        candidates=candidates,
                     )
                 )
     return features

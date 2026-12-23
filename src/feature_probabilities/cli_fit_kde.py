@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import click
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.config import (
@@ -92,15 +92,17 @@ class FitKdeSummary:
     diagnostics: dict[str, ModeDiagnostic]
 
 
-def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
-    """Every ground-truth-run feature-structure-candidate pair, joined and flattened.
+def ground_truth_select() -> Select[
+    tuple[Feature, Annotation, Molecule, SiriusRun, str]
+]:
+    """Selects every ground-truth-run feature-structure-candidate pair, joined.
 
     Restricted to `sirius_runs.source_kind == 'ground_truth_msnlib'` rows
     whose `features.true_inchikey` was actually resolved, so a field-run
-    Feature never contributes to the fit. Each row carries its SIRIUS run's
-    Ionization mode, which selects the KDE it is fitted into.
+    Feature never contributes to the fit. `evaluate-calibration` adds columns
+    to this same statement, so both read the same Features.
     """
-    stmt = (
+    return (
         select(Feature, Annotation, Molecule, SiriusRun, FormulaCandidate.adduct)
         .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
         .join(Annotation, Annotation.feature_id == Feature.feature_id)
@@ -112,6 +114,14 @@ def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
         .where(Feature.true_inchikey.is_not(None))
         .where(SiriusRun.source_kind == SOURCE_KIND_GROUND_TRUTH_MSNLIB)
     )
+
+
+def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
+    """The rows of :func:`ground_truth_select`, flattened.
+
+    Each row carries its SIRIUS run's Ionization mode, which selects the KDE
+    it is fitted into.
+    """
     return [
         GroundTruthAnnotationRow(
             feature_id=feature.feature_id,
@@ -123,7 +133,7 @@ def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:
             csi_score=annotation.csi_score,
         )
         for feature, annotation, molecule, sirius_run, adduct in session.execute(
-            stmt
+            ground_truth_select()
         ).all()
     ]
 

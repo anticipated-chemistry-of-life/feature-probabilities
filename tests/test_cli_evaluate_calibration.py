@@ -17,6 +17,7 @@ import pytest
 from click.testing import CliRunner, Result
 from db_helpers import add_formula_candidate
 from rdkit import Chem
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities import cli_evaluate_calibration, training_molecules
@@ -143,12 +144,16 @@ def _seed_ground_truth(session: Session) -> None:
                 charge=1 if mode == "positive" else -1,
                 detected_adducts=["[M+H]+" if mode == "positive" else "[M-H]-"],
                 true_inchikey=true_inchikey,
+                confidence_score_exact=float(rng.uniform()),
+                confidence_score_approximate=float(rng.uniform()),
+                expansive_search_state="OFF" if i % 2 else "EXACT",
             )
             session.add(feature)
             session.flush()
             formula_candidate = add_formula_candidate(
                 session, feature.feature_id, adduct=adduct
             )
+            formula_candidate.sirius_score_normalized = float(rng.uniform())
             candidates = [(f"{mode[0].upper()}X{j}{i:011d}", 0.2) for j in range(2)]
             if i >= 3 and i != 15:
                 candidates.append((true_inchikey, 0.8))
@@ -192,7 +197,8 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
     result = CliRunner().invoke(main, ["--config", str(config_path)])
 
     assert result.exit_code == 0, result.output
-    assert "baseline" in result.output
+    assert "baseline" not in result.output
+    assert "conditional logit" in result.output
     assert "likelihood ratio" in result.output
     assert "SIRIUS ranking" in result.output
     assert "top-1 accuracy" in result.output
@@ -222,6 +228,25 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
     }
     assert db_path.read_bytes() == db_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == files
+
+
+def test_a_null_confidence_score_fails_naming_the_feature(tmp_path: Path) -> None:
+    config_path, db_path = _seeded_db(tmp_path)
+    engine = create_database(db_path)
+    with Session(engine) as session:
+        feature = session.scalars(
+            select(Feature).where(Feature.external_feature_id == "feature-negative-7")
+        ).one()
+        feature.confidence_score_exact = None
+        feature_id = feature.feature_id
+        session.commit()
+    engine.dispose()
+
+    result = CliRunner().invoke(main, ["--config", str(config_path)])
+
+    assert result.exit_code == 1
+    assert f"Feature {feature_id} " in result.output
+    assert "exact Confidence score" in result.output
 
 
 def test_a_training_structures_error_comes_before_the_ground_truth_is_read(
@@ -314,8 +339,8 @@ def test_figure_has_a_no_data_panel_for_a_mode_without_points() -> None:
     low, high = positive.get_xlim()
     assert low < -3.0 and high > 0.0
     assert "probability" not in positive.get_xlabel() + positive.get_ylabel()
-    assert "likelihood ratio" in positive.get_ylabel()
-    assert "correct density" in positive.get_xlabel()
+    assert "likelihood ratio" in positive.get_xlabel()
+    assert "conditional logit" in positive.get_ylabel()
     figure.savefig(io.BytesIO(), format="png")
 
 
@@ -336,8 +361,8 @@ def _population(**overrides: object) -> PopulationReport:
     values = {
         "n_features": 8,
         "n_listed": 6,
-        "baseline": _method_report(),
         "likelihood_ratio": _method_report(),
+        "conditional_logit": _method_report(),
         "sirius": SiriusReport(top_1=0.5, top_5=1.0, rank_1_correct=0.375),
     }
     return PopulationReport(**(values | overrides))
@@ -366,18 +391,17 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
         modes=(
             ModeReport(
                 ionization_mode="negative",
-                fold_c=(0.5, 0.7),
                 fold_rho=(1.1, 1.3),
                 rho=1.25,
                 unseen=_population(
-                    baseline=_method_report(mean_rank_1_posterior=0.31),
-                    likelihood_ratio=_method_report(mean_rank_1_posterior=0.42),
+                    likelihood_ratio=_method_report(mean_rank_1_posterior=0.31),
+                    conditional_logit=_method_report(mean_rank_1_posterior=0.42),
                 ),
                 seen=_population(
                     n_features=0,
                     n_listed=0,
-                    baseline=_method_report(**no_metrics),
                     likelihood_ratio=_method_report(**no_metrics),
+                    conditional_logit=_method_report(**no_metrics),
                     sirius=SiriusReport(None, None, None),
                 ),
             ),
@@ -402,7 +426,7 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
     assert cells("rank-1 candidate, fraction correct", unseen) == ["0.3750"] * 3
     for label in ("rank-1 candidate, fraction correct", "held-out log-loss"):
         assert cells(label, seen) == ["n/a"] * 3
-    assert cells("fold 2", lines) == ["c", "0.7", "rho", "1.3"]
+    assert cells("fold 2", lines) == ["rho", "1.3"]
     assert cells("rho, negative mode", lines) == ["1.25"]
     assert cells("rho, both modes", lines) == ["1.5"]
 

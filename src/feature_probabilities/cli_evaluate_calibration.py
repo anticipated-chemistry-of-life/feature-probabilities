@@ -2,21 +2,22 @@
 
 Fetches the Training molecules first (`training_molecules`, a download on the
 first run only), so a problem with them shows before the long part. Then reads
-the ground-truth rows already in the DB the way `fit-kde` does
-(`cli_fit_kde.read_ground_truth_rows`), cross-validates the best-row baseline
-against the likelihood ratio (`calibration_eval.evaluate_calibration`, issues
-#38 and #83) and prints both side by side to stdout, per Ionization mode and
-for seen and unseen Features apart, with the fitted rho (the likelihood ratio's
-unknown weight per candidate) and where each unseen held-out truth sits under
-the two weightings (above, on or below y = x). Everything is fitted on unseen
-Features only. The DB is opened read-only, and no artifact or `kde_models` row
-is written. The only files written are the cached training structures and, with
-`--plot PATH`, that one file: the truth points
-of each Ionization mode against the identity line, in the format named by the
-file extension (:func:`truth_points_figure`).
+the ground-truth rows `fit-kde` reads (`cli_fit_kde.ground_truth_select`) with
+the inputs only the conditional logit needs, cross-validates the likelihood
+ratio against the conditional logit (`calibration_eval.evaluate_calibration`,
+issues #38 and #82) and prints both side by side to stdout, per Ionization mode
+and for seen and unseen Features apart, with the fitted rho (the likelihood
+ratio's unknown weight per candidate) and where each unseen held-out truth sits
+under the two weightings (above, on or below y = x). Everything is fitted on
+unseen Features only. The DB is opened read-only, and no artifact or
+`kde_models` row is written. The only files written are the cached training
+structures and, with `--plot PATH`, that one file: the truth points of each
+Ionization mode against the identity line, in the format named by the file
+extension (:func:`truth_points_figure`).
 
 Exits non-zero with a clear message if the DB holds no ground truth yet,
-telling the operator to run `generate-groundtruth` first.
+telling the operator to run `generate-groundtruth` first, or if a Feature lacks
+an input of the conditional logit, naming the Feature.
 """
 
 from __future__ import annotations
@@ -33,9 +34,11 @@ from tqdm import tqdm
 from feature_probabilities.calibration_eval import (
     FOLDS,
     CalibrationReport,
+    EvaluationRow,
     IdentityShares,
     MassBandStats,
     MethodReport,
+    MissingEvidenceError,
     ModeReport,
     NoUsableUnseenFeaturesError,
     PopulationReport,
@@ -46,7 +49,7 @@ from feature_probabilities.calibration_eval import (
 )
 from feature_probabilities.cli_fit_kde import (
     NoGroundTruthDataError,
-    read_ground_truth_rows,
+    ground_truth_select,
 )
 from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
@@ -54,9 +57,9 @@ from feature_probabilities.config import (
     load_config,
     training_structure_checksums,
 )
-from feature_probabilities.groundtruth import GroundTruthAnnotationRow
 from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.schema import (
+    FormulaCandidate,
     OutdatedDatabaseError,
     open_database_read_only,
 )
@@ -70,6 +73,7 @@ from feature_probabilities.training_molecules import (
 #: rather than a raw traceback.
 _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
+    MissingEvidenceError,
     NoGroundTruthDataError,
     NoUsableUnseenFeaturesError,
     OutdatedDatabaseError,
@@ -87,7 +91,36 @@ _COLUMN_WIDTH = 28
 _SHARES_COLUMN_WIDTH = 12
 
 
-def _read_ground_truth(db_path: str) -> list[GroundTruthAnnotationRow]:
+def _read_evaluation_rows(session: Session) -> list[EvaluationRow]:
+    """The rows `fit-kde` reads, each with the conditional logit's inputs."""
+    stmt = ground_truth_select().add_columns(FormulaCandidate.sirius_score_normalized)
+    return [
+        EvaluationRow(
+            feature_id=feature.feature_id,
+            candidate_inchikey=molecule.inchikey,
+            true_inchikey=feature.true_inchikey,
+            adduct=adduct,
+            ionization_mode=sirius_run.ionization_mode,
+            ion_mass=feature.ion_mass,
+            csi_score=annotation.csi_score,
+            rank=annotation.rank,
+            formula_score=formula_score,
+            confidence_exact=feature.confidence_score_exact,
+            confidence_approximate=feature.confidence_score_approximate,
+            expansive_search_state=feature.expansive_search_state,
+        )
+        for (
+            feature,
+            annotation,
+            molecule,
+            sirius_run,
+            adduct,
+            formula_score,
+        ) in session.execute(stmt).all()
+    ]
+
+
+def _read_ground_truth(db_path: str) -> list[EvaluationRow]:
     """The ground-truth rows of the DB at `db_path`, opened read-only.
 
     Raises:
@@ -99,7 +132,7 @@ def _read_ground_truth(db_path: str) -> list[GroundTruthAnnotationRow]:
     engine = open_database_read_only(db_path)
     try:
         with Session(engine) as session:
-            return read_ground_truth_rows(session)
+            return _read_evaluation_rows(session)
     finally:
         engine.dispose()
 
@@ -116,13 +149,17 @@ def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
 
 
 def _metric_rows(report: PopulationReport) -> list[str]:
-    baseline, ratio, sirius = report.baseline, report.likelihood_ratio, report.sirius
+    ratio, logit, sirius = (
+        report.likelihood_ratio,
+        report.conditional_logit,
+        report.sirius,
+    )
 
     def both(label: str, field: str, *, sirius_value: float | None = None) -> str:
         return _row(
             label,
-            _fmt(getattr(baseline, field)),
             _fmt(getattr(ratio, field)),
+            _fmt(getattr(logit, field)),
             _fmt(sirius_value),
         )
 
@@ -143,7 +180,7 @@ def _reliability_cell(count: int, mean: float | None, correct: float | None) -> 
     return f"{count} / {_fmt(mean)} / {_fmt(correct)}"
 
 
-def _reliability_rows(baseline: MethodReport, ratio: MethodReport) -> list[str]:
+def _reliability_rows(ratio: MethodReport, logit: MethodReport) -> list[str]:
     return [
         _row(
             f"[{left.lower:.1f}, {left.upper:.1f}"
@@ -153,7 +190,7 @@ def _reliability_rows(baseline: MethodReport, ratio: MethodReport) -> list[str]:
                 right.count, right.mean_posterior, right.fraction_correct
             ),
         )
-        for left, right in zip(baseline.reliability, ratio.reliability, strict=True)
+        for left, right in zip(ratio.reliability, logit.reliability, strict=True)
     ]
 
 
@@ -222,32 +259,29 @@ def _population_lines(name: str, mode: str, report: PopulationReport) -> list[st
             + ("n/a" if share is None else f"{100 * share:.1f} %")
         ),
         "",
-        _row("", "baseline", "likelihood ratio", "SIRIUS ranking"),
+        _row("", "likelihood ratio", "conditional logit", "SIRIUS ranking"),
         *_metric_rows(report),
         "",
         (
             "Reliability over held-out candidate rows "
             "(count / mean posterior / fraction correct):"
         ),
-        _row("posterior bin", "baseline", "likelihood ratio"),
-        *_reliability_rows(report.baseline, report.likelihood_ratio),
+        _row("posterior bin", "likelihood ratio", "conditional logit"),
+        *_reliability_rows(report.likelihood_ratio, report.conditional_logit),
         "",
     ]
 
 
 def _mode_lines(report: ModeReport) -> list[str]:
-    """One Ionization mode's fitted scales, then its unseen and its seen Features."""
+    """One Ionization mode's fitted rho, then its unseen and its seen Features."""
     mode = report.ionization_mode
     return [
         f"Ionization mode: {mode}",
         "",
-        "Fitted on the unseen training Features of each fold:",
-        _row("", "baseline", "likelihood ratio"),
+        "The likelihood ratio's rho, fitted on the unseen training Features of each fold:",
         *(
-            _row(f"fold {fold}", f"c {c:.4g}", f"rho {rho:.4g}")
-            for fold, (c, rho) in enumerate(
-                zip(report.fold_c, report.fold_rho, strict=True), start=1
-            )
+            _row(f"fold {fold}", f"rho {rho:.4g}")
+            for fold, rho in enumerate(report.fold_rho, start=1)
         ),
         "",
         *_population_lines("Unseen", mode, report.unseen),
@@ -291,8 +325,9 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
             *(line for mode in report.modes for line in _mode_lines(mode)),
             *_rho_lines(report),
             (
-                "Truth position over unseen Features, likelihood ratio against baseline "
-                "(above y = x: the likelihood ratio puts the truth closer to the top):"
+                "Truth position over unseen Features, conditional logit against "
+                "likelihood ratio (above y = x: the conditional logit puts the truth "
+                "closer to the top):"
             ),
             _row(
                 "Ionization mode",
@@ -355,8 +390,8 @@ def truth_points_figure(points: Sequence[TruthPoint]) -> Figure:
         ax.set_xlim(low, high)
         ax.set_ylim(low, high)
         ax.set_aspect("equal")
-        ax.set_xlabel("baseline: ln(correct density / best correct density)")
-        ax.set_ylabel("ln(likelihood ratio / best likelihood ratio)")
+        ax.set_xlabel("ln(likelihood ratio / best likelihood ratio)")
+        ax.set_ylabel("conditional logit: score less the best score")
         ax.legend(loc="upper left")
     return figure
 
@@ -417,7 +452,7 @@ def _check_plot_path(
 def main(
     config_path: Path | None, db_path: str | None, seed: int, plot_path: Path | None
 ) -> None:
-    """Compare the best-row baseline with the likelihood ratio on held-out ground truth."""
+    """Compare the likelihood ratio with the conditional logit on held-out ground truth."""
     try:
         config = load_config(
             config_path if config_path is not None else DEFAULT_CONFIG_PATH,

@@ -1,13 +1,15 @@
 """Pure held-out evaluation of how a Feature's candidates are weighted.
 
-Cross-validates two weightings of a Feature's structure candidates on the
-Ground truth set (issues #38, #83), without touching DuckDB or SIRIUS:
+Cross-validates two weightings of a Feature's structure candidates and its
+Unknown molecule on the Ground truth set (issues #38, #82), without touching
+DuckDB or SIRIUS:
 
-- the **baseline**: w_j = g1_j / max_k g1_k, the correct density over the
-  Feature's best row, with one constant unknown weight c;
 - the **likelihood ratio**: w_j = g1_j / g0_j, the correct density over the
   incorrect density (ADR 0004), with the unknown weight rho * n_f, n_f the
-  number of the Feature's candidates, as the MRF weighs it.
+  number of the Feature's candidates, as the MRF weighs it;
+- the **conditional logit**: w_j = exp(u_j), with the unknown weight
+  exp(z_f). u_j and z_f are linear in the inputs :class:`_LogitInputs` lists,
+  the Confidence scores among them.
 
 Both are computed in log space with a uniform prior over candidates. With
 unknown weight v, a candidate's posterior is w_j / (sum of w + v) and the
@@ -18,17 +20,18 @@ seeded shuffle, so no InChIKey spans training and test. Folds cover seen and
 unseen Features (GLOSSARY.md) alike, but nothing is fitted on a seen one: in
 every fold both densities are refitted on the unseen training Features by
 `kde.fit_stratified_kdes`, the function `fit-kde` fits with, so g0 is
-subsampled from their rows only, and c and rho are fitted on the unseen
-training Features of each Ionization mode. All held-out Features are scored,
-by the densities of their own Ionization mode, interpolated from a fine grid
-when that takes fewer kernel evaluations (:func:`_log_density`). Every metric
-is given per Ionization mode, for seen and for unseen Features.
+subsampled from their rows only, and rho and the logit's input scaling and
+weights are fitted on the unseen training Features of each Ionization mode.
+All held-out Features are scored, by what was fitted for their own Ionization
+mode; densities are interpolated from a fine grid when that takes fewer kernel
+evaluations (:func:`_log_density`). Every metric is given per Ionization mode,
+for seen and for unseen Features.
 
 For every held-out unseen Feature with a correct assignment the evaluation also
 records a :class:`TruthPoint`: where its truth sits below the Feature's best
-candidate under each weighting, from the same held-out densities. A point
-above the identity line y = x means the likelihood ratio puts the truth
-closer to the top than the baseline does.
+candidate under each weighting, from the same held-out weights. A point
+above the identity line y = x means the conditional logit puts the truth
+closer to the top than the likelihood ratio does.
 """
 
 from __future__ import annotations
@@ -37,7 +40,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize, minimize_scalar
+from scipy.special import logit as log_odds
 from scipy.special import logsumexp
 
 from feature_probabilities.groundtruth import (
@@ -69,6 +73,21 @@ RELIABILITY_BINS = 10
 #: Grid points per kernel bandwidth when a density is interpolated.
 GRID_POINTS_PER_BANDWIDTH = 25
 
+#: Confidence scores are clipped to this range before the logit takes their
+#: log-odds, which are infinite at 0 and 1.
+CONFIDENCE_CLIP = (0.005, 0.9995)
+
+#: Stands in for a `-Infinity` Confidence score, next to its own indicator.
+MINUS_INFINITY_CONFIDENCE = 0.01
+
+#: L2 penalty on the conditional logit's weights, intercept excepted, added to
+#: the mean loss. Only there to keep weights finite when inputs separate the
+#: training truths perfectly or are collinear.
+LOGIT_L2_PENALTY = 1e-6
+
+#: `features.expansive_search_state` when Expansive search widened nothing.
+_EXPANSIVE_SEARCH_OFF = "OFF"
+
 #: |y - x| at or under which a truth point counts as on the identity line.
 IDENTITY_TOLERANCE = 1e-9
 
@@ -88,13 +107,39 @@ class NoUsableUnseenFeaturesError(Exception):
     """Raised when an Ionization mode has too few unseen Features to fit on."""
 
 
+class MissingEvidenceError(Exception):
+    """Raised when a Feature with candidates lacks a value the conditional logit needs."""
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationRow(GroundTruthAnnotationRow):
+    """A ground truth row with what the evaluation needs beyond `fit-kde`.
+
+    `rank` is the candidate's SIRIUS rank and `formula_score` its Formula
+    candidate's normalized SIRIUS score; the others are its Feature's. None is
+    a NULL in the database.
+    """
+
+    rank: int
+    formula_score: float | None
+    confidence_exact: float | None
+    confidence_approximate: float | None
+    expansive_search_state: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class EvalCandidate:
-    """One structure candidate of a Feature: its (ion mass, CSI score) point and its truth."""
+    """One structure candidate of a Feature, with its truth.
+
+    `rank` is its SIRIUS rank, 1 the best, and `formula_score` its Formula
+    candidate's normalized SIRIUS score.
+    """
 
     ion_mass: float
     csi_score: float
     correct: bool
+    rank: int
+    formula_score: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,12 +148,17 @@ class EvalFeature:
 
     A Feature has a correct assignment when any candidate is `correct`;
     otherwise its truth is the Unknown molecule. It is `seen` when its true
-    structure is a Training molecule, whatever its candidates are.
+    structure is a Training molecule, whatever its candidates are. A
+    Confidence score can be -inf. `expansive_search` is whether Expansive
+    search widened its structure search.
     """
 
     true_inchikey: str
     ionization_mode: str
     seen: bool
+    confidence_exact: float
+    confidence_approximate: float
+    expansive_search: bool
     candidates: tuple[EvalCandidate, ...]
 
 
@@ -170,8 +220,8 @@ class PopulationReport:
 
     n_features: int
     n_listed: int
-    baseline: MethodReport
     likelihood_ratio: MethodReport
+    conditional_logit: MethodReport
     sirius: SiriusReport
 
     @property
@@ -189,14 +239,13 @@ class PopulationReport:
 class ModeReport:
     """One Ionization mode's held-out results, unseen and seen Features apart.
 
-    `fold_c` (baseline) and `fold_rho` (likelihood ratio) are the unknown
-    scales the comparison uses, in fold order, each fitted on the fold's
-    unseen training Features. `rho` is fitted on all the mode's unseen
-    held-out likelihood ratios at once and is for reading only.
+    `fold_rho` holds the likelihood ratio's rho the comparison uses, in fold
+    order, each fitted on the fold's unseen training Features. `rho` is
+    fitted on all the mode's unseen held-out likelihood ratios at once and is
+    for reading only.
     """
 
     ionization_mode: str
-    fold_c: tuple[float, ...]
     fold_rho: tuple[float, ...]
     rho: float
     unseen: PopulationReport
@@ -207,8 +256,8 @@ class ModeReport:
 class TruthPoint:
     """One held-out Feature's correct assignment under both weightings.
 
-    `x` is ln(g1 / max g1) and `y` ln(LR / max LR), LR = g1 / g0, each
-    against the Feature's own candidates. Both are <= 0, and 0 means that
+    `x` is ln(LR / max LR), LR = g1 / g0, and `y` the conditional logit's
+    u - max u, each against the Feature's own candidates. Both are <= 0, and 0 means that
     weighting ranks the truth first. With several correct candidates, each
     axis takes the best-weighted one under its own weighting. Non-finite when
     a density underflowed.
@@ -334,10 +383,12 @@ def _assignment_rows(
 class _ModeRows:
     """One Ionization mode's Features, their candidates flattened into arrays.
 
-    `fold`, `seen`, `size`, `first` and `listed` have one entry per Feature:
-    its fold, whether it is seen, its number of candidates, its first
-    candidate's position and whether it has a correct assignment. The other arrays have one entry per candidate,
-    `feature` its Feature's position.
+    `fold`, `seen`, `size`, `first`, `rank_1`, `listed`, the Confidence scores
+    and `expansive_search` have one entry per Feature: `size` is its number of
+    candidates, `first` and `rank_1` the positions of its first and of its
+    best candidate by SIRIUS rank, `listed` whether it has a correct
+    assignment. The other arrays have one entry per candidate, `feature` its
+    Feature's position.
     """
 
     ionization_mode: str
@@ -345,10 +396,15 @@ class _ModeRows:
     seen: NDArray[np.bool_]
     size: NDArray[np.intp]
     first: NDArray[np.intp]
+    rank_1: NDArray[np.intp]
     listed: NDArray[np.bool_]
+    confidence_exact: NDArray[np.float64]
+    confidence_approximate: NDArray[np.float64]
+    expansive_search: NDArray[np.bool_]
     feature: NDArray[np.intp]
     csi_score: NDArray[np.float64]
     ion_mass: NDArray[np.float64]
+    formula_score: NDArray[np.float64]
     correct: NDArray[np.bool_]
 
 
@@ -359,6 +415,8 @@ def _mode_rows(
     candidates = [c for f in kept for c in f.candidates]
     size = np.array([len(f.candidates) for f in kept], dtype=np.intp)
     first = np.cumsum(size) - size
+    feature = np.repeat(np.arange(len(kept)), size)
+    rank = np.array([c.rank for c in candidates], dtype=np.intp)
     correct = np.array([c.correct for c in candidates], dtype=np.bool_)
     return _ModeRows(
         ionization_mode=ionization_mode,
@@ -366,10 +424,15 @@ def _mode_rows(
         seen=np.array([f.seen for f in kept], dtype=np.bool_),
         size=size,
         first=first,
+        rank_1=np.lexsort((rank, feature))[first],
         listed=np.logical_or.reduceat(correct, first),
-        feature=np.repeat(np.arange(len(kept)), size),
+        confidence_exact=np.array([f.confidence_exact for f in kept]),
+        confidence_approximate=np.array([f.confidence_approximate for f in kept]),
+        expansive_search=np.array([f.expansive_search for f in kept], dtype=np.bool_),
+        feature=feature,
         csi_score=np.array([c.csi_score for c in candidates]),
         ion_mass=np.array([c.ion_mass for c in candidates]),
+        formula_score=np.array([c.formula_score for c in candidates]),
         correct=correct,
     )
 
@@ -437,31 +500,23 @@ def _truth_ranks(rows: _ModeRows, log_weight: NDArray[np.float64]) -> NDArray[np
     return np.minimum.reduceat(truth_rank, rows.first)
 
 
-def _best_row_log_weight(
-    rows: _ModeRows, log_weight: NDArray[np.float64]
-) -> NDArray[np.float64]:
-    """`log_weight` less the best one of each candidate's Feature."""
-    return log_weight - np.maximum.reduceat(log_weight, rows.first)[rows.feature]
-
-
 def _truth_points(
-    rows: _ModeRows, baseline: NDArray[np.float64], ratio: NDArray[np.float64]
+    rows: _ModeRows, ratio: NDArray[np.float64], logit: NDArray[np.float64]
 ) -> list[TruthPoint]:
     """The :class:`TruthPoint` of every unseen Feature with a correct assignment.
 
-    `baseline` and `ratio` are the candidates' log weights under each
-    weighting.
+    `ratio` and `logit` are the candidates' log weights under each weighting.
     """
 
     def best_correct(log_weight: NDArray[np.float64]) -> NDArray[np.float64]:
-        below_best = _best_row_log_weight(rows, log_weight)
-        return np.maximum.reduceat(
-            np.where(rows.correct, below_best, -np.inf), rows.first
-        )[rows.listed & ~rows.seen]
+        best = np.maximum.reduceat(log_weight, rows.first)
+        correct = np.where(rows.correct, log_weight, -np.inf)
+        points = rows.listed & ~rows.seen
+        return np.maximum.reduceat(correct, rows.first)[points] - best[points]
 
     return [
         TruthPoint(float(x), float(y), rows.ionization_mode)
-        for x, y in zip(best_correct(baseline), best_correct(ratio), strict=True)
+        for x, y in zip(best_correct(ratio), best_correct(logit), strict=True)
     ]
 
 
@@ -522,9 +577,9 @@ def _mass_band_stats(
     return stats
 
 
-#: Search range of ln c and ln rho. Wide enough that the optimum is interior
+#: Search range of ln rho. Wide enough that the optimum is interior
 #: unless the truth is (almost) never, or (almost) always, the Unknown molecule.
-_LN_SCALE_BOUNDS = (-100.0, 100.0)
+_LN_RHO_BOUNDS = (-100.0, 100.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,50 +636,153 @@ def _weights(
     )
 
 
-def _fit_ln_scale(truth_loss: Callable[[float], NDArray[np.float64]]) -> float:
-    """The ln unknown-weight scale (c or rho) minimising the mean of `truth_loss`.
+def _fit_ln_rho(truth_loss: Callable[[float], NDArray[np.float64]]) -> float:
+    """The ln rho minimising the mean of `truth_loss`.
 
-    A bounded 1-D search; the mean loss is convex in the ln scale.
+    A bounded 1-D search; the mean loss is convex in ln rho.
     """
     result = minimize_scalar(
-        lambda ln_scale: float(np.mean(truth_loss(ln_scale))),
-        bounds=_LN_SCALE_BOUNDS,
+        lambda ln_rho: float(np.mean(truth_loss(ln_rho))),
+        bounds=_LN_RHO_BOUNDS,
         method="bounded",
     )
     return float(result.x)
 
 
-class _HeldOut:
-    """One weighting's held-out weights over a mode's Features, filled fold by fold.
+@dataclass(frozen=True, slots=True)
+class _LogitInputs:
+    """The conditional logit's inputs over a mode's Features, before scaling.
 
-    `log_unknown_base` is ln of each Feature's unknown weight before the
-    fitted scale: 0 for a constant c, ln n_f for rho * n_f.
+    A candidate's score u_j is linear in its `candidate` row (CSI:FingerID
+    score less the Feature's best, Formula candidate's normalized SIRIUS
+    score), an indicator for SIRIUS's rank 1, and that indicator times each
+    `confidence` column. The Unknown molecule's score z_f is linear in an
+    intercept, its Feature's `confidence` row (log-odds of the exact and of the
+    approximate score, an indicator for `-Infinity`) and its `feature` row
+    (best CSI:FingerID score, ln n_f, ion mass, Expansive search).
     """
 
-    def __init__(self, rows: _ModeRows, log_unknown_base: NDArray[np.float64]) -> None:
+    candidate: NDArray[np.float64]
+    confidence: NDArray[np.float64]
+    feature: NDArray[np.float64]
+
+
+def _confidence_log_odds(score: NDArray[np.float64]) -> NDArray[np.float64]:
+    finite = np.where(np.isneginf(score), MINUS_INFINITY_CONFIDENCE, score)
+    return log_odds(np.clip(finite, *CONFIDENCE_CLIP))
+
+
+def _logit_inputs(rows: _ModeRows) -> _LogitInputs:
+    best_score = np.maximum.reduceat(rows.csi_score, rows.first)
+    return _LogitInputs(
+        candidate=np.column_stack(
+            [rows.csi_score - best_score[rows.feature], rows.formula_score]
+        ),
+        confidence=np.column_stack(
+            [
+                _confidence_log_odds(rows.confidence_exact),
+                _confidence_log_odds(rows.confidence_approximate),
+                np.isneginf(rows.confidence_exact)
+                | np.isneginf(rows.confidence_approximate),
+            ]
+        ),
+        feature=np.column_stack(
+            [
+                best_score,
+                np.log(rows.size),
+                rows.ion_mass[rows.first],
+                rows.expansive_search,
+            ]
+        ),
+    )
+
+
+def _standardised(
+    values: NDArray[np.float64], training: NDArray[np.bool_]
+) -> NDArray[np.float64]:
+    """Each column of `values` less its mean over the `training` rows, over their spread.
+
+    A column that is constant over them is only centred.
+    """
+    sample = values[training]
+    spread = sample.std(axis=0)
+    spread[np.ptp(sample, axis=0) == 0] = 1.0
+    return (values - sample.mean(axis=0)) / spread
+
+
+def _fit_logit(
+    rows: _ModeRows, inputs: _LogitInputs, training: NDArray[np.bool_]
+) -> _Weights:
+    """Every Feature weighed by the conditional logit fitted on the `training` ones.
+
+    Input scaling comes from the training Features too. The coefficients
+    minimise their mean -ln posterior of the truth plus a light L2 penalty, a
+    convex problem, so where the search starts does not matter.
+    """
+    training_rows = training[rows.feature]
+    confidence = _standardised(inputs.confidence, training)
+    of_unknown = np.column_stack(
+        [np.ones(len(training)), confidence, _standardised(inputs.feature, training)]
+    )
+    of_rank_1 = np.zeros((len(training_rows), 1 + confidence.shape[1]))
+    of_rank_1[rows.rank_1, 0] = 1.0
+    of_rank_1[rows.rank_1, 1:] = confidence
+    of_candidate = np.column_stack(
+        [_standardised(inputs.candidate, training_rows), of_rank_1]
+    )
+    n_candidate_inputs = of_candidate.shape[1]
+    n_training = int(training.sum())
+    penalty = np.full(n_candidate_inputs + of_unknown.shape[1], LOGIT_L2_PENALTY)
+    penalty[n_candidate_inputs] = 0.0  # the intercept
+
+    def weigh(coefficients: NDArray[np.float64]) -> _Weights:
+        return _weights(
+            rows,
+            of_candidate @ coefficients[:n_candidate_inputs],
+            of_unknown @ coefficients[n_candidate_inputs:],
+        )
+
+    def loss_and_gradient(
+        coefficients: NDArray[np.float64],
+    ) -> tuple[float, NDArray[np.float64]]:
+        weights = weigh(coefficients)
+        loss = np.mean(weights.truth_loss()[training])
+        # d loss / d score of an option: its posterior less its share of the truth.
+        truth_share = np.where(
+            rows.correct,
+            np.exp(weights.log_weight - weights.log_correct[rows.feature]),
+            0.0,
+        )
+        by_candidate = (weights.candidate_posteriors() - truth_share) * training_rows
+        by_unknown = (weights.unknown_posteriors() - ~rows.listed) * training
+        gradient = np.concatenate(
+            [by_candidate @ of_candidate, by_unknown @ of_unknown]
+        )
+        return (
+            float(loss + penalty @ coefficients**2),
+            gradient / n_training + 2 * penalty * coefficients,
+        )
+
+    fitted = minimize(
+        loss_and_gradient, np.zeros(len(penalty)), jac=True, method="L-BFGS-B"
+    )
+    return weigh(fitted.x)
+
+
+class _HeldOut:
+    """One weighting's held-out weights over a mode's Features, filled fold by fold."""
+
+    def __init__(self, rows: _ModeRows) -> None:
         self.rows = rows
-        self.log_unknown_base = log_unknown_base
         self.log_weight = np.empty(len(rows.feature))
         self.log_unknown = np.empty(len(rows.fold))
-        self.scales: list[float] = []
 
-    def add_fold(self, fold: int, log_weight: NDArray[np.float64]) -> None:
-        """Fit the scale on the unseen Features outside `fold`, keep the weights of all in it.
-
-        `log_weight` covers every candidate, under densities fitted outside `fold`.
-        """
+    def add_fold(self, fold: int, weights: _Weights) -> None:
+        """Keep the weights of the Features in `fold`, fitted outside it."""
         held_out = self.rows.fold == fold
-        training = ~held_out & ~self.rows.seen
-        weights = _weights(self.rows, log_weight, self.log_unknown_base)
-        ln_scale = _fit_ln_scale(lambda t: weights.scaled(t).truth_loss()[training])
-        self.scales.append(float(np.exp(ln_scale)))
-        self.log_unknown[held_out] = self.log_unknown_base[held_out] + ln_scale
         held_out_rows = held_out[self.rows.feature]
-        self.log_weight[held_out_rows] = log_weight[held_out_rows]
-
-    def unscaled(self) -> _Weights:
-        """The held-out weights with every Feature's unknown weight at scale 1."""
-        return _weights(self.rows, self.log_weight, self.log_unknown_base)
+        self.log_unknown[held_out] = weights.log_unknown[held_out]
+        self.log_weight[held_out_rows] = weights.log_weight[held_out_rows]
 
     def report(self, population: NDArray[np.bool_]) -> MethodReport:
         """The held-out results on the Features `population` selects."""
@@ -643,7 +801,7 @@ class _HeldOut:
             if unknown.size
             else None,
             log_loss=_mean(weights.truth_loss()[population]),
-            mean_rank_1_posterior=_mean(posteriors[_rank_1(rows)][population]),
+            mean_rank_1_posterior=_mean(posteriors[rows.rank_1][population]),
         )
 
 
@@ -675,42 +833,42 @@ def _reliability(
     )
 
 
-def _rank_1(rows: _ModeRows) -> NDArray[np.intp]:
-    """Position of each Feature's best candidate by CSI:FingerID score, ties by input order."""
-    return np.lexsort((-rows.csi_score, rows.feature))[rows.first]
-
-
 def _sirius_report(rows: _ModeRows, population: NDArray[np.bool_]) -> SiriusReport:
     ranks = _truth_ranks(rows, rows.csi_score)[population & rows.listed]
     return SiriusReport(
         top_1=_mean(ranks <= 1),
         top_5=_mean(ranks <= 5),
-        rank_1_correct=_mean(rows.correct[_rank_1(rows)][population]),
+        rank_1_correct=_mean(rows.correct[rows.rank_1][population]),
     )
 
 
 def _population_report(
-    baseline: _HeldOut, ratio: _HeldOut, population: NDArray[np.bool_]
+    ratio: _HeldOut, logit: _HeldOut, population: NDArray[np.bool_]
 ) -> PopulationReport:
     """Every method's results on the Features `population` selects."""
     rows = ratio.rows
     return PopulationReport(
         n_features=int(population.sum()),
         n_listed=int((population & rows.listed).sum()),
-        baseline=baseline.report(population),
         likelihood_ratio=ratio.report(population),
+        conditional_logit=logit.report(population),
         sirius=_sirius_report(rows, population),
     )
 
 
+def _ratio_weights(rows: _ModeRows, log_ratio: NDArray[np.float64]) -> _Weights:
+    """The likelihood ratio's weights at rho = 1: an unknown weight of n_f."""
+    return _weights(rows, log_ratio, np.log(rows.size))
+
+
 def _fit_rho(ratios: Sequence[_HeldOut]) -> float:
     """The single rho minimising the mean loss over the unseen Features of `ratios`."""
-    unscaled = [ratio.unscaled() for ratio in ratios]
+    at_rho_1 = [_ratio_weights(ratio.rows, ratio.log_weight) for ratio in ratios]
     return float(
         np.exp(
-            _fit_ln_scale(
+            _fit_ln_rho(
                 lambda t: np.concatenate(
-                    [w.scaled(t).truth_loss()[~w.rows.seen] for w in unscaled]
+                    [w.scaled(t).truth_loss()[~w.rows.seen] for w in at_rho_1]
                 )
             )
         )
@@ -723,7 +881,7 @@ def evaluate_calibration(
     seed: int,
     progress: Callable[[int], None] | None = None,
 ) -> CalibrationReport:
-    """Cross-validate the baseline and the likelihood ratio on `features`.
+    """Cross-validate the likelihood ratio and the conditional logit on `features`.
 
     Everything is fitted on unseen Features only. Features without candidates
     are excluded. The same `features` and `seed`
@@ -742,13 +900,10 @@ def evaluate_calibration(
     correct_rows, incorrect_rows = _assignment_rows([f for f in kept if not f.seen])
 
     mode_rows = {mode: _mode_rows(kept, fold_of, mode) for mode in IONIZATION_MODES}
-    baselines = {
-        mode: _HeldOut(rows, np.zeros(len(rows.size)))
-        for mode, rows in mode_rows.items()
-    }
-    ratios = {
-        mode: _HeldOut(rows, np.log(rows.size)) for mode, rows in mode_rows.items()
-    }
+    logit_inputs = {mode: _logit_inputs(rows) for mode, rows in mode_rows.items()}
+    ratios = {mode: _HeldOut(rows) for mode, rows in mode_rows.items()}
+    logits = {mode: _HeldOut(rows) for mode, rows in mode_rows.items()}
+    fold_rho: dict[str, list[float]] = {mode: [] for mode in mode_rows}
     for fold in range(FOLDS):
         for rows in mode_rows.values():
             _check_usable(rows, fold)
@@ -760,8 +915,14 @@ def evaluate_calibration(
         for mode, rows in mode_rows.items():
             log_correct = _mode_log_density(densities[mode].correct, rows)
             log_incorrect = _mode_log_density(densities[mode].incorrect, rows)
-            baselines[mode].add_fold(fold, _best_row_log_weight(rows, log_correct))
-            ratios[mode].add_fold(fold, log_correct - log_incorrect)
+            training = (rows.fold != fold) & ~rows.seen
+            at_rho_1 = _ratio_weights(rows, log_correct - log_incorrect)
+            ln_rho = _fit_ln_rho(
+                lambda t, w=at_rho_1, of=training: w.scaled(t).truth_loss()[of]
+            )
+            fold_rho[mode].append(float(np.exp(ln_rho)))
+            ratios[mode].add_fold(fold, at_rho_1.scaled(ln_rho))
+            logits[mode].add_fold(fold, _fit_logit(rows, logit_inputs[mode], training))
             if progress is not None:
                 progress(len(rows.csi_score))
 
@@ -769,17 +930,16 @@ def evaluate_calibration(
     mass_bands: list[MassBandStats] = []
     modes: list[ModeReport] = []
     for mode, rows in mode_rows.items():
-        baseline, ratio = baselines[mode], ratios[mode]
-        truth_points += _truth_points(rows, baseline.log_weight, ratio.log_weight)
+        ratio, logit = ratios[mode], logits[mode]
+        truth_points += _truth_points(rows, ratio.log_weight, logit.log_weight)
         mass_bands += _mass_band_stats(rows, ratio.log_weight)
         modes.append(
             ModeReport(
                 ionization_mode=mode,
-                fold_c=tuple(baseline.scales),
-                fold_rho=tuple(ratio.scales),
+                fold_rho=tuple(fold_rho[mode]),
                 rho=_fit_rho([ratio]),
-                unseen=_population_report(baseline, ratio, ~rows.seen),
-                seen=_population_report(baseline, ratio, rows.seen),
+                unseen=_population_report(ratio, logit, ~rows.seen),
+                seen=_population_report(ratio, logit, rows.seen),
             )
         )
     return CalibrationReport(
@@ -791,8 +951,55 @@ def evaluate_calibration(
     )
 
 
+def _present[T](value: T | None, name: str, row: EvaluationRow) -> T:
+    """`value`, which the database holds as `name`, unless it is NULL.
+
+    Raises:
+        MissingEvidenceError: naming `row`'s Feature.
+    """
+    if value is None:
+        raise MissingEvidenceError(
+            f"Feature {row.feature_id} (Ionization mode {row.ionization_mode!r}) has "
+            f"structure candidates but no {name}, which the conditional logit needs."
+        )
+    return value
+
+
+def _eval_feature(rows: Sequence[EvaluationRow], *, seen: bool) -> EvalFeature:
+    """The Feature whose candidates `rows` holds."""
+    first = rows[0]
+    state = _present(first.expansive_search_state, "Expansive search state", first)
+    return EvalFeature(
+        true_inchikey=first.true_inchikey,
+        ionization_mode=first.ionization_mode,
+        seen=seen,
+        confidence_exact=_present(
+            first.confidence_exact, "exact Confidence score", first
+        ),
+        confidence_approximate=_present(
+            first.confidence_approximate, "approximate Confidence score", first
+        ),
+        expansive_search=state != _EXPANSIVE_SEARCH_OFF,
+        candidates=tuple(
+            EvalCandidate(
+                ion_mass=row.ion_mass,
+                csi_score=row.csi_score,
+                correct=is_correct_assignment(row),
+                rank=row.rank,
+                formula_score=_present(
+                    row.formula_score,
+                    f"normalized SIRIUS score for the Formula candidate of "
+                    f"{row.candidate_inchikey}",
+                    row,
+                ),
+            )
+            for row in rows
+        ),
+    )
+
+
 def eval_features(
-    rows: Iterable[GroundTruthAnnotationRow], training_molecules: AbstractSet[str]
+    rows: Iterable[EvaluationRow], training_molecules: AbstractSet[str]
 ) -> list[EvalFeature]:
     """The deduplicated Features of `rows`, each with its candidates.
 
@@ -803,24 +1010,22 @@ def eval_features(
     `groundtruth.incorrect_assignment_rows` keeps. A Feature without
     candidates has no row, so it never appears. Ordered by feature id, and
     each Feature's candidates by InChIKey, whatever `rows`' order.
+
+    Raises:
+        MissingEvidenceError: a kept Feature has a NULL among the inputs of the
+            conditional logit.
     """
     rows = list(rows)
     kept_ids = {row.feature_id for row in correct_assignment_rows(rows)} | {
         row.feature_id for row in incorrect_assignment_rows(rows)
     }
-    by_feature: dict[int, list[GroundTruthAnnotationRow]] = {}
+    by_feature: dict[int, list[EvaluationRow]] = {}
     for row in sorted(rows, key=lambda r: (r.feature_id, r.candidate_inchikey)):
         if row.feature_id in kept_ids:
             by_feature.setdefault(row.feature_id, []).append(row)
     return [
-        EvalFeature(
-            true_inchikey=feature_rows[0].true_inchikey,
-            ionization_mode=feature_rows[0].ionization_mode,
-            seen=feature_rows[0].true_inchikey in training_molecules,
-            candidates=tuple(
-                EvalCandidate(row.ion_mass, row.csi_score, is_correct_assignment(row))
-                for row in feature_rows
-            ),
+        _eval_feature(
+            feature_rows, seen=feature_rows[0].true_inchikey in training_molecules
         )
         for feature_rows in by_feature.values()
     ]
