@@ -450,15 +450,10 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
     assert cells("rho, both modes", lines) == ["1.5"]
 
 
-#: Overrides of `_mode_report` that fail exactly one check.
-_FAILS_CHECK = {
-    1: {"log_loss_difference": LogLossDifference(-0.01, -0.03, 0.01)},
-    2: {
-        "unseen": _population(
-            conditional_logit=_method_report(mean_rank_1_posterior=0.3)
-        )
-    },
-}
+def _with_rank_1_posterior(mean: float) -> dict[str, PopulationReport]:
+    """Overrides of `_mode_report`: the conditional logit's, against 0.375 correct."""
+    method = _method_report(mean_rank_1_posterior=mean)
+    return {"unseen": _population(conditional_logit=method)}
 
 
 def _check_lines(output: str) -> dict[str, str]:
@@ -488,16 +483,22 @@ def test_report_prints_each_check_with_its_numbers_and_a_win_when_all_pass() -> 
     assert "does not win" not in output
 
 
-@pytest.mark.parametrize("check", [1, 2])
+@pytest.mark.parametrize(
+    ("check", "overrides"),
+    [
+        (1, {"log_loss_difference": LogLossDifference(-0.01, -0.03, 0.01)}),
+        (2, _with_rank_1_posterior(0.35)),
+        (2, _with_rank_1_posterior(0.4)),
+    ],
+    ids=["interval reaches zero", "rank 1 under-trusted", "rank 1 over-trusted"],
+)
 @pytest.mark.parametrize("mode", ["positive", "negative"])
 def test_report_prints_no_win_when_one_check_fails_in_one_mode(
-    check: int, mode: str
+    check: int, overrides: dict[str, object], mode: str
 ) -> None:
     report = _report(
         modes=tuple(
-            _mode_report(
-                ionization_mode=m, **(_FAILS_CHECK[check] if m == mode else {})
-            )
+            _mode_report(ionization_mode=m, **(overrides if m == mode else {}))
             for m in ("positive", "negative")
         )
     )

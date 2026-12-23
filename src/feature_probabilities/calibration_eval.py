@@ -31,13 +31,14 @@ for seen and for unseen Features.
 
 For every held-out unseen Feature with a correct assignment the evaluation also
 records a :class:`TruthPoint`: where its truth sits below the Feature's best
-candidate under each weighting, from the same held-out weights. A point
+candidate under the likelihood ratio and under the conditional logit, from the
+same held-out weights. A point
 above the identity line y = x means the conditional logit puts the truth
 closer to the top than the likelihood ratio does.
 
 Two checks per Ionization mode, on unseen held-out Features, say whether the
 conditional logit beats the likelihood ratio (:class:`ModeReport`,
-:attr:`CalibrationReport.logit_wins`). They decide nothing by themselves.
+:attr:`CalibrationReport.conditional_logit_wins`). They decide nothing by themselves.
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ CONFIDENCE_SCORE_CLIP = (0.005, 0.9995)
 #: Stands in for a `-Infinity` Confidence score, next to its own indicator.
 MINUS_INFINITY_CONFIDENCE_SCORE = 0.01
 
-#: L2 penalty on the conditional logit's weights, intercept excepted, added to
+#: L2 penalty on both logits' weights, intercept excepted, added to
 #: the mean loss. Only there to keep weights finite when inputs separate the
 #: training truths perfectly or are collinear.
 LOGIT_L2_PENALTY = 1e-6
@@ -294,7 +295,7 @@ class ModeReport:
 
     @property
     def rank_1_gap(self) -> float:
-        """The logit's mean rank-1 posterior less the fraction correct, on unseen Features.
+        """The conditional logit's mean rank-1 posterior less the fraction correct, on unseen Features.
 
         Always defined: an Ionization mode without unseen Features is never
         reported on.
@@ -308,6 +309,11 @@ class ModeReport:
     def rank_1_check_passes(self) -> bool:
         """Whether the rank-1 gap is within :data:`RANK_1_TOLERANCE` either way."""
         return abs(self.rank_1_gap) <= RANK_1_TOLERANCE
+
+    @property
+    def checks_pass(self) -> bool:
+        """Whether the conditional logit passes both checks in this Ionization mode."""
+        return self.log_loss_check_passes and self.rank_1_check_passes
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,12 +389,9 @@ class CalibrationReport:
     mass_bands: tuple[MassBandStats, ...]
 
     @property
-    def logit_wins(self) -> bool:
+    def conditional_logit_wins(self) -> bool:
         """Whether the conditional logit passes both checks in every Ionization mode."""
-        return all(
-            mode.log_loss_check_passes and mode.rank_1_check_passes
-            for mode in self.modes
-        )
+        return all(mode.checks_pass for mode in self.modes)
 
     @property
     def identity_shares(self) -> dict[str, IdentityShares]:

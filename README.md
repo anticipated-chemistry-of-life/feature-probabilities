@@ -352,10 +352,11 @@ After the modes, the report gives:
   uses the ρ of each mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
   truth structures are library compounds, which SIRIUS's structure databases are
   more likely to contain;
-- where the truth sits under each weighting: for every unseen Feature with a
+- where the truth sits under the likelihood ratio and under the conditional
+  logit: for every unseen Feature with a
   correct assignment, one point x = ln(LR / max LR), LR = g1 / g0, and y = u −
   max u, the conditional logit's score, both against the Feature's own candidates (with several correct
-  candidates, the best-weighted one under each weighting). Both are ≤ 0, and 0
+  candidates, the best-weighted one under each of the two). Both are ≤ 0, and 0
   means that weighting ranks the truth first. The report gives the share of
   points above, on (|y − x| ≤ 1e-9) and below the identity line y = x, per
   Ionization mode and overall, with n and the number of non-finite points (a

@@ -25,7 +25,7 @@ an input of the conditional logit, naming the Feature.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import click
@@ -154,18 +154,18 @@ def _row(label: str, *cells: str, width: int = _COLUMN_WIDTH) -> str:
     ).rstrip()
 
 
-#: Column headers of :func:`_weightings`, in the same order.
-_WEIGHTING_NAMES = ("likelihood ratio", "conditional logit", "reduced logit")
-
-
-def _weightings(report: PopulationReport) -> tuple[MethodReport, ...]:
-    """The methods that yield posteriors, in column order."""
-    return (report.likelihood_ratio, report.conditional_logit, report.reduced_logit)
+def _weightings(report: PopulationReport) -> dict[str, MethodReport]:
+    """The methods that yield posteriors by column header, in column order."""
+    return {
+        "likelihood ratio": report.likelihood_ratio,
+        "conditional logit": report.conditional_logit,
+        "reduced logit": report.reduced_logit,
+    }
 
 
 def _metric_rows(report: PopulationReport) -> list[str]:
     sirius = report.sirius
-    methods = _weightings(report)
+    methods = _weightings(report).values()
 
     def each(label: str, field: str, *, sirius_value: float | None = None) -> str:
         return _row(
@@ -194,7 +194,7 @@ def _reliability_cell(bin_: ReliabilityBin) -> str:
     return f"{bin_.count} / {_fmt(bin_.mean_posterior)} / {_fmt(bin_.fraction_correct)}"
 
 
-def _reliability_rows(methods: Sequence[MethodReport]) -> list[str]:
+def _reliability_rows(methods: Iterable[MethodReport]) -> list[str]:
     return [
         _row(
             f"[{bins[0].lower:.1f}, {bins[0].upper:.1f}"
@@ -260,6 +260,7 @@ def _mass_band_lines(bands: Sequence[MassBandStats]) -> list[str]:
 def _population_lines(name: str, mode: str, report: PopulationReport) -> list[str]:
     """One population's metrics and reliability table."""
     share = report.unlisted_share
+    weightings = _weightings(report)
     return [
         (
             f"{name} Features, {mode} mode: {report.n_features} ({report.n_listed} "
@@ -270,15 +271,15 @@ def _population_lines(name: str, mode: str, report: PopulationReport) -> list[st
             + ("n/a" if share is None else f"{100 * share:.1f} %")
         ),
         "",
-        _row("", *_WEIGHTING_NAMES, "SIRIUS ranking"),
+        _row("", *weightings, "SIRIUS ranking"),
         *_metric_rows(report),
         "",
         (
             "Reliability over held-out candidate rows "
             "(count / mean posterior / fraction correct):"
         ),
-        _row("posterior bin", *_WEIGHTING_NAMES),
-        *_reliability_rows(_weightings(report)),
+        _row("posterior bin", *weightings),
+        *_reliability_rows(weightings.values()),
         "",
     ]
 
@@ -367,7 +368,7 @@ def _check_lines(report: CalibrationReport) -> list[str]:
         *(row for mode in report.modes for row in _mode_check_rows(mode)),
         (
             "The conditional logit wins: both checks pass in both Ionization modes."
-            if report.logit_wins
+            if report.conditional_logit_wins
             else "The conditional logit does not win: that takes both checks passing "
             "in both Ionization modes."
         ),
@@ -518,7 +519,11 @@ def _check_plot_path(
 def main(
     config_path: Path | None, db_path: str | None, seed: int, plot_path: Path | None
 ) -> None:
-    """Compare the likelihood ratio with the conditional logit on held-out ground truth."""
+    """Compare the likelihood ratio with the conditional and the reduced logit on held-out ground truth.
+
+    Ends with whether the conditional logit passes the two checks for
+    switching calibration to it; the exit status does not depend on it.
+    """
     try:
         config = load_config(
             config_path if config_path is not None else DEFAULT_CONFIG_PATH,

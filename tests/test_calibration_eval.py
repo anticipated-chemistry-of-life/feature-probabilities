@@ -540,7 +540,7 @@ def test_the_logit_wins_when_both_checks_pass_in_both_modes() -> None:
         assert mode.log_loss_difference.upper < 0
         assert mode.log_loss_check_passes
         assert mode.rank_1_check_passes
-    assert report.logit_wins
+    assert report.conditional_logit_wins
 
 
 def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
@@ -549,7 +549,7 @@ def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
     for mode in report.modes:
         assert mode.log_loss_difference.upper > 0
         assert not mode.log_loss_check_passes
-    assert not report.logit_wins
+    assert not report.conditional_logit_wins
 
 
 def _one_molecule_with_half_the_features() -> list[EvalFeature]:
@@ -585,7 +585,7 @@ def test_the_rank_1_check_fails_when_the_mean_posterior_is_off_the_fraction_corr
         assert mode.unseen.sirius.rank_1_correct == 0.5
         assert abs(mode.unseen.conditional_logit.mean_rank_1_posterior - 0.5) > 0.02
         assert not mode.rank_1_check_passes
-    assert not report.logit_wins
+    assert not report.conditional_logit_wins
 
 
 @pytest.mark.parametrize("failing", ["positive", "negative"])
@@ -597,12 +597,9 @@ def test_one_failing_mode_prevents_a_win(failing: str) -> None:
 
     report = evaluate_calibration(features, seed=0)
 
-    passes = {
-        mode.ionization_mode: mode.log_loss_check_passes and mode.rank_1_check_passes
-        for mode in report.modes
-    }
+    passes = {mode.ionization_mode: mode.checks_pass for mode in report.modes}
     assert passes == {passing: True, failing: False}
-    assert not report.logit_wins
+    assert not report.conditional_logit_wins
 
 
 def test_the_log_loss_difference_is_the_logit_s_less_the_likelihood_ratio_s() -> None:
