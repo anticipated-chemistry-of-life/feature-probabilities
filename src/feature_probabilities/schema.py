@@ -317,7 +317,18 @@ class FormulaCandidate(Base):
 
     Stored for every analysed Feature, with or without a structure candidate.
     ``formula_id`` is SIRIUS's own id, unique within the Feature;
-    ``molecular_formula`` and ``rank`` are as SIRIUS gives them.
+    ``molecular_formula``, ``rank``, the scores, ``explained_peaks`` and
+    ``explained_intensity`` (a fraction, 0 to 1) are as SIRIUS gives them.
+    ``lipid_class`` is SIRIUS's lipid species (LIPID MAPS notation, the API's
+    ``lipid_annotation.lipid_species``), its TSV's ``lipidClass``.
+
+    The mass errors are in ppm (ADR 0007). The signed median is SIRIUS's own;
+    the absolute median is taken over the fragmentation tree's measured
+    fragments, the precursor included when measured; the precursor's is the
+    tree root's when measured, else the Feature's ion mass against the
+    candidate's theoretical ion mass.
+
+    A column is NULL where SIRIUS gives no value.
     """
 
     __tablename__ = "formula_candidates"
@@ -343,6 +354,16 @@ class FormulaCandidate(Base):
     #: `adduct.resolve_adduct`. Stored here only (ADR 0007).
     adduct: Mapped[str] = mapped_column(ADDUCT_TYPE)
     rank: Mapped[int] = mapped_column(sa.Integer)
+    sirius_score: Mapped[float | None] = mapped_column(sa.Double)
+    sirius_score_normalized: Mapped[float | None] = mapped_column(sa.Double)
+    tree_score: Mapped[float | None] = mapped_column(sa.Double)
+    isotope_score: Mapped[float | None] = mapped_column(sa.Double)
+    explained_peaks: Mapped[int | None] = mapped_column(sa.Integer)
+    explained_intensity: Mapped[float | None] = mapped_column(sa.Double)
+    signed_median_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    absolute_median_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    precursor_mass_error_ppm: Mapped[float | None] = mapped_column(sa.Double)
+    lipid_class: Mapped[str | None] = mapped_column(sa.String)
 
 
 class Annotation(Base):

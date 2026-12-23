@@ -221,6 +221,21 @@ def annotate_and_check(
     assert annotated_formula_candidate_ids <= {
         candidate.formula_candidate_id for candidate in formula_candidates
     }
+    for candidate in formula_candidates:
+        assert None not in (
+            candidate.sirius_score,
+            candidate.sirius_score_normalized,
+            candidate.tree_score,
+            candidate.isotope_score,
+            candidate.explained_peaks,
+            candidate.precursor_mass_error_ppm,
+        ), candidate.molecular_formula
+        # A wrong theoretical ion mass is off by thousands of ppm.
+        assert abs(candidate.precursor_mass_error_ppm) < 100, candidate.adduct
+    # SIRIUS gives no value for a tree without a measured peak.
+    assert any(c.explained_intensity for c in formula_candidates)
+    assert any(c.signed_median_mass_error_ppm for c in formula_candidates)
+    assert any(c.absolute_median_mass_error_ppm for c in formula_candidates)
 
     # CANOPUS predicts formula candidates whether or not a structure was kept.
     assert {c.formula_candidate_id for c in classes} - annotated_formula_candidate_ids
