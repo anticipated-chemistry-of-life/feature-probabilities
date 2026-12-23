@@ -1082,7 +1082,7 @@ def test_export_writes_one_csv_row_per_annotation(
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
+    fake = fake_sirius_for(adduct="[M + Na]+")
     patch_seams(monkeypatch, fake=fake)
 
     db_path = tmp_path / "db" / "database.duckdb"
@@ -1104,7 +1104,22 @@ def test_export_writes_one_csv_row_per_annotation(
     assert row["csi_score"] == pytest.approx(-100.0)
     assert np.isfinite(row["log_correct_density"])
     assert np.isfinite(row["log_incorrect_density"])
-    assert list(df.columns[-2:]) == ["log_correct_density", "log_incorrect_density"]
+    assert row["adduct"] == "[M+Na]+"
+    assert list(df.columns) == [
+        "annotation_id",
+        "feature_id",
+        "external_feature_id",
+        "sample_id",
+        "ion_mass",
+        "molecule_id",
+        "inchikey",
+        "smiles",
+        "csi_score",
+        "rank",
+        "adduct",
+        "log_correct_density",
+        "log_incorrect_density",
+    ]
 
 
 def test_export_writes_parquet_when_given_a_parquet_extension(

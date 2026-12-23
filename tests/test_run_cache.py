@@ -1464,7 +1464,11 @@ def test_compound_classes_are_stored_for_every_predicted_formula_candidate(
 
 
 def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
-    """Probability 0.5 or more; lineage and alternatives are not stored again."""
+    """Probability 0.5 or more; lineage and alternatives are not stored again.
+
+    A lineage class and an alternative above the threshold would be stored a
+    second time if they were not left out.
+    """
     input_file = _write_input_file(tmp_path)
 
     def classy_fire(name: str, class_id: int, probability: float) -> CompoundClass:
@@ -1478,12 +1482,14 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         )
 
     kingdom = classy_fire("Organic compounds", 1, 0.3)
+    superclass = classy_fire("Organoheterocyclic compounds", 6, 0.9)
     alternative = classy_fire("Indoles", 2, 0.8)
     fake = _fake_for(input_file)
     fake.canned_compound_classes = {
         input_file: {
             ("feat-1", "formula-1"): CompoundClasses(
-                classy_fire_lineage=[kingdom], classy_fire_alternatives=[alternative]
+                classy_fire_lineage=[kingdom, superclass],
+                classy_fire_alternatives=[alternative],
             )
         }
     }
@@ -1491,6 +1497,7 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         input_file: {
             ("feat-1", "formula-1"): [
                 kingdom,
+                superclass,
                 alternative,
                 classy_fire("Just below", 3, 0.4999),
                 classy_fire("At the threshold", 4, 0.5),
@@ -1515,6 +1522,7 @@ def test_every_likely_classyfire_class_is_stored_once(tmp_path: Path) -> None:
         assert sorted(tuple(row) for row in stored) == [
             ("classyfire_alternative", "Indoles", 2, 0.8, None),
             ("classyfire_lineage", "Organic compounds", 1, 0.3, 0),
+            ("classyfire_lineage", "Organoheterocyclic compounds", 6, 0.9, 1),
             ("classyfire_other", "Above", 5, 0.7, None),
             ("classyfire_other", "At the threshold", 4, 0.5, None),
         ]
