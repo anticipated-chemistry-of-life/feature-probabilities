@@ -230,9 +230,9 @@ class SiriusInterface(Protocol):
         feature without any contributes no entry. Callers pass only the
         features the analysis job ran on.
 
-        Each carries its statistics, lipid annotation, fragmentation tree and
-        annotated spectrum and, when CANOPUS predicted it, its best-matching
-        compound classes.
+        Each carries its statistics, lipid annotation, fragmentation tree, the
+        annotated spectrum or, without MS2, the isotope pattern annotation,
+        and, when CANOPUS predicted it, its best-matching compound classes.
         """
         ...
 
@@ -377,17 +377,28 @@ _BEST_CSI_SCORE_FIRST = "csiScore,desc"
 _FORMULA_CANDIDATES_PAGE_SIZE = 100
 
 #: What a formula candidate carries only on request: its explained peaks and
-#: median mass error, its lipid annotation, what the other mass errors are
-#: computed from -- the fragmentation tree and, in the annotated spectrum, the
-#: theoretical ion mass -- and its best-matching compound classes, which mark
-#: the candidates CANOPUS predicted.
+#: median mass error, its lipid annotation, the fragmentation tree the other
+#: mass errors are computed from, and its best-matching compound classes, which
+#: mark the candidates CANOPUS predicted. The theoretical ion mass is requested
+#: per Feature, see `_ion_mass_opt_field`.
 _FORMULA_CANDIDATE_OPT_FIELDS = [
     FormulaCandidateOptField.STATISTICS,
     FormulaCandidateOptField.LIPIDANNOTATION,
     FormulaCandidateOptField.FRAGMENTATIONTREE,
-    FormulaCandidateOptField.ANNOTATEDSPECTRUM,
     FormulaCandidateOptField.COMPOUNDCLASSES,
 ]
+
+
+def _ion_mass_opt_field(feature: AlignedFeature) -> FormulaCandidateOptField:
+    """What carries the theoretical ion mass of `feature`'s formula candidates.
+
+    The annotated spectrum needs MS2: asked for it on an MS1-only Feature,
+    SIRIUS answers 404 ("Merged MS2 ... does not exist") for the whole page.
+    Its simulated isotope pattern is there either way.
+    """
+    if feature.has_ms_ms:
+        return FormulaCandidateOptField.ANNOTATEDSPECTRUM
+    return FormulaCandidateOptField.ISOTOPEPATTERN
 
 
 #: How long an analysis job's progress may stand still before `Sirius.run`
@@ -522,6 +533,7 @@ class Sirius:
         features_api = self._api.features()
         candidates: dict[FormulaCandidateKey, FormulaCandidate] = {}
         for feature in features:
+            opt_fields = [*_FORMULA_CANDIDATE_OPT_FIELDS, _ion_mass_opt_field(feature)]
             page_number, page_count = 0, 1
             while page_number < page_count:
                 page = features_api.get_formula_candidates_page(
@@ -529,7 +541,7 @@ class Sirius:
                     feature.aligned_feature_id,
                     page=page_number,
                     size=_FORMULA_CANDIDATES_PAGE_SIZE,
-                    opt_fields=_FORMULA_CANDIDATE_OPT_FIELDS,
+                    opt_fields=opt_fields,
                 )
                 for candidate in page.content or []:
                     candidates[(feature.aligned_feature_id, candidate.formula_id)] = (

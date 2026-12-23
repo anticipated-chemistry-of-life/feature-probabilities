@@ -28,10 +28,13 @@ from PySirius import (
     FormulaCandidate as SiriusFormulaCandidate,
 )
 from PySirius.models.annotated_spectrum import AnnotatedSpectrum
+from PySirius.models.basic_spectrum import BasicSpectrum
 from PySirius.models.deviation import Deviation
 from PySirius.models.fragment_node import FragmentNode
 from PySirius.models.fragmentation_tree import FragmentationTree
+from PySirius.models.isotope_pattern_annotation import IsotopePatternAnnotation
 from PySirius.models.lipid_annotation import LipidAnnotation
+from PySirius.models.simple_peak import SimplePeak
 from PySirius.models.spectrum_annotation import SpectrumAnnotation
 from rdkit import Chem
 from sqlalchemy import select
@@ -1186,6 +1189,45 @@ def test_an_unmeasured_precursors_mass_error_comes_from_the_ion_mass(
     # (300.003 - 300.0) / 300.0
     assert stored.precursor_mass_error_ppm == pytest.approx(10.0)
     assert stored.absolute_median_mass_error_ppm == 4.0
+
+
+def test_without_an_annotated_spectrum_the_ion_mass_comes_from_the_isotope_pattern(
+    tmp_path: Path,
+) -> None:
+    """SIRIUS has no annotated spectrum for a Feature without MS2."""
+    stored = _stored_formula_candidates(
+        tmp_path,
+        SiriusFormulaCandidate(
+            formula_id="ms1-only",
+            molecular_formula="C2H6O",
+            adduct="[M + H]+",
+            rank=1,
+            fragmentation_tree=FragmentationTree(
+                fragments=[FragmentNode(intensity=0.0, mass_deviation_ppm=0.0)]
+            ),
+            isotope_pattern_annotation=IsotopePatternAnnotation(
+                simulated_pattern=BasicSpectrum(
+                    cosine_query=False,
+                    peaks=[
+                        SimplePeak(mz=300.0, intensity=1.0),
+                        SimplePeak(mz=301.0, intensity=0.1),
+                    ],
+                )
+            ),
+        ),
+        SiriusFormulaCandidate(
+            formula_id="no-theoretical-mass",
+            molecular_formula="C3H8",
+            adduct="[M + H]+",
+            rank=2,
+            isotope_pattern_annotation=IsotopePatternAnnotation(
+                simulated_pattern=BasicSpectrum(cosine_query=False, peaks=[])
+            ),
+        ),
+    )
+
+    assert stored["ms1-only"].precursor_mass_error_ppm == pytest.approx(10.0)
+    assert stored["no-theoretical-mass"].precursor_mass_error_ppm is None
 
 
 def test_a_tree_without_measured_fragments_has_no_absolute_median_mass_error(
