@@ -1,19 +1,16 @@
 """What the `annotate` and `export-scores` command-line tests share.
 
 `FakeSirius` stands in for SIRIUS. Calibration models are hand-built logits
-with identity scaling, so a test knows the values they give. `kde_models` rows
-and their densities, which `export-scores` reads, are written directly.
+with identity scaling, so a test knows the values they give.
 """
 
 from __future__ import annotations
 
-import pickle
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
 from click.testing import CliRunner, Result
 from PySirius import (
@@ -23,15 +20,12 @@ from PySirius import (
     FeatureAnnotations,
     StructureCandidateFormula,
 )
-from scipy.stats import gaussian_kde
 from sqlalchemy.orm import Session
 
 from feature_probabilities.cli_annotate import main
-from feature_probabilities.kde import ModeDensities
 from feature_probabilities.logit import FittedLogit
 from feature_probabilities.schema import (
     CalibrationModel,
-    KdeModel,
     create_database,
 )
 from feature_probabilities.sirius import FeatureStructureCandidate
@@ -62,35 +56,6 @@ TWO_EXTRACT_CSV = """sample_id,filename,taxon_scientific_name,ncbi_taxid,family,
 EX-001,EX-001.mzML,Panthera leo,9689,Felidae,leaf,positive,LC-MS QExactive Plus
 EX-002,EX-002.mzML,Panthera tigris,9694,Felidae,root,positive,LC-MS QExactive Plus
 """
-
-
-#: (ion_mass, csi_score) points bracketing `fake_sirius_for`'s default
-#: candidate (151.0, -100.0), so every Ionization mode's KDE can score it.
-KDE_POINTS = [(150.0, -100.0), (151.0, -99.0), (149.5, -101.0), (152.0, -98.5)]
-
-
-#: A distinctly different point cloud, so a KDE fit on it disagrees with
-#: `KDE_POINTS`'s -- lets tests tell "which model actually got applied"
-#: apart by the resulting `calibration_densities.log_correct_density` alone.
-
-
-#: Far below `KDE_POINTS` in CSI:FingerID score: incorrect assignments score
-#: lower than correct ones (ADR 0004). A second cloud gives the two Ionization
-#: modes distinct incorrect densities.
-INCORRECT_KDE_POINTS = [
-    (150.0, -300.0),
-    (151.0, -310.0),
-    (149.5, -290.0),
-    (152.0, -305.0),
-]
-
-
-OTHER_INCORRECT_KDE_POINTS = [
-    (150.0, -250.0),
-    (151.0, -260.0),
-    (149.5, -240.0),
-    (152.0, -255.0),
-]
 
 
 def write_config(tmp_path: Path, db_path: Path) -> Path:
@@ -183,44 +148,6 @@ def open_db(db_path: Path) -> Iterator[Session]:
             yield session
     finally:
         engine.dispose()
-
-
-def fitted_density(points: list[tuple[float, float]]) -> gaussian_kde:
-    """A 1D density over the points' CSI:FingerID scores."""
-    return gaussian_kde(np.array([score for _mass, score in points]))
-
-
-def two_density(
-    positive: gaussian_kde, negative: gaussian_kde
-) -> dict[str, ModeDensities]:
-    """A two-density artifact whose correct densities are `positive`/`negative`."""
-    incorrect = fitted_density(INCORRECT_KDE_POINTS)
-    return {
-        "positive": ModeDensities(correct=positive, incorrect=incorrect),
-        "negative": ModeDensities(correct=negative, incorrect=incorrect),
-    }
-
-
-def insert_kde_model(engine: Engine, artifact_path: Path, kdes: object) -> int:
-    """Pickle `kdes` to `artifact_path` and insert its `kde_models` row.
-
-    Returns the new row's `kde_model_id`.
-    """
-    artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    with artifact_path.open("wb") as handle:
-        pickle.dump(kdes, handle)
-
-    with Session(engine) as session:
-        kde_model = KdeModel(
-            artifact_path=str(artifact_path),
-            subsample_seed=0,
-            incorrect_subsample_size=20_000,
-            positive_incorrect_rows_used=4,
-            negative_incorrect_rows_used=4,
-        )
-        session.add(kde_model)
-        session.commit()
-        return kde_model.kde_model_id
 
 
 def _flat_logit(unknown_score: float) -> dict[str, object]:
