@@ -9,9 +9,6 @@ so :func:`apply_calibration` takes Features, never single annotations.
 The caller states which Features to calibrate: the database also holds ground
 truth Features, which are never meant to get a value. It never touches SIRIUS
 and writes `calibration_results` only.
-
-`export-scores` still selects a `kde_models` row, with
-:func:`resolve_kde_model`.
 """
 
 from __future__ import annotations
@@ -21,7 +18,7 @@ from itertools import groupby
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from feature_probabilities.logit import FittedLogit, logit_feature, logit_inputs
 from feature_probabilities.schema import (
@@ -30,14 +27,12 @@ from feature_probabilities.schema import (
     CalibrationResult,
     Feature,
     FormulaCandidate,
-    KdeModel,
     Molecule,
     SiriusRun,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
     from sqlalchemy.orm import Session
 
@@ -48,10 +43,6 @@ class NoCalibrationModelError(Exception):
     """Raised when the database holds no calibration model, or not the one asked for."""
 
 
-class NoKdeModelError(Exception):
-    """Raised when `--kde-model` (or its default) can't be resolved to a `kde_models` row."""
-
-
 def resolve_calibration_model(
     session: Session,
     calibration_model_id: int | None,
@@ -60,12 +51,20 @@ def resolve_calibration_model(
 ) -> CalibrationModel:
     """The calibration model `calibration_model_id` names, else the newest one.
 
+    A database opened read-only may lack the calibration tables, and then holds
+    no model.
+
     "Newest" is the highest id rather than `fitted_at`, which two fits can tie
     on.
 
     Raises:
         NoCalibrationModelError: naming `fit_calibration_command`.
     """
+    none_fitted = NoCalibrationModelError(
+        f"The database holds no calibration model. Run {fit_calibration_command} first."
+    )
+    if not inspect(session.connection()).has_table(CalibrationModel.__tablename__):
+        raise none_fitted
     if calibration_model_id is not None:
         model = session.get(CalibrationModel, calibration_model_id)
         if model is None:
@@ -78,52 +77,13 @@ def resolve_calibration_model(
         select(CalibrationModel).order_by(CalibrationModel.calibration_model_id.desc())
     ).first()
     if model is None:
-        raise NoCalibrationModelError(
-            "The database holds no calibration model. "
-            f"Run {fit_calibration_command} first."
-        )
+        raise none_fitted
     return model
 
 
 def fitted_logits(model: CalibrationModel) -> dict[str, FittedLogit]:
     """Each Ionization mode's reduced logit, as `model` stores it."""
     return {mode: FittedLogit(**stored) for mode, stored in model.fitted_logits.items()}
-
-
-def resolve_kde_model(
-    session: Session, kde_model_path: Path | None, *, fit_kde_command: str
-) -> KdeModel:
-    """The `kde_models` row `--kde-model` selects, or the most recently fitted one.
-
-    "Most recently fitted" is the highest `kde_model_id` -- the same
-    monotonic-sequence idiom `run_cache._find_matching_run` uses for "most
-    recent", rather than `fitted_at`, which two rows inserted in the same
-    test/batch can tie on at DuckDB's `now()` resolution.
-
-    Raises:
-        NoKdeModelError: `kde_model_path` matches no `kde_models.artifact_path`,
-            or (when omitted) the table has zero rows.
-    """
-    if kde_model_path is not None:
-        kde_model = session.scalars(
-            select(KdeModel).where(KdeModel.artifact_path == str(kde_model_path))
-        ).one_or_none()
-        if kde_model is None:
-            raise NoKdeModelError(
-                f"No kde_models row found with artifact_path={str(kde_model_path)!r}. "
-                "Pass the exact path a fit-kde run printed."
-            )
-        return kde_model
-
-    kde_model = session.scalars(
-        select(KdeModel).order_by(KdeModel.kde_model_id.desc())
-    ).first()
-    if kde_model is None:
-        raise NoKdeModelError(
-            f"No kde_models row found. Run {fit_kde_command} first, or pass "
-            "--kde-model explicitly."
-        )
-    return kde_model
 
 
 def apply_calibration(

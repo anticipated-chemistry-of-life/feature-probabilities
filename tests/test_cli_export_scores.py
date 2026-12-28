@@ -1,20 +1,21 @@
 """Tests for the `export-scores` CLI: the scores of the files a metadata table names.
 
-Databases are built by running `annotate` with `FakeSirius`, given densities
-directly, then exported through `click.testing.CliRunner`.
+Databases are built by running `annotate` with `FakeSirius`, given a calibration
+model directly, then exported through `click.testing.CliRunner`.
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import duckdb
 import pytest
 from annotate_helpers import (
     BASE_CSV,
-    OTHER_KDE_POINTS,
     TWO_EXTRACT_CSV,
     aligned_feature,
     fake_sirius_for,
@@ -23,8 +24,6 @@ from annotate_helpers import (
     open_db,
     patch_seams,
     seed_calibration_model,
-    seed_kde_model,
-    store_densities,
     structure_candidate,
     write_config,
     write_csv,
@@ -34,7 +33,7 @@ from click.testing import CliRunner, Result
 from sqlalchemy import select
 
 from feature_probabilities.cli_export_scores import main
-from feature_probabilities.schema import CalibrationDensities, SiriusRun
+from feature_probabilities.schema import CalibrationResult, SiriusRun, create_database
 from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
@@ -50,17 +49,16 @@ _COLUMNS = [
     "extraction_method",
     "feature_id",
     "inchikey_2d",
-    "log_correct_density",
-    "log_incorrect_density",
+    "log_evidence_ratio",
 ]
 
-
-#: The log correct and log incorrect density `_Setup` gives every annotation.
-_LOG_DENSITIES = (-3.5, -7.25)
+#: The Unknown molecule's score in `_Setup`'s model, chosen so that the values it
+#: gives, ln n_f - 0.1, need every digit of a double.
+_UNKNOWN_SCORE = 0.1
 
 
 class _Setup:
-    """A database `annotate` filled from `table`, scored by one KDE model."""
+    """A database `annotate` filled from `table`, scored by one calibration model."""
 
     def __init__(
         self,
@@ -74,9 +72,9 @@ class _Setup:
         self.tmp_path = tmp_path
         self.db_path = tmp_path / "db" / "database.duckdb"
         self.config_path = write_config(tmp_path, self.db_path)
-        self.model_path = tmp_path / "kde-v1.pkl"
-        self.model_id = seed_kde_model(self.db_path, self.model_path)
-        seed_calibration_model(self.db_path)
+        self.model_id = seed_calibration_model(
+            self.db_path, unknown_score=_UNKNOWN_SCORE
+        )
         self.mzml_dir = write_mzml_dir(tmp_path, list(names))
         self.table = write_csv(tmp_path, table)
         patch_seams(monkeypatch, fake=fake or fake_sirius_for())
@@ -87,7 +85,6 @@ class _Setup:
     def annotate(self, *extra_args: str) -> None:
         result = invoke(self.config_path, self.mzml_dir, self.table, *extra_args)
         assert result.exit_code == 0, result.output
-        store_densities(self.db_path, self.model_id, *_LOG_DENSITIES)
 
     def export(self, *extra_args: str) -> Result:
         return CliRunner().invoke(
@@ -150,20 +147,12 @@ def test_only_the_files_the_table_names_are_exported_with_every_structure(
         for row in rows
     } == {("positive", "Orbitrap", "")}
     with open_db(setup.db_path) as session:
-        stored = session.scalars(select(CalibrationDensities)).all()
-    exported = {
-        (float(row["log_correct_density"]), float(row["log_incorrect_density"]))
-        for row in rows
-    }
-    assert exported <= {
-        (densities.log_correct_density, densities.log_incorrect_density)
-        for densities in stored
-    }
+        stored = session.scalars(select(CalibrationResult.log_evidence_ratio)).all()
+    assert {float(row["log_evidence_ratio"]) for row in rows} <= set(stored)
     assert json.loads(result.stdout) == {
-        "kde_model_id": setup.model_id,
-        "kde_model_artifact_path": str(setup.model_path),
+        "calibration_model_id": setup.model_id,
         "rows": 2,
-        "rows_without_densities": 0,
+        "rows_without_evidence_ratio": 0,
         "files_without_run": [],
     }
 
@@ -197,32 +186,87 @@ def test_a_file_with_two_runs_gives_the_one_annotate_would_reuse(
 def test_the_newest_calibration_model_is_the_default_and_another_can_be_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    setup = _Setup(tmp_path, monkeypatch, table=BASE_CSV, names=["EX-001.mzML"])
-    newest_path = tmp_path / "kde-v2.pkl"
-    newest_id = seed_kde_model(setup.db_path, newest_path, points=OTHER_KDE_POINTS)
+    setup = _Setup(
+        tmp_path,
+        monkeypatch,
+        table=BASE_CSV,
+        names=["EX-001.mzML"],
+        fake=_two_candidate_fake(),
+    )
+    newest_id = seed_calibration_model(setup.db_path)
 
-    # Fitted but never applied: its rows stay, with empty densities.
+    # Fitted but never applied: every candidate keeps its row, without a value.
     default = setup.export()
 
     assert default.exit_code == 0, default.output
     report = json.loads(default.stdout)
-    assert (report["kde_model_id"], report["kde_model_artifact_path"]) == (
-        newest_id,
-        str(newest_path),
-    )
-    assert (report["rows"], report["rows_without_densities"]) == (1, 1)
-    [row] = setup.rows()
-    assert (row["log_correct_density"], row["log_incorrect_density"]) == ("", "")
+    assert report["calibration_model_id"] == newest_id
+    assert (report["rows"], report["rows_without_evidence_ratio"]) == (2, 2)
+    assert [row["log_evidence_ratio"] for row in setup.rows()] == ["", ""]
 
-    named = setup.export("--kde-model", str(setup.model_path))
+    named = setup.export("--calibration-model", str(setup.model_id))
 
     assert named.exit_code == 0, named.output
-    assert json.loads(named.stdout)["kde_model_id"] == setup.model_id
-    [row] = setup.rows()
-    assert (
-        float(row["log_correct_density"]),
-        float(row["log_incorrect_density"]),
-    ) == _LOG_DENSITIES
+    report = json.loads(named.stdout)
+    assert report["calibration_model_id"] == setup.model_id
+    assert report["rows_without_evidence_ratio"] == 0
+    assert [float(row["log_evidence_ratio"]) for row in setup.rows()] == [
+        math.log(2) - _UNKNOWN_SCORE
+    ] * 2
+
+
+def _drop_calibration_tables(db_path: Path) -> None:
+    """Leave the database as one made before there were calibration tables."""
+    connection = duckdb.connect(str(db_path))
+    try:
+        connection.execute("DROP TABLE calibration_results")
+        connection.execute("DROP TABLE calibration_models")
+    finally:
+        connection.close()
+
+
+def _empty_calibration_tables(db_path: Path) -> None:
+    _drop_calibration_tables(db_path)
+    create_database(db_path).dispose()
+
+
+@pytest.mark.parametrize(
+    ("prepare", "extra_args", "message"),
+    [
+        (_drop_calibration_tables, (), "Run fit-calibration first"),
+        (
+            _drop_calibration_tables,
+            ("--calibration-model", "1"),
+            "Run fit-calibration first",
+        ),
+        (_empty_calibration_tables, (), "Run fit-calibration first"),
+        (
+            None,
+            ("--calibration-model", "999"),
+            "No calibration model with id 999. Pass an id that fit-calibration",
+        ),
+    ],
+    ids=["no-tables", "no-tables-named-id", "no-model", "unknown-id"],
+)
+def test_without_the_calibration_model_nothing_is_exported_or_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prepare: Callable[[Path], None] | None,
+    extra_args: tuple[str, ...],
+    message: str,
+) -> None:
+    setup = _Setup(tmp_path, monkeypatch, table=BASE_CSV, names=["EX-001.mzML"])
+    if prepare is not None:
+        prepare(setup.db_path)
+    before = setup.db_path.read_bytes()
+
+    result = setup.export(*extra_args)
+
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert result.stdout == ""
+    assert not setup.output.exists()
+    assert setup.db_path.read_bytes() == before
 
 
 def test_a_named_file_without_a_reusable_run_stops_the_export_by_name(
@@ -261,7 +305,6 @@ def test_a_read_only_database_is_exported_without_being_changed(
     before = setup.db_path.read_bytes()
     setup.db_path.chmod(0o444)
     setup.db_path.parent.chmod(0o555)
-    setup.model_path.chmod(0o444)
     try:
         result = setup.export()
     finally:

@@ -24,15 +24,12 @@ from PySirius import (
     StructureCandidateFormula,
 )
 from scipy.stats import gaussian_kde
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.kde import ModeDensities
 from feature_probabilities.logit import FittedLogit
 from feature_probabilities.schema import (
-    Annotation,
-    CalibrationDensities,
     CalibrationModel,
     KdeModel,
     create_database,
@@ -75,7 +72,6 @@ KDE_POINTS = [(150.0, -100.0), (151.0, -99.0), (149.5, -101.0), (152.0, -98.5)]
 #: A distinctly different point cloud, so a KDE fit on it disagrees with
 #: `KDE_POINTS`'s -- lets tests tell "which model actually got applied"
 #: apart by the resulting `calibration_densities.log_correct_density` alone.
-OTHER_KDE_POINTS = [(151.0, -100.0), (151.2, -99.8), (150.8, -100.2), (151.1, -99.9)]
 
 
 #: Far below `KDE_POINTS` in CSI:FingerID score: incorrect assignments score
@@ -227,29 +223,6 @@ def insert_kde_model(engine: Engine, artifact_path: Path, kdes: object) -> int:
         return kde_model.kde_model_id
 
 
-def seed_kde_artifact(db_path: Path, artifact_path: Path, kdes: object) -> int:
-    """`insert_kde_model` into `db_path`, which is created if it doesn't exist yet.
-
-    Mirrors `main`'s own idempotent `create_database` call.
-    """
-    engine = create_database(str(db_path))
-    try:
-        return insert_kde_model(engine, artifact_path, kdes)
-    finally:
-        engine.dispose()
-
-
-def seed_kde_model(
-    db_path: Path,
-    artifact_path: Path,
-    *,
-    points: list[tuple[float, float]] | None = None,
-) -> int:
-    """`seed_kde_artifact` with both modes' correct densities fitted on `points`."""
-    fitted = fitted_density(points if points is not None else KDE_POINTS)
-    return seed_kde_artifact(db_path, artifact_path, two_density(fitted, fitted))
-
-
 def _flat_logit(unknown_score: float) -> dict[str, object]:
     """A stored logit scoring every candidate 0 and the Unknown molecule `unknown_score`."""
     fitted = FittedLogit(
@@ -311,30 +284,6 @@ def seed_calibration_model(
         )
     finally:
         engine.dispose()
-
-
-def store_densities(
-    db_path: Path, kde_model_id: int, log_correct: float, log_incorrect: float
-) -> None:
-    """Give every annotation not yet scored by `kde_model_id` these log densities."""
-    with open_db(db_path) as session:
-        scored = select(CalibrationDensities.annotation_id).where(
-            CalibrationDensities.kde_model_id == kde_model_id
-        )
-        session.add_all(
-            CalibrationDensities(
-                annotation_id=annotation_id,
-                kde_model_id=kde_model_id,
-                log_correct_density=log_correct,
-                log_incorrect_density=log_incorrect,
-            )
-            for annotation_id in session.scalars(
-                select(Annotation.annotation_id).where(
-                    Annotation.annotation_id.not_in(scored)
-                )
-            )
-        )
-        session.commit()
 
 
 def invoke(
