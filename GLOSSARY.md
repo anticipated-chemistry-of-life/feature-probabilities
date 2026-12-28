@@ -94,15 +94,15 @@ _Avoid_: none-of-the-above, decoy
 The step that fits the reduced logit on the unseen Features of the ground truth set and gives every feature–candidate pair of a field run its **Evidence ratio** (ADR 0008). Split by Ionization mode and by nothing else. Names the step, not a value.
 
 **Correct density**:
-The density of correct assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Ion mass is not a dimension: every candidate of a Feature shares its ion mass. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
+The density of correct assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Fitted only by `evaluate-calibration`, as part of the **Likelihood ratio** it compares against. Ion mass is not a dimension: every candidate of a Feature shares its ion mass. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
 _Avoid_: calibration score (former name), probability, confidence
 
 **Incorrect density**:
-The density of incorrect assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair.
+The density of incorrect assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Fitted only by `evaluate-calibration`, like the **Correct density**.
 _Avoid_: null density, background density, decoy density
 
 **Likelihood ratio**:
-A feature–candidate pair's correct density divided by its incorrect density. Within one Feature, each candidate's posterior weight is proportional to its prior times its likelihood ratio; on its own it is not a probability.
+A feature–candidate pair's correct density divided by its incorrect density. Within one Feature, each candidate's posterior weight is proportional to its prior times its likelihood ratio; on its own it is not a probability. The former calibration value: now only the comparison in `evaluate-calibration` (ADR 0008).
 _Avoid_: calibration score, relative score
 
 **Evidence ratio**:

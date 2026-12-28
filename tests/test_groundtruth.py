@@ -170,7 +170,7 @@ def test_rerunning_deduplication_on_the_same_input_is_byte_identical() -> None:
     assert [row.feature_id for row in first_run] == [1, 2]
 
 
-def test_correct_assignment_rows_carries_fields_the_kde_fit_needs() -> None:
+def test_correct_assignment_rows_carries_the_fields_of_the_kept_row() -> None:
     rows = [
         _row(
             feature_id=1,
@@ -220,7 +220,7 @@ def test_groundtruth_module_imports_no_duckdb_or_sirius() -> None:
     )
 
 
-def test_incorrect_rows_flag_whether_the_features_truth_is_listed() -> None:
+def test_incorrect_rows_include_features_whose_truth_ranked_below_top_k() -> None:
     rows = [
         # Feature 1: truth listed (rank 1), one incorrect candidate.
         _row(
@@ -245,10 +245,7 @@ def test_incorrect_rows_flag_whether_the_features_truth_is_listed() -> None:
 
     result = incorrect_assignment_rows(rows)
 
-    assert [(r.feature_id, r.csi_score, r.truth_listed) for r in result] == [
-        (1, -5.0, True),
-        (2, -7.0, False),
-    ]
+    assert [(r.feature_id, r.csi_score) for r in result] == [(1, -5.0), (2, -7.0)]
 
 
 def test_incorrect_rows_follow_the_dedup_and_prefer_the_listed_feature() -> None:
@@ -274,7 +271,7 @@ def test_incorrect_rows_follow_the_dedup_and_prefer_the_listed_feature() -> None
 
     # Feature 2 is the one correct_assignment_rows keeps for the key.
     assert [r.feature_id for r in correct_assignment_rows(rows)] == [2]
-    assert [(r.feature_id, r.truth_listed) for r in result] == [(2, True), (4, False)]
+    assert [r.feature_id for r in result] == [2, 4]
 
 
 def test_incorrect_rows_are_independent_of_input_order() -> None:

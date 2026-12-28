@@ -70,7 +70,6 @@ from feature_probabilities.config import (
     load_config,
 )
 from feature_probabilities.instrument import analysis_params_for_instrument_type
-from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.msnlib import (
     FilterCounts,
     MsnlibFetchError,
@@ -89,6 +88,7 @@ from feature_probabilities.run_cache import (
     get_or_create_run,
 )
 from feature_probabilities.schema import (
+    IONIZATION_MODES,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     OutdatedDatabaseError,
     UnknownStoredAdductError,

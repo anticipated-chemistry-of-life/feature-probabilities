@@ -23,14 +23,12 @@ from feature_probabilities.schema import (
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
     Base,
-    CalibrationDensities,
     CalibrationModel,
     CalibrationResult,
     CompoundClass,
     Extract,
     Feature,
     FormulaCandidate,
-    KdeModel,
     Molecule,
     MoleculeLink,
     OutdatedDatabaseError,
@@ -54,8 +52,6 @@ EXPECTED_TABLE_NAMES = {
     "molecule_links",
     "annotations",
     "compound_classes",
-    "kde_models",
-    "calibration_densities",
     "calibration_models",
     "calibration_results",
 }
@@ -139,23 +135,6 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
     session.add(annotation)
     session.flush()
 
-    kde_model = KdeModel(
-        artifact_path="/artifacts/kde-v1.pkl",
-        subsample_seed=0,
-        incorrect_subsample_size=20_000,
-        positive_incorrect_rows_used=1,
-        negative_incorrect_rows_used=1,
-    )
-    session.add(kde_model)
-    session.flush()
-
-    calibration_densities = CalibrationDensities(
-        annotation_id=annotation.annotation_id,
-        kde_model_id=kde_model.kde_model_id,
-        log_correct_density=-3.5,
-        log_incorrect_density=-7.25,
-    )
-    session.add(calibration_densities)
     calibration_model = CalibrationModel(
         fitted_logits={"positive": {}},
         training_structure_checksums={"1": "d" * 64},
@@ -181,7 +160,6 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         "molecule_id": molecule.molecule_id,
         "formula_candidate_id": formula_candidate.formula_candidate_id,
         "annotation_id": annotation.annotation_id,
-        "kde_model_id": kde_model.kde_model_id,
         "calibration_model_id": calibration_model.calibration_model_id,
     }
 
@@ -320,6 +298,214 @@ def test_a_database_made_before_the_calibration_tables_opens_keeping_every_row(
     reopened.dispose()
 
 
+#: The former calibration's tables, as the code that had them created them, with
+#: one model and its densities for the first annotation.
+_FORMER_CALIBRATION_SQL = (
+    "CREATE SEQUENCE kde_models_kde_model_id_seq",
+    (
+        "CREATE TABLE kde_models(kde_model_id INTEGER, "
+        "fitted_at TIMESTAMP DEFAULT(now()) NOT NULL, artifact_path VARCHAR NOT NULL, "
+        "subsample_seed BIGINT NOT NULL, incorrect_subsample_size INTEGER NOT NULL, "
+        "positive_incorrect_rows_used INTEGER NOT NULL, "
+        "negative_incorrect_rows_used INTEGER NOT NULL, PRIMARY KEY(kde_model_id))"
+    ),
+    (
+        "CREATE TABLE calibration_densities(annotation_id INTEGER, "
+        "kde_model_id INTEGER, log_correct_density DOUBLE NOT NULL, "
+        "log_incorrect_density DOUBLE NOT NULL, "
+        "PRIMARY KEY(annotation_id, kde_model_id), "
+        "FOREIGN KEY (annotation_id) REFERENCES annotations(annotation_id), "
+        "FOREIGN KEY (kde_model_id) REFERENCES kde_models(kde_model_id))"
+    ),
+    (
+        "INSERT INTO kde_models VALUES (nextval('kde_models_kde_model_id_seq'), "
+        "now(), '/artifacts/kde-v1.pkl', 0, 20000, 1, 1)"
+    ),
+    (
+        "INSERT INTO calibration_densities "
+        "SELECT min(annotation_id), 1, -3.5, -7.25 FROM annotations"
+    ),
+)
+_FORMER_TABLE_NAMES = {"kde_models", "calibration_densities"}
+_NEW_CALIBRATION_TABLES = (CalibrationResult.__table__, CalibrationModel.__table__)
+_DROP_NEW_CALIBRATION_SQL = (
+    "DROP TABLE calibration_results",
+    "DROP TABLE calibration_models",
+    "DROP SEQUENCE calibration_models_calibration_model_id_seq",
+)
+
+
+def _add_former_calibration(engine: sa.Engine) -> None:
+    with engine.begin() as connection:
+        for statement in _FORMER_CALIBRATION_SQL:
+            connection.exec_driver_sql(statement)
+
+
+def _former_database(
+    older: sa.Engine, *, new_tables: bool
+) -> tuple[dict[str, int], dict[str, list[sa.Row[tuple[object, ...]]]]]:
+    """Fill `older` as a database with the former calibration tables, then close it.
+
+    Without `new_tables` it was last written before the current calibration
+    tables existed. Returns the inserted ids and the rows of the current tables.
+    """
+    with Session(older) as session:
+        ids = _insert_full_graph(session)
+        session.add(
+            CompoundClass(
+                formula_candidate_id=ids["formula_candidate_id"],
+                slot=SLOT_NPC_PATHWAY,
+                name="Alkaloids",
+            )
+        )
+        session.commit()
+    _add_former_calibration(older)
+    stored = _all_rows(older)
+    if not new_tables:
+        with older.begin() as connection:
+            for statement in _DROP_NEW_CALIBRATION_SQL:
+                connection.exec_driver_sql(statement)
+        stored |= {table.name: [] for table in _NEW_CALIBRATION_TABLES}
+    older.dispose()
+    return ids, stored
+
+
+def _sequence_names(engine: sa.Engine) -> set[str]:
+    with engine.connect() as connection:
+        return set(
+            connection.exec_driver_sql(
+                "SELECT sequence_name FROM duckdb_sequences()"
+            ).scalars()
+        )
+
+
+@pytest.mark.parametrize("new_tables", [True, False], ids=["filled", "absent"])
+@pytest.mark.parametrize(
+    "stored_adducts",
+    [ADDUCTS, [adduct for adduct in ADDUCTS if adduct != "[M+Na]+"]],
+    ids=["current-adducts", "narrower-adducts"],
+)
+def test_opening_for_writing_drops_the_former_calibration_tables_keeping_every_row(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+    stored_adducts: Sequence[str],
+    new_tables: bool,
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    ids, stored = _former_database(
+        database_with_adducts(db_path, stored_adducts), new_tables=new_tables
+    )
+
+    create_database(db_path).dispose()
+    engine = create_database(db_path)
+
+    assert set(sa.inspect(engine).get_table_names()) == EXPECTED_TABLE_NAMES
+    assert "kde_models_kde_model_id_seq" not in _sequence_names(engine)
+    assert _all_rows(engine) == stored
+    with Session(engine) as session:
+        session.add(
+            Feature(
+                run_id=ids["run_id"],
+                external_feature_id="feature-2",
+                ion_mass=323.1,
+                charge=1,
+                detected_adducts=["[M+Na]+"],
+            )
+        )
+        session.commit()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("new_tables", [True, False], ids=["filled", "absent"])
+def test_opening_read_only_leaves_the_former_calibration_tables(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+    new_tables: bool,
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    _, stored = _former_database(
+        database_with_adducts(db_path, ADDUCTS[:-1]), new_tables=new_tables
+    )
+    before = db_path.read_bytes()
+
+    engine = open_database_read_only(db_path)
+
+    present = set(sa.inspect(engine).get_table_names())
+    with engine.connect() as connection:
+        for table in Base.metadata.sorted_tables:
+            if table.name in present:
+                rows = connection.execute(
+                    sa.select(table).order_by(*table.primary_key.columns)
+                ).all()
+                assert rows == stored[table.name]
+    engine.dispose()
+    assert _FORMER_TABLE_NAMES <= present
+    assert db_path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("stored_adducts", "outdated", "refusal"),
+    [
+        ([*ADDUCTS, "[M+Future]+"], None, UnknownStoredAdductError),
+        (
+            ADDUCTS[:-1],
+            "ALTER TABLE compound_classes DROP COLUMN class_id",
+            OutdatedDatabaseError,
+        ),
+    ],
+    ids=["unknown-adduct", "other-layout"],
+)
+def test_a_refused_database_keeps_its_former_calibration_tables(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+    stored_adducts: Sequence[str],
+    outdated: str | None,
+    refusal: type[Exception],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    older = database_with_adducts(db_path, stored_adducts)
+    _former_database(older, new_tables=True)
+    if outdated is not None:
+        with older.begin() as connection:
+            connection.exec_driver_sql(outdated)
+    older.dispose()
+    before = db_path.read_bytes()
+
+    with pytest.raises(refusal):
+        create_database(db_path)
+
+    assert db_path.read_bytes() == before
+
+
+def test_the_former_tables_stay_when_the_new_ones_cannot_be_created(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    _former_database(database_with_adducts(db_path, ADDUCTS), new_tables=False)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("disk full")
+
+    sa.event.listen(CalibrationResult.__table__, "before_create", fail)
+    try:
+        with pytest.raises(RuntimeError, match="disk full"):
+            create_database(db_path)
+    finally:
+        sa.event.remove(CalibrationResult.__table__, "before_create", fail)
+
+    reopened = sa.create_engine(f"duckdb:///{db_path}")
+    tables = set(sa.inspect(reopened).get_table_names())
+    with reopened.connect() as connection:
+        count = connection.exec_driver_sql(
+            "SELECT count(*) FROM calibration_densities"
+        ).scalar()
+    reopened.dispose()
+    assert tables >= _FORMER_TABLE_NAMES
+    assert count == 1
+    assert "calibration_models" not in tables
+
+
 def test_a_database_lacking_a_value_of_a_closed_enum_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -446,13 +632,10 @@ def test_inserting_one_valid_row_per_table_succeeds() -> None:
         assert session.get(Molecule, ids["molecule_id"]) is not None
         assert session.get(FormulaCandidate, ids["formula_candidate_id"]) is not None
         assert session.get(Annotation, ids["annotation_id"]) is not None
-        assert session.get(KdeModel, ids["kde_model_id"]) is not None
-        densities = session.get(
-            CalibrationDensities, (ids["annotation_id"], ids["kde_model_id"])
+        assert session.get(
+            CalibrationResult,
+            (ids["annotation_id"], ids["calibration_model_id"]),
         )
-        assert densities is not None
-        assert densities.log_correct_density == pytest.approx(-3.5)
-        assert densities.log_incorrect_density == pytest.approx(-7.25)
 
 
 def test_duplicate_taxon_scientific_name_is_rejected() -> None:
@@ -650,20 +833,18 @@ def test_sirius_run_rejects_an_unrecognized_source_kind() -> None:
             session.commit()
 
 
-def test_duplicate_calibration_densities_for_same_annotation_and_kde_model_is_rejected() -> (
-    None
-):
+def test_a_second_result_of_one_model_for_an_annotation_is_rejected() -> None:
     engine = create_database(":memory:")
     with Session(engine) as session:
         ids = _insert_full_graph(session)
         session.commit()
+        session.expunge_all()
 
         session.add(
-            CalibrationDensities(
+            CalibrationResult(
                 annotation_id=ids["annotation_id"],
-                kde_model_id=ids["kde_model_id"],
-                log_correct_density=-1.0,
-                log_incorrect_density=-2.0,
+                calibration_model_id=ids["calibration_model_id"],
+                log_evidence_ratio=2.0,
             )
         )
         with pytest.raises(sa.exc.IntegrityError):

@@ -20,8 +20,7 @@ Each distinct true InChIKey lands in exactly one of :data:`FOLDS` folds by a
 seeded shuffle, so no InChIKey spans training and test. Folds cover seen and
 unseen Features (GLOSSARY.md) alike, but nothing is fitted on a seen one: in
 every fold both densities are refitted on the unseen training Features by
-`kde.fit_stratified_kdes`, the function `fit-kde` fits with, so g0 is
-subsampled from their rows only, and rho and the logits' input scaling and
+`kde.fit_stratified_kdes`, so g0 is subsampled from their rows only, and rho and the logits' input scaling and
 weights are fitted on the unseen training Features of each Ionization mode.
 All held-out Features are scored, by what was fitted for their own Ionization
 mode; densities are interpolated from a fine grid when that takes fewer kernel
@@ -56,10 +55,7 @@ from feature_probabilities.groundtruth import (
     CorrectAssignmentRow,
     IncorrectAssignmentRow,
 )
-from feature_probabilities.kde import (
-    IONIZATION_MODES,
-    fit_stratified_kdes,
-)
+from feature_probabilities.kde import fit_stratified_kdes
 from feature_probabilities.logit import (
     LogitInputs,
     Weights,
@@ -67,6 +63,7 @@ from feature_probabilities.logit import (
     logit_inputs,
     weigh,
 )
+from feature_probabilities.schema import IONIZATION_MODES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -311,7 +308,7 @@ class CalibrationReport:
     """Every method's held-out results over the same Features and folds."""
 
     folds: int
-    #: One entry per Ionization mode, in :data:`kde.IONIZATION_MODES` order.
+    #: One entry per Ionization mode, in :data:`schema.IONIZATION_MODES` order.
     modes: tuple[ModeReport, ...]
     #: Every unseen Feature with a correct assignment, by Ionization mode.
     truth_points: tuple[TruthPoint, ...]
@@ -350,7 +347,6 @@ def _assignment_rows(
     correct_rows: list[CorrectAssignmentRow] = []
     incorrect_rows: list[IncorrectAssignmentRow] = []
     for feature_id, feature in enumerate(features):
-        listed = any(candidate.correct for candidate in feature.candidates)
         for candidate in feature.candidates:
             if candidate.correct:
                 correct_rows.append(
@@ -372,7 +368,6 @@ def _assignment_rows(
                         ionization_mode=feature.ionization_mode,
                         ion_mass=candidate.ion_mass,
                         csi_score=candidate.csi_score,
-                        truth_listed=listed,
                     )
                 )
     return correct_rows, incorrect_rows
@@ -535,7 +530,7 @@ def _shares(points: Sequence[TruthPoint]) -> IdentityShares:
 def identity_shares(points: Sequence[TruthPoint]) -> dict[str, IdentityShares]:
     """Shares of `points` above, on and below y = x, per Ionization mode, then overall.
 
-    Keys are :data:`kde.IONIZATION_MODES` then :data:`OVERALL`. On means
+    Keys are :data:`schema.IONIZATION_MODES` then :data:`OVERALL`. On means
     |y - x| <= :data:`IDENTITY_TOLERANCE`; points with a non-finite x or y
     are left out and counted.
     """

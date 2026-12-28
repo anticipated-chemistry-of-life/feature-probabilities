@@ -63,7 +63,7 @@ def ground_truth_select() -> Select[
 
 @dataclass(frozen=True, slots=True)
 class GroundTruthLogitRow(GroundTruthAnnotationRow):
-    """A ground truth row with what the logit needs beyond the densities.
+    """A ground truth row with what the logit needs beyond the deduplication.
 
     `rank` is the candidate's SIRIUS rank and `formula_candidate_score` its Formula
     candidate's normalized SIRIUS score; the others are its Feature's. None is

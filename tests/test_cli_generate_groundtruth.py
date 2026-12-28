@@ -1089,7 +1089,6 @@ def test_every_chunk_runs_on_a_fresh_sirius_instance_even_after_a_failure(
 SMOKE_TEST_TOML = """
 [smoke_test]
 db_path = "{smoke_db_path}"
-kde_output_path = "unused-smoke-model.pkl"
 spectra_per_ionization_mode = {spectra_per_ionization_mode}
 mzml_dir = "unused-smoke-mzml-dir"
 metadata_csv = "unused-smoke-metadata.csv"

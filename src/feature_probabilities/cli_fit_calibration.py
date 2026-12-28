@@ -35,7 +35,6 @@ from feature_probabilities.ground_truth_features import (
     ground_truth_features,
     read_ground_truth_logit_rows,
 )
-from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.logit import (
     FittedLogit,
     LogitNotConvergedError,
@@ -44,6 +43,7 @@ from feature_probabilities.logit import (
     logit_inputs,
 )
 from feature_probabilities.schema import (
+    IONIZATION_MODES,
     CalibrationModel,
     OutdatedDatabaseError,
     UnknownStoredAdductError,
