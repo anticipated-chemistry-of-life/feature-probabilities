@@ -12,15 +12,17 @@ import numpy as np
 import pytest
 
 from feature_probabilities.calibration_eval import (
-    EvalCandidate,
-    EvalFeature,
-    EvaluationRow,
     IdentityShares,
     NoUsableUnseenFeaturesError,
     TruthPoint,
-    eval_features,
     evaluate_calibration,
     identity_shares,
+)
+from feature_probabilities.ground_truth_features import (
+    GroundTruthCandidate,
+    GroundTruthFeature,
+    GroundTruthLogitRow,
+    ground_truth_features,
 )
 from feature_probabilities.logit import MissingLogitInputError
 
@@ -29,12 +31,12 @@ def _candidates(
     ion_mass: float,
     correct_scores: list[float],
     incorrect_scores: list[float],
-) -> tuple[EvalCandidate, ...]:
+) -> tuple[GroundTruthCandidate, ...]:
     """Correct candidates first, then incorrect ones, ranked by CSI score as SIRIUS does."""
     scores = [*correct_scores, *incorrect_scores]
     by_score = sorted(range(len(scores)), key=lambda i: -scores[i])
     return tuple(
-        EvalCandidate(
+        GroundTruthCandidate(
             ion_mass=ion_mass,
             csi_score=score,
             correct=i < len(correct_scores),
@@ -53,13 +55,13 @@ def _feature(
     correct_scores: list[float],
     incorrect_scores: list[float],
     seen: bool = False,
-) -> EvalFeature:
+) -> GroundTruthFeature:
     """A Feature at a random ion mass; correct candidates first, then incorrect ones.
 
     Ion mass is drawn independently of correctness and everything else is
     constant, so only the CSI score carries signal.
     """
-    return EvalFeature(
+    return GroundTruthFeature(
         true_inchikey=f"{ionization_mode[0].upper()}{index:013d}",
         ionization_mode=ionization_mode,
         seen=seen,
@@ -72,7 +74,7 @@ def _feature(
     )
 
 
-def _tilted_incorrect_features(n_per_mode: int = 60) -> list[EvalFeature]:
+def _tilted_incorrect_features(n_per_mode: int = 60) -> list[GroundTruthFeature]:
     """Correct scores are broad around 0; incorrect ones sit in a narrow band at higher scores.
 
     The correct density is broad, so a correct candidate with a high score
@@ -106,7 +108,7 @@ def test_likelihood_ratio_beats_sirius_top_1_when_incorrect_candidates_score_hig
 
 def _features_with_unlisted_share(
     unlisted_share: float, n_per_mode: int = 60
-) -> list[EvalFeature]:
+) -> list[GroundTruthFeature]:
     """Listed Features as in `_tilted_incorrect_features`; a share of the rest have no correct candidate."""
     rng = np.random.default_rng(2)
     n_unlisted = round(unlisted_share * n_per_mode)
@@ -141,7 +143,7 @@ def _gaussian_features(
     list_sizes: list[int],
     correct_mean: float,
     n_per_mode: int,
-) -> list[EvalFeature]:
+) -> list[GroundTruthFeature]:
     """Incorrect scores ~ N(0, 1), correct ones ~ N(`correct_mean`, 1).
 
     So the true likelihood ratio at score s is exp(m * s - m**2 / 2), m =
@@ -290,7 +292,7 @@ def test_sirius_ranking_orders_candidates_by_csi_score_alone() -> None:
 
 def _confidence_score_features(
     n_per_mode: int = 200, *, minus_infinity_every: int | None = None
-) -> list[EvalFeature]:
+) -> list[GroundTruthFeature]:
     """The Confidence scores tell a correct rank-1 candidate from an incorrect one; the CSI scores do not.
 
     A quarter of the truths are unlisted. Every `minus_infinity_every`-th
@@ -439,7 +441,7 @@ def test_ion_mass_does_not_change_the_likelihood_ratio_s_results() -> None:
         assert after.rho == before.rho
 
 
-def _features_with_unlisted_ones_marked_by(signal: str) -> list[EvalFeature]:
+def _features_with_unlisted_ones_marked_by(signal: str) -> list[GroundTruthFeature]:
     """Scores carry no signal; `signal` alone tells the Features without a correct assignment."""
     rng = np.random.default_rng(8)
     features = []
@@ -531,7 +533,7 @@ def test_the_reduced_logit_still_uses_the_confidence_scores() -> None:
         assert reduced.log_loss < ratio.log_loss - 0.2
 
 
-def _without_a_gain_for_the_logit() -> list[EvalFeature]:
+def _without_a_gain_for_the_logit() -> list[GroundTruthFeature]:
     """The CSI score is all there is to use, and the likelihood ratio is the true one."""
     return _gaussian_features(
         {"positive": 0.25, "negative": 0.25},
@@ -541,7 +543,9 @@ def _without_a_gain_for_the_logit() -> list[EvalFeature]:
     )
 
 
-def _of_mode(features: list[EvalFeature], ionization_mode: str) -> list[EvalFeature]:
+def _of_mode(
+    features: list[GroundTruthFeature], ionization_mode: str
+) -> list[GroundTruthFeature]:
     return [f for f in features if f.ionization_mode == ionization_mode]
 
 
@@ -564,7 +568,7 @@ def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
     assert not report.reduced_logit_wins
 
 
-def _one_molecule_with_half_the_features() -> list[EvalFeature]:
+def _one_molecule_with_half_the_features() -> list[GroundTruthFeature]:
     """Rank 1 is always right for one molecule's Features and always wrong for the others'.
 
     No fold that scores that molecule has seen its like, and the other folds
@@ -639,12 +643,16 @@ def test_repeated_features_of_a_molecule_do_not_narrow_the_log_loss_interval() -
         assert repeated_width > 0.7 * width
 
 
-def _with_seen(features: list[EvalFeature], every: int) -> list[EvalFeature]:
+def _with_seen(
+    features: list[GroundTruthFeature], every: int
+) -> list[GroundTruthFeature]:
     """`features` with every `every`-th one, by position, marked as seen."""
     return [replace(f, seen=i % every == 0) for i, f in enumerate(features)]
 
 
-def _with_seen_scores_moved(features: list[EvalFeature]) -> list[EvalFeature]:
+def _with_seen_scores_moved(
+    features: list[GroundTruthFeature],
+) -> list[GroundTruthFeature]:
     """`features` with the CSI scores of the seen ones reversed and spread far apart.
 
     Their Confidence scores move too.
@@ -764,7 +772,7 @@ def test_a_mode_without_usable_unseen_features_fails_naming_the_mode(
 
 def _evaluation_row(
     feature_id: int, true_inchikey: str, candidate: str, **overrides: float | str | None
-) -> EvaluationRow:
+) -> GroundTruthLogitRow:
     values = {
         "feature_id": feature_id,
         "candidate_inchikey": candidate,
@@ -779,11 +787,11 @@ def _evaluation_row(
         "confidence_score_approximate": 0.5,
         "expansive_search_state": "OFF",
     }
-    return EvaluationRow(**(values | overrides))
+    return GroundTruthLogitRow(**(values | overrides))
 
 
 def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> None:
-    features = eval_features(
+    features = ground_truth_features(
         [
             _evaluation_row(1, "TRAINING", "OTHER"),
             _evaluation_row(2, "NOVEL", "TRAINING"),
@@ -804,7 +812,7 @@ def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> No
 def test_expansive_search_widened_the_search_unless_its_state_is_off(
     state: str, widened: bool
 ) -> None:
-    (feature,) = eval_features(
+    (feature,) = ground_truth_features(
         [_evaluation_row(1, "TRUE", "TRUE", expansive_search_state=state)], frozenset()
     )
 
@@ -827,7 +835,7 @@ def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) 
     ]
 
     with pytest.raises(MissingLogitInputError, match="42") as error:
-        eval_features(rows, frozenset())
+        ground_truth_features(rows, frozenset())
 
     assert named in str(error.value)
     assert "41" not in str(error.value)
@@ -839,7 +847,7 @@ def test_a_missing_input_on_a_feature_the_deduplication_drops_is_no_error() -> N
         _evaluation_row(2, "TRUE", "TRUE", confidence_score_exact=None),
     ]
 
-    assert len(eval_features(rows, frozenset())) == 1
+    assert len(ground_truth_features(rows, frozenset())) == 1
 
 
 def test_a_mode_without_truth_points_has_no_shares() -> None:
@@ -875,7 +883,7 @@ def test_non_finite_truth_points_are_left_out_of_the_shares_and_counted() -> Non
 
 def _mass_independent_features(
     masses: list[float], n_per_mode_and_mass: int = 40
-) -> list[EvalFeature]:
+) -> list[GroundTruthFeature]:
     """Features at the given ion masses whose scores do not depend on mass."""
     rng = np.random.default_rng(3)
     features = []
@@ -888,7 +896,7 @@ def _mass_independent_features(
                     [float(s) for s in rng.normal(-0.5, 1.0, size=3)],
                 )
                 features.append(
-                    EvalFeature(
+                    GroundTruthFeature(
                         true_inchikey=f"{mode[0].upper()}{mass_index}{i:012d}",
                         ionization_mode=mode,
                         seen=False,

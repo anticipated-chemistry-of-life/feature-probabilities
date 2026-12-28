@@ -88,14 +88,17 @@ An existing database is not migrated when the version number changes:
 ## Database layout
 
 Every command that opens a database (`generate-groundtruth`, `fit-kde`,
-`evaluate-calibration`, `annotate` and `export-scores`) first compares its
+`fit-calibration`, `evaluate-calibration`, `annotate` and `export-scores`) first compares its
 columns and closed enums with the current schema. A database written by a
 version of the code with another layout is refused, before any SIRIUS work,
 with an error that names it and the columns that differ. It is left unchanged,
 so it can still be queried, and it is not migrated (ADR 0007): regenerate it
 into a new database. A new or empty database is created normally by the
-commands that write one. The one difference that is not refused is a narrower
-`adduct` enum (below).
+commands that write one. Two differences are not refused: a narrower `adduct`
+enum (below), and missing calibration tables (`kde_models`,
+`calibration_densities`, `calibration_models`, `calibration_results`). They
+hold only values derived from the SIRIUS results, so the commands that write
+create them and `evaluate-calibration` reads the database without them.
 
 To regenerate, move the old file away from `db_path` (or give all three
 commands the same `--db` with a new path), then run, in this order:
@@ -127,8 +130,8 @@ WHERE isfinite(confidence_score_exact);
 ## Adduct enum
 
 Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
-a version of the code adds a value, `generate-groundtruth`, `fit-kde` and
-`annotate` widen an existing database's enum in place the next time they
+a version of the code adds a value, `generate-groundtruth`, `fit-kde`,
+`fit-calibration` and `annotate` widen an existing database's enum in place the next time they
 open it, keeping every stored run, and there is nothing to regenerate or
 rerun. A database holding an adduct value the code doesn't know was written
 by a newer version: those commands refuse it, naming the value, before any
@@ -232,6 +235,24 @@ metadata table names (see [Exporting the scores](#exporting-the-scores)). `queri
 mzML in the database, one SIRIUS run each: the most recently created field run
 of each input file checksum, so a reprocessed mzML is never counted twice.
 
+### Fitting the calibration model
+
+`fit-calibration` fits the reduced logit (ADR 0008), one per Ionization mode,
+on every unseen ground truth Feature, without folds, and stores it in the
+database as a `calibration_models` row: the input scaling and weights of each
+mode, the checksums of the training structure lists and the number of Features
+each mode was fitted on. There is no artifact file. It reads the Features
+`evaluate-calibration` reads, after the same (true InChIKey, adduct) dedup, and
+needs the same published training structures (see below), which it downloads on
+first use, before it reads the ground truth. `annotate` and the exports don't
+use the model yet: they still carry the densities of `fit-kde`.
+
+It takes `--config`, `--db` and `--smoke-test`, and prints the id of the stored
+model and, per Ionization mode, the unseen Features it was fitted on, with and
+without a correct assignment, and the seen Features left out. It fails and
+stores nothing if a mode has no unseen Feature with a correct assignment or
+none without one, or if a fit does not converge.
+
 ### Evaluating the weighting
 
 `evaluate-calibration` cross-validates three ways of weighting a Feature's
@@ -269,7 +290,7 @@ SIRIUS, so "unseen" means absent from the published lists. The first run
 downloads both lists (7 MB) into
 `~/.cache/feature-probabilities/training-structures/`; later runs work offline.
 Their SHA-256, over the decompressed content, are pinned in `config.toml`, which
-only `evaluate-calibration` needs:
+only `fit-calibration` and `evaluate-calibration` need:
 
 ```toml
 [training_structures]
@@ -522,6 +543,7 @@ can be checked end to end in minutes. Every setting lives in `config.toml`'s
 ```
 generate-groundtruth --smoke-test   # resets the smoke DB; first N spectra per Ionization mode
 fit-kde --smoke-test                # fits from the smoke DB
+fit-calibration --smoke-test        # fits the reduced logit from the smoke DB
 annotate --smoke-test               # annotates data/smoke_test/ into the smoke DB and exports
 ```
 

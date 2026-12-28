@@ -24,6 +24,8 @@ from feature_probabilities.schema import (
     Annotation,
     Base,
     CalibrationDensities,
+    CalibrationModel,
+    CalibrationResult,
     CompoundClass,
     Extract,
     Feature,
@@ -54,6 +56,8 @@ EXPECTED_TABLE_NAMES = {
     "compound_classes",
     "kde_models",
     "calibration_densities",
+    "calibration_models",
+    "calibration_results",
 }
 
 
@@ -152,6 +156,21 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         log_incorrect_density=-7.25,
     )
     session.add(calibration_densities)
+    calibration_model = CalibrationModel(
+        fitted_logits={"positive": {}},
+        training_structure_checksums={"1": "d" * 64},
+        features_used={"positive": {}},
+    )
+    session.add(calibration_model)
+    session.flush()
+
+    session.add(
+        CalibrationResult(
+            annotation_id=annotation.annotation_id,
+            calibration_model_id=calibration_model.calibration_model_id,
+            log_evidence_ratio=1.5,
+        )
+    )
     session.flush()
 
     return {
@@ -163,6 +182,7 @@ def _insert_full_graph(session: Session) -> dict[str, int]:
         "formula_candidate_id": formula_candidate.formula_candidate_id,
         "annotation_id": annotation.annotation_id,
         "kde_model_id": kde_model.kde_model_id,
+        "calibration_model_id": calibration_model.calibration_model_id,
     }
 
 
@@ -246,6 +266,7 @@ def _all_rows(engine: sa.Engine) -> dict[str, list[sa.Row[tuple[object, ...]]]]:
         "ALTER TABLE compound_classes ADD COLUMN formula_name VARCHAR",
         "ALTER TABLE compound_classes ALTER COLUMN class_id TYPE VARCHAR",
         "DROP TABLE compound_classes",
+        "ALTER TABLE calibration_results ADD COLUMN extra INTEGER",
     ],
 )
 def test_a_database_with_another_layout_is_refused_and_left_unchanged(
@@ -270,6 +291,33 @@ def test_a_database_with_another_layout_is_refused_and_left_unchanged(
     with older.connect() as connection:
         assert connection.exec_driver_sql("SELECT count(*) FROM features").scalar()
     older.dispose()
+
+
+@pytest.mark.parametrize("opener", [create_database, open_database_read_only])
+def test_a_database_made_before_the_calibration_tables_opens_keeping_every_row(
+    tmp_path: Path, opener: Callable[[Path], sa.Engine]
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    engine = create_database(db_path)
+    with Session(engine) as session:
+        _insert_full_graph(session)
+        session.commit()
+    derived = [CalibrationResult.__table__, CalibrationModel.__table__]
+    Base.metadata.drop_all(engine, tables=derived)
+    kept = [table for table in Base.metadata.sorted_tables if table not in derived]
+    with engine.connect() as connection:
+        stored = [connection.execute(sa.select(table)).all() for table in kept]
+    engine.dispose()
+
+    reopened = opener(db_path)
+
+    with reopened.connect() as connection:
+        assert [connection.execute(sa.select(table)).all() for table in kept] == stored
+    created = {table.name for table in derived} & set(
+        sa.inspect(reopened).get_table_names()
+    )
+    assert len(created) == (2 if opener is create_database else 0)
+    reopened.dispose()
 
 
 def test_a_database_lacking_a_value_of_a_closed_enum_is_refused(

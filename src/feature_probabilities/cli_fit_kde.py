@@ -26,7 +26,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import click
-from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.config import (
@@ -35,6 +34,10 @@ from feature_probabilities.config import (
     ConfigError,
     for_smoke_test,
     load_config,
+)
+from feature_probabilities.ground_truth_features import (
+    NoGroundTruthDataError,
+    ground_truth_select,
 )
 from feature_probabilities.groundtruth import (
     GroundTruthAnnotationRow,
@@ -52,22 +55,11 @@ from feature_probabilities.kde import (
     incorrect_density_diagnostic,
 )
 from feature_probabilities.schema import (
-    SOURCE_KIND_GROUND_TRUTH_MSNLIB,
-    Annotation,
-    Feature,
-    FormulaCandidate,
     KdeModel,
-    Molecule,
     OutdatedDatabaseError,
-    SiriusRun,
     UnknownStoredAdductError,
     create_database,
 )
-
-
-class NoGroundTruthDataError(Exception):
-    """Raised when the DB has zero correct-assignment rows to fit a KDE on."""
-
 
 #: Every error this CLI's `main` treats as a clean, actionable failure
 #: rather than a raw traceback.
@@ -90,30 +82,6 @@ class FitKdeSummary:
     artifact_path: Path
     kde_model_id: int
     diagnostics: dict[str, ModeDiagnostic]
-
-
-def ground_truth_select() -> Select[
-    tuple[Feature, Annotation, Molecule, SiriusRun, str]
-]:
-    """Selects every ground-truth-run feature-structure-candidate pair, joined.
-
-    Restricted to `sirius_runs.source_kind == 'ground_truth_msnlib'` rows
-    whose `features.true_inchikey` was actually resolved, so a field-run
-    Feature never contributes to the fit. `evaluate-calibration` adds columns
-    to this same statement, so both read the same Features.
-    """
-    return (
-        select(Feature, Annotation, Molecule, SiriusRun, FormulaCandidate.adduct)
-        .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
-        .join(Annotation, Annotation.feature_id == Feature.feature_id)
-        .join(Molecule, Annotation.molecule_id == Molecule.molecule_id)
-        .join(
-            FormulaCandidate,
-            Annotation.formula_candidate_id == FormulaCandidate.formula_candidate_id,
-        )
-        .where(Feature.true_inchikey.is_not(None))
-        .where(SiriusRun.source_kind == SOURCE_KIND_GROUND_TRUTH_MSNLIB)
-    )
 
 
 def read_ground_truth_rows(session: Session) -> list[GroundTruthAnnotationRow]:

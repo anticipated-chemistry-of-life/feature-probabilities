@@ -51,32 +51,25 @@ import numpy as np
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
 
+from feature_probabilities.ground_truth_features import GroundTruthFeature
 from feature_probabilities.groundtruth import (
     CorrectAssignmentRow,
-    GroundTruthAnnotationRow,
     IncorrectAssignmentRow,
-    correct_assignment_rows,
-    incorrect_assignment_rows,
-    is_correct_assignment,
 )
 from feature_probabilities.kde import (
     IONIZATION_MODES,
     fit_stratified_kdes,
 )
 from feature_probabilities.logit import (
-    LogitCandidate,
-    LogitFeature,
     LogitInputs,
     Weights,
     fit_logit,
-    logit_feature,
     logit_inputs,
     weigh,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
-    from collections.abc import Set as AbstractSet
+    from collections.abc import Callable, Sequence
 
     from numpy.typing import NDArray
     from scipy.stats import gaussian_kde
@@ -117,44 +110,6 @@ class TooFewMoleculesError(Exception):
 
 class NoUsableUnseenFeaturesError(Exception):
     """Raised when an Ionization mode has too few unseen Features to fit on."""
-
-
-@dataclass(frozen=True, slots=True)
-class EvaluationRow(GroundTruthAnnotationRow):
-    """A ground truth row with what the evaluation needs beyond `fit-kde`.
-
-    `rank` is the candidate's SIRIUS rank and `formula_candidate_score` its Formula
-    candidate's normalized SIRIUS score; the others are its Feature's. None is
-    a NULL in the database.
-    """
-
-    rank: int
-    formula_candidate_score: float | None
-    confidence_score_exact: float | None
-    confidence_score_approximate: float | None
-    expansive_search_state: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class EvalCandidate(LogitCandidate):
-    """One structure candidate of a Feature, with its truth."""
-
-    correct: bool
-
-
-@dataclass(frozen=True, slots=True)
-class EvalFeature(LogitFeature):
-    """One deduplicated ground truth Feature with at least one candidate.
-
-    A Feature has a correct assignment when any candidate is `correct`;
-    otherwise its truth is the Unknown molecule. It is `seen` when its true
-    structure is a Training molecule, whatever its candidates are.
-    """
-
-    candidates: tuple[EvalCandidate, ...]
-    true_inchikey: str
-    ionization_mode: str
-    seen: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,7 +329,7 @@ class CalibrationReport:
         return identity_shares(self.truth_points)
 
 
-def _assign_folds(features: Sequence[EvalFeature], seed: int) -> dict[str, int]:
+def _assign_folds(features: Sequence[GroundTruthFeature], seed: int) -> dict[str, int]:
     """Fold of every distinct true InChIKey: a seeded shuffle of the sorted keys, dealt round-robin."""
     keys = sorted({feature.true_inchikey for feature in features})
     if len(keys) < FOLDS:
@@ -389,7 +344,7 @@ def _assign_folds(features: Sequence[EvalFeature], seed: int) -> dict[str, int]:
 
 
 def _assignment_rows(
-    features: Sequence[EvalFeature],
+    features: Sequence[GroundTruthFeature],
 ) -> tuple[list[CorrectAssignmentRow], list[IncorrectAssignmentRow]]:
     """Every candidate of `features` as the rows `kde.fit_stratified_kdes` fits on."""
     correct_rows: list[CorrectAssignmentRow] = []
@@ -451,7 +406,9 @@ class _ModeRows:
 
 
 def _mode_rows(
-    features: Sequence[EvalFeature], fold_of: dict[str, int], ionization_mode: str
+    features: Sequence[GroundTruthFeature],
+    fold_of: dict[str, int],
+    ionization_mode: str,
 ) -> _ModeRows:
     kept = [f for f in features if f.ionization_mode == ionization_mode]
     candidates = [c for f in kept for c in f.candidates]
@@ -773,7 +730,7 @@ def _fit_rho(ratio: _HeldOut) -> float:
 
 
 def evaluate_calibration(
-    features: Sequence[EvalFeature],
+    features: Sequence[GroundTruthFeature],
     *,
     seed: int,
     progress: Callable[[int], None] | None = None,
@@ -850,60 +807,3 @@ def evaluate_calibration(
         truth_points=tuple(truth_points),
         mass_bands=tuple(mass_bands),
     )
-
-
-def _eval_feature(rows: Sequence[EvaluationRow], *, seen: bool) -> EvalFeature:
-    """The Feature whose candidates `rows` holds."""
-    first = rows[0]
-    feature = logit_feature(rows)
-    return EvalFeature(
-        true_inchikey=first.true_inchikey,
-        ionization_mode=first.ionization_mode,
-        seen=seen,
-        confidence_score_exact=feature.confidence_score_exact,
-        confidence_score_approximate=feature.confidence_score_approximate,
-        expansive_search=feature.expansive_search,
-        candidates=tuple(
-            EvalCandidate(
-                ion_mass=candidate.ion_mass,
-                csi_score=candidate.csi_score,
-                rank=candidate.rank,
-                formula_candidate_score=candidate.formula_candidate_score,
-                correct=is_correct_assignment(row),
-            )
-            for row, candidate in zip(rows, feature.candidates, strict=True)
-        ),
-    )
-
-
-def eval_features(
-    rows: Iterable[EvaluationRow], training_molecules: AbstractSet[str]
-) -> list[EvalFeature]:
-    """The deduplicated Features of `rows`, each with its candidates.
-
-    A Feature is seen when its true InChIKey is one of `training_molecules`.
-
-    Keeps the Features `fit-kde` fits on: the ones the (true InChIKey,
-    adduct) dedup of `groundtruth.correct_assignment_rows` and
-    `groundtruth.incorrect_assignment_rows` keeps. A Feature without
-    candidates has no row, so it never appears. Ordered by feature id, and
-    each Feature's candidates by InChIKey, whatever `rows`' order.
-
-    Raises:
-        MissingLogitInputError: a kept Feature has a NULL among the inputs of the
-            logit.
-    """
-    rows = list(rows)
-    kept_ids = {row.feature_id for row in correct_assignment_rows(rows)} | {
-        row.feature_id for row in incorrect_assignment_rows(rows)
-    }
-    by_feature: dict[int, list[EvaluationRow]] = {}
-    for row in sorted(rows, key=lambda r: (r.feature_id, r.candidate_inchikey)):
-        if row.feature_id in kept_ids:
-            by_feature.setdefault(row.feature_id, []).append(row)
-    return [
-        _eval_feature(
-            feature_rows, seen=feature_rows[0].true_inchikey in training_molecules
-        )
-        for feature_rows in by_feature.values()
-    ]

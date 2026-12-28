@@ -10,12 +10,13 @@ Table shape and FK-respecting insert order (species must exist before
 extracts, extracts before sirius_runs, sirius_runs before features, features
 before formula_candidates, molecules before molecule_links,
 molecules/formula_candidates before annotations, formula_candidates before
-compound_classes, annotations before calibration_densities):
+compound_classes, annotations before calibration_densities and
+calibration_results):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
 -> ``formula_candidates``/``molecule_links`` ->
-``annotations``/``compound_classes`` -> ``kde_models`` ->
-``calibration_densities``
+``annotations``/``compound_classes`` -> ``kde_models``/``calibration_models``
+-> ``calibration_densities``/``calibration_results``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
@@ -485,12 +486,68 @@ class CalibrationDensities(Base):
     log_incorrect_density: Mapped[float] = mapped_column(sa.Double)
 
 
+class CalibrationModel(Base):
+    """One `fit-calibration` run's reduced logits, one per Ionization mode (ADR 0008).
+
+    Each column of JSON is keyed by Ionization mode, or by CSI:FingerID
+    predictor for the checksums. `fitted_logits` holds each mode's
+    `logit.FittedLogit` as `dataclasses.asdict` gives it.
+    `training_structure_checksums` are the SHA-256 of the published lists that
+    said which Features are seen. `features_used` holds the unseen Features
+    each mode was fitted on, as `with_correct_assignment` and
+    `without_correct_assignment`.
+    """
+
+    __tablename__ = "calibration_models"
+
+    calibration_model_id: Mapped[int] = mapped_column(
+        sa.Integer,
+        sa.Sequence("calibration_models_calibration_model_id_seq"),
+        primary_key=True,
+    )
+    fitted_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, server_default=sa.func.now()
+    )
+    fitted_logits: Mapped[dict[str, object]] = mapped_column(sa.JSON)
+    training_structure_checksums: Mapped[dict[str, str]] = mapped_column(sa.JSON)
+    features_used: Mapped[dict[str, dict[str, int]]] = mapped_column(sa.JSON)
+
+
+class CalibrationResult(Base):
+    """One calibration model's log evidence ratio for one annotation.
+
+    Many rows per annotation, one per calibration model ever applied to it, so
+    that the values of several models coexist. The Evidence ratio
+    (GLOSSARY.md) is stored as its natural logarithm.
+    """
+
+    __tablename__ = "calibration_results"
+
+    annotation_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("annotations.annotation_id"), primary_key=True
+    )
+    calibration_model_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("calibration_models.calibration_model_id"), primary_key=True
+    )
+    log_evidence_ratio: Mapped[float] = mapped_column(sa.Double)
+
+
+#: The tables holding only values derived from the SIRIUS results. A database
+#: may lack any of them, unlike every other table (ADR 0007): opening it for
+#: writing creates them, and a read-only one is used without them.
+_CALIBRATION_TABLES = frozenset(
+    model.__tablename__
+    for model in (KdeModel, CalibrationDensities, CalibrationModel, CalibrationResult)
+)
+
+
 def create_database(db_path: str | Path) -> Engine:
     """Open (creating if needed) the DuckDB file at ``db_path`` with every table.
 
     Safe to call on every CLI startup to guarantee the schema exists before
     writing. A new or empty database gets the tables; one that already has
-    them is left untouched. The one exception is an existing database whose
+    them is left untouched, except that the calibration tables it lacks are
+    created. The other exception is an existing database whose
     ``adduct`` enum holds a strict subset of ``adduct.ADDUCTS``: it is widened
     in place, keeping every stored row (ADR 0005). Pass the literal string
     ``":memory:"`` for an in-memory database (used in tests).
@@ -594,6 +651,8 @@ def _column_types(connection: sa.Connection) -> dict[tuple[str, str], str]:
 def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
     """Raise unless the database has the models' columns, or none of their tables.
 
+    A calibration table may be missing altogether.
+
     The current layout is read back from an in-memory database created from the
     models, so both sides are spelled by DuckDB.
 
@@ -611,10 +670,12 @@ def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
             current = _column_types(connection)
     finally:
         reference.dispose()
+    missing = _CALIBRATION_TABLES - {table for table, _ in stored}
     differences = sorted(
         f"{table}.{column}"
         for table, column in stored.keys() | current.keys()
-        if stored.get((table, column)) != current.get((table, column))
+        if table not in missing
+        and stored.get((table, column)) != current.get((table, column))
     )
     if differences:
         raise OutdatedDatabaseError(db_path, differences)
