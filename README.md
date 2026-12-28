@@ -311,7 +311,8 @@ Inputs are standardised and weights fitted per Ionization mode and fold on the
 unseen training Features, minimising the same mean −ln posterior of the truth
 plus 1e-6 times the sum of the squared weights (intercept excepted). A NULL
 Confidence score, Expansive search state or normalized SIRIUS score on a Feature
-with candidates fails the run, naming the Feature.
+with candidates fails the run, naming the Feature. A fit that does not converge
+fails the run, naming the Ionization mode.
 
 **Reduced logit.** The conditional logit without ln n_f, the ion mass and
 Expansive search in z, and otherwise identical: same Features, folds, scaling
