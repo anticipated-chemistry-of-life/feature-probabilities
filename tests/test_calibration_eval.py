@@ -16,13 +16,13 @@ from feature_probabilities.calibration_eval import (
     EvalFeature,
     EvaluationRow,
     IdentityShares,
-    MissingLogitInputError,
     NoUsableUnseenFeaturesError,
     TruthPoint,
     eval_features,
     evaluate_calibration,
     identity_shares,
 )
+from feature_probabilities.logit import MissingLogitInputError
 
 
 def _candidates(

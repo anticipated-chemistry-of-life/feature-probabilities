@@ -43,7 +43,6 @@ from feature_probabilities.calibration_eval import (
     IdentityShares,
     MassBandStats,
     MethodReport,
-    MissingLogitInputError,
     ModeReport,
     NoUsableUnseenFeaturesError,
     PopulationReport,
@@ -64,6 +63,7 @@ from feature_probabilities.config import (
     training_structure_checksums,
 )
 from feature_probabilities.kde import IONIZATION_MODES
+from feature_probabilities.logit import LogitNotConvergedError, MissingLogitInputError
 from feature_probabilities.schema import (
     FormulaCandidate,
     OutdatedDatabaseError,
@@ -79,6 +79,7 @@ from feature_probabilities.training_molecules import (
 #: rather than a raw traceback.
 _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
+    LogitNotConvergedError,
     MissingLogitInputError,
     NoGroundTruthDataError,
     NoUsableUnseenFeaturesError,
