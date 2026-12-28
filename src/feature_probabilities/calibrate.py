@@ -83,7 +83,10 @@ def resolve_calibration_model(
 
 def fitted_logits(model: CalibrationModel) -> dict[str, FittedLogit]:
     """Each Ionization mode's reduced logit, as `model` stores it."""
-    return {mode: FittedLogit(**stored) for mode, stored in model.fitted_logits.items()}
+    return {
+        mode: FittedLogit.from_json(stored)
+        for mode, stored in model.fitted_logits.items()
+    }
 
 
 def apply_calibration(

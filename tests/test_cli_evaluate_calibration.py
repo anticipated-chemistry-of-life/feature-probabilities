@@ -20,7 +20,6 @@ from ground_truth_helpers import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from feature_probabilities import logit
 from feature_probabilities.calibration_eval import (
     CalibrationReport,
     LogLossDifference,
@@ -91,16 +90,11 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
     assert sorted(p.name for p in tmp_path.iterdir()) == files
 
 
+@pytest.mark.usefixtures("unconverging_logit")
 def test_a_logit_fit_that_does_not_converge_fails_naming_the_ionization_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     config_path, _ = seeded_db(tmp_path)
-    minimize = logit.minimize
-
-    def one_iteration(*args: object, **kwargs: object) -> object:
-        return minimize(*args, **kwargs, options={"maxiter": 1})
-
-    monkeypatch.setattr(logit, "minimize", one_iteration)
 
     result = CliRunner().invoke(main, ["--config", str(config_path)])
 

@@ -225,13 +225,15 @@ fitted for the former likelihood ratio does not apply to an evidence ratio.
 
 `annotate --export` carries the value as `log_evidence_ratio`. It applies the
 model `--calibration-model <id>` names, or the most recently fitted one, and
-stops before any file is analysed when there is none. Calibrating cached runs
+stops before SIRIUS starts when there is none. Calibrating cached runs
 again starts no SIRIUS analysis; with the same model it changes nothing, and
 another model adds its values next to the earlier ones. A Feature without
 structure candidates gets no value. A Feature with candidates that lacks a
 Confidence score or a normalized SIRIUS score fails its file, with an error that
 names the Feature; its SIRIUS run is kept and the batch goes on. A `-Infinity`
-Confidence score is valid and gives finite values.
+Confidence score is valid and gives finite values. A missing Expansive search
+state is no error here or in `fit-calibration`: the reduced logit does not read
+it.
 
 `export-scores` and `queries/feature_molecule_scores.sql` give the stored
 values under the same column name, `log_evidence_ratio`.
@@ -268,7 +270,7 @@ the **conditional logit**, one model that scores all candidates of a Feature
 and the Unknown molecule together, using the Confidence scores among other
 inputs; and the **reduced logit**, the same model without the inputs most likely
 to reflect MSnLib's composition. It ends with two checks that say whether the
-reduced logit, the method calibration is to use
+reduced logit, the method calibration uses
 ([ADR 0008](docs/adr/0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md)),
 beats the likelihood ratio; the conditional logit is there for reference. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
 reports only top-1, top-5 and how often the candidate SIRIUS ranks first is

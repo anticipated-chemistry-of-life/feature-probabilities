@@ -20,10 +20,11 @@ from PySirius import (
     FeatureAnnotations,
     StructureCandidateFormula,
 )
+from PySirius import FormulaCandidate as SiriusFormulaCandidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.cli_annotate import main
-from feature_probabilities.logit import FittedLogit
+from feature_probabilities.logit import FittedLogit, Scaling
 from feature_probabilities.schema import (
     CalibrationModel,
     create_database,
@@ -84,6 +85,7 @@ def aligned_feature(
     *,
     adduct: str = "[M+H]+",
     confidence_score: float | None = 0.8,
+    expansive_search_state: ConfidenceMode | None = ConfidenceMode.OFF,
 ) -> AlignedFeature:
     """A Feature with both Confidence scores at `confidence_score`, None for none."""
     return AlignedFeature(
@@ -96,7 +98,7 @@ def aligned_feature(
         top_annotations=FeatureAnnotations(
             confidence_exact_match=confidence_score,
             confidence_approx_match=confidence_score,
-            expansive_search_state=ConfidenceMode.OFF,
+            expansive_search_state=expansive_search_state,
             expanded_databases=[],
         ),
     )
@@ -133,6 +135,50 @@ def fake_sirius_for(
     )
 
 
+def field_fake(
+    features: dict[str, tuple[float | None, list[tuple[float, float | None]]]],
+    *,
+    expansive_search_state: ConfidenceMode | None = ConfidenceMode.OFF,
+) -> FakeSirius:
+    """A `FakeSirius` over `features`: each id's Confidence score and candidates.
+
+    A candidate is its (CSI:FingerID score, normalized SIRIUS score), best
+    first, so the position gives its rank and its InChIKey.
+    """
+    fake = FakeSirius(default_features=[], default_results=[])
+    for feature_id, (confidence_score, candidates) in features.items():
+        feature = aligned_feature(
+            feature_id,
+            confidence_score=confidence_score,
+            expansive_search_state=expansive_search_state,
+        )
+        fake.default_features.append(feature)
+        for position, (csi_score, formula_score) in enumerate(candidates, start=1):
+            formula_id = f"formula-{position}"
+            fake.default_results.append(
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=structure_candidate(chr(64 + position) * 14).model_copy(
+                        update={
+                            "csi_score": csi_score,
+                            "rank": position,
+                            "formula_id": formula_id,
+                        }
+                    ),
+                )
+            )
+            fake.default_formula_candidates[feature_id, formula_id] = (
+                SiriusFormulaCandidate(
+                    formula_id=formula_id,
+                    molecular_formula="C2H6O",
+                    adduct="[M+H]+",
+                    rank=position,
+                    sirius_score_normalized=formula_score,
+                )
+            )
+    return fake
+
+
 def patch_seams(monkeypatch: pytest.MonkeyPatch, *, fake: FakeSirius) -> None:
     monkeypatch.setattr(
         "feature_probabilities.cli_annotate.Sirius", lambda **kwargs: fake
@@ -153,14 +199,10 @@ def open_db(db_path: Path) -> Iterator[Session]:
 def _flat_logit(unknown_score: float) -> dict[str, object]:
     """A stored logit scoring every candidate 0 and the Unknown molecule `unknown_score`."""
     fitted = FittedLogit(
-        of_candidate_mean=[0.0] * 2,
-        of_candidate_spread=[1.0] * 2,
-        confidence_score_mean=[0.0] * 3,
-        confidence_score_spread=[1.0] * 3,
-        best_score_mean=[0.0],
-        best_score_spread=[1.0],
-        composition_mean=[],
-        composition_spread=[],
+        of_candidate=Scaling([0.0] * 2, [1.0] * 2),
+        confidence_score=Scaling([0.0] * 3, [1.0] * 3),
+        best_score=Scaling([0.0], [1.0]),
+        composition=Scaling([], []),
         candidate_weights=[0.0] * 6,
         unknown_weights=[unknown_score, 0.0, 0.0, 0.0, 0.0],
     )

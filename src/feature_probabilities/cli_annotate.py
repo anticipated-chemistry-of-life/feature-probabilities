@@ -147,6 +147,7 @@ from feature_probabilities.sirius import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from feature_probabilities.schema import CalibrationModel
     from feature_probabilities.sirius import SiriusInterface
 
 #: `--export` output columns, one row per feature-structure-candidate pair.
@@ -357,10 +358,9 @@ def annotate_batch(
     mzml_dir: Path,
     metadata_csv: Path,
     work_dir: Path,
-    calibration_model_id: int | None = None,
+    model: CalibrationModel,
     force: bool = False,
     export_path: Path | None = None,
-    fit_calibration_command: str = "fit-calibration",
     files_from_metadata: bool = False,
 ) -> AnnotateSummary:
     """Upsert `metadata_csv` and run every `mzml_dir` file through cache-aware SIRIUS.
@@ -368,8 +368,8 @@ def annotate_batch(
     With `files_from_metadata`, only the files `metadata_csv` names are run,
     and those `mzml_dir` lacks are returned as `missing_files`.
 
-    Resolves the calibration model to apply
-    (`calibrate.resolve_calibration_model`) once, up front. For each mzML file
+    `model` is the calibration model to apply, which the caller resolves before
+    it starts SIRIUS (`calibrate.resolve_calibration_model`). For each mzML file
     (processed in sorted-by-name order): looks up its metadata row by the
     table's `filename` column (`find_metadata_row_for_mzml`), reads its
     Ionization mode and Instrument type from that row (`read_acquisition`),
@@ -379,27 +379,23 @@ def annotate_batch(
     `extract_id`, both acquisition values, `config.sirius.import_params`, and
     `config.sirius.analysis_params` under the Instrument type's SIRIUS
     profile (with `JobSubmission.recompute` also set from `force`), then
-    calibrates every one of its Features (`apply_calibration`) with the
-    resolved model's logit for that Ionization mode.
+    calibrates every one of its Features (`apply_calibration`) with `model`'s
+    logit for that Ionization mode.
 
     `commit`s `session` after every file's SIRIUS run and again after its
     calibration, so earlier work survives a later failure. On failure,
     `rollback`s first, then records a `FileFailure` and moves on to the next
     file rather than aborting the whole batch. Either way `sirius` is shut down
     after the file, freeing the heap SIRIUS never releases on its own. Only
-    errors raised *before* any file is processed (SIRIUS version mismatch,
-    a missing or unknown calibration model), a file's missing metadata row or
-    invalid acquisition value, or a shutdown propagate out of this function.
-    If `export_path` is given, writes the feature-probability table for
-    every successfully processed file once the batch finishes.
-    `fit_calibration_command` is the command a missing-model error tells the
-    operator to run.
+    errors raised *before* any file is processed (SIRIUS version mismatch), a
+    file's missing metadata row or invalid acquisition value, or a shutdown
+    propagate out of this function. If `export_path` is given, writes the
+    feature-probability table for every successfully processed file once the
+    batch finishes.
 
     Raises:
         SiriusVersionMismatchError: the installed SIRIUS version doesn't
             match `config.required_sirius_version`.
-        NoCalibrationModelError: the database holds no calibration model, or
-            none with `calibration_model_id`.
         MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
         AnnotateError: `export_path`'s extension is unsupported.
         MetadataError: `metadata_csv` is malformed, or an mzML file has no
@@ -408,11 +404,6 @@ def annotate_batch(
         SiriusShutdownError: SIRIUS didn't exit after a file.
     """
     require_matching_sirius_version(sirius, config.required_sirius_version)
-    model = resolve_calibration_model(
-        session,
-        calibration_model_id,
-        fit_calibration_command=fit_calibration_command,
-    )
     # Read now: a rollback expires `model`.
     model_id = model.calibration_model_id
     logits = fitted_logits(model)
@@ -686,12 +677,18 @@ def main(
             return
         engine = create_database(config.db_path)
         try:
-            sirius = Sirius(headless=True)
-            try:
-                with (
-                    tempfile.TemporaryDirectory(prefix="annotate-") as tmp,
-                    Session(engine) as session,
-                ):
+            with (
+                tempfile.TemporaryDirectory(prefix="annotate-") as tmp,
+                Session(engine) as session,
+            ):
+                # Before SIRIUS starts, so that a missing model costs nothing.
+                model = resolve_calibration_model(
+                    session,
+                    calibration_model_id,
+                    fit_calibration_command=fit_calibration_command,
+                )
+                sirius = Sirius(headless=True)
+                try:
                     summary = annotate_batch(
                         session,
                         sirius,
@@ -699,17 +696,16 @@ def main(
                         mzml_dir=mzml_dir,
                         metadata_csv=metadata_csv,
                         work_dir=Path(tmp),
-                        calibration_model_id=calibration_model_id,
+                        model=model,
                         force=force,
                         export_path=export_path,
-                        fit_calibration_command=fit_calibration_command,
                         files_from_metadata=files_from_metadata,
                     )
-            finally:
-                # Covers runs that end before or without a per-file
-                # shutdown (no files, a metadata/version error, Ctrl-C);
-                # a no-op when the last file already shut SIRIUS down.
-                sirius.shutdown()
+                finally:
+                    # Covers runs that end before or without a per-file
+                    # shutdown (no files, a metadata/version error, Ctrl-C);
+                    # a no-op when the last file already shut SIRIUS down.
+                    sirius.shutdown()
         finally:
             engine.dispose()
     except _CLICK_EXCEPTION_ERRORS as exc:

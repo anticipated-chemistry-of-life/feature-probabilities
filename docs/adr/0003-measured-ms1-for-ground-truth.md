@@ -42,5 +42,5 @@ Weighting each adduct's gain by its share of the 88,677-spectrum set projects ab
 ## Consequences
 
 - The first `generate-groundtruth` run, including `--smoke-test`, downloads 21.6 GB into `~/.cache/feature-probabilities/msnlib-mzml/` (about 17 minutes at the measured 21 MB/s). Later runs read the cache.
-- Every chunk's MGF changes, so its `input_file_checksum` does too. Earlier MS2-only ground truth runs are never cache hits. They are also not replaced, and `fit-kde` reads every ground truth run, so regenerate into a fresh database or delete the old ground truth runs first.
+- Every chunk's MGF changes, so its `input_file_checksum` does too. Earlier MS2-only ground truth runs are never cache hits. They are also not replaced, and `fit-calibration` reads every ground truth run, so regenerate into a fresh database or delete the old ground truth runs first.
 - MSnLib's MS1 comes from flow injection at standard concentrations and may be cleaner than field MS1. Calibration may still be optimistic for adducts SIRIUS detects from MS1.

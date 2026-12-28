@@ -7,7 +7,7 @@ Calibration used to export only the correct density g1 (then called the calibrat
 ## Considered Options
 
 - **Export one `log_likelihood_ratio` column.** Rejected: it hides rows where both densities are in the far tail, and the MRF loader can compute the difference itself. Logs (`logpdf`) keep tail rows finite where raw densities would give 0/0.
-- **Fit g0 on features whose truth is listed and features whose truth isn't, separately.** Not chosen: g0 is pooled over every incorrect assignment of the deduplicated ground truth Features. `fit-kde` prints both subpopulation fits per Ionization mode, so a difference shows up. Acting on a difference would be an MRF model change.
+- **Fit g0 on features whose truth is listed and features whose truth isn't, separately.** Not chosen: g0 is pooled over every incorrect assignment of the deduplicated ground truth Features. `fit-kde` printed both subpopulation fits per Ionization mode, so that a difference showed up, until ADR 0008 removed that command. Acting on a difference would be an MRF model change.
 - **Fit g0 on all incorrect rows with `gaussian_kde`.** Rejected: about 4 M training rows evaluated at 1.34 M field rows is about 5e12 kernel evaluations. g0 is a `gaussian_kde` (Scott's rule, same family as g1) on a seeded subsample of at most 20,000 incorrect rows per Ionization mode. The seed and subsample size are recorded on the KDE model.
 - **Grid/FFT KDE (e.g. KDEpy).** Rejected: it adds a dependency and makes the two densities behave differently at the edges of the grid.
 - **Classifier density ratio (logistic regression, GBM).** Rejected: it gives ln LR directly and loses the two densities the export carries.

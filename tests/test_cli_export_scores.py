@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
-import duckdb
 import pytest
 from annotate_helpers import (
     BASE_CSV,
@@ -31,6 +30,7 @@ from annotate_helpers import (
     write_mzml_dir,
 )
 from click.testing import CliRunner, Result
+from db_helpers import drop_calibration_tables
 from sqlalchemy import select
 
 from feature_probabilities.cli_annotate import main as annotate_main
@@ -217,27 +217,17 @@ def test_the_newest_calibration_model_is_the_default_and_another_can_be_named(
     ] * 2
 
 
-def _drop_calibration_tables(db_path: Path) -> None:
-    """Leave the database as one made before there were calibration tables."""
-    connection = duckdb.connect(str(db_path))
-    try:
-        connection.execute("DROP TABLE calibration_results")
-        connection.execute("DROP TABLE calibration_models")
-    finally:
-        connection.close()
-
-
 def _empty_calibration_tables(db_path: Path) -> None:
-    _drop_calibration_tables(db_path)
+    drop_calibration_tables(db_path)
     create_database(db_path).dispose()
 
 
 @pytest.mark.parametrize(
     ("prepare", "extra_args", "message"),
     [
-        (_drop_calibration_tables, (), "Run fit-calibration first"),
+        (drop_calibration_tables, (), "Run fit-calibration first"),
         (
-            _drop_calibration_tables,
+            drop_calibration_tables,
             ("--calibration-model", "1"),
             "Run fit-calibration first",
         ),
