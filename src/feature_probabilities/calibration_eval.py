@@ -30,14 +30,16 @@ for seen and for unseen Features.
 
 For every held-out unseen Feature with a correct assignment the evaluation also
 records a :class:`TruthPoint`: where its truth sits below the Feature's best
-candidate under the likelihood ratio and under the conditional logit, from the
+candidate under the likelihood ratio and under the reduced logit, from the
 same held-out weights. A point
-above the identity line y = x means the conditional logit puts the truth
+above the identity line y = x means the reduced logit puts the truth
 closer to the top than the likelihood ratio does.
 
 Two checks per Ionization mode, on unseen held-out Features, say whether the
-conditional logit beats the likelihood ratio (:class:`ModeReport`,
-:attr:`CalibrationReport.conditional_logit_wins`). They decide nothing by themselves.
+reduced logit, the method calibration is to use (ADR 0008), beats the
+likelihood ratio (:class:`ModeReport`,
+:attr:`CalibrationReport.reduced_logit_wins`). They decide nothing by themselves.
+The conditional logit is reported for reference only.
 """
 
 from __future__ import annotations
@@ -101,7 +103,7 @@ BOOTSTRAP_RESAMPLES = 2_000
 #: Percentiles of the resampled log-loss differences that bound its 95% interval.
 _INTERVAL_PERCENTILES = (2.5, 97.5)
 
-#: Largest gap between the conditional logit's mean rank-1 posterior and the
+#: Largest gap between the reduced logit's mean rank-1 posterior and the
 #: observed fraction correct that passes the rank-1 check.
 RANK_1_TOLERANCE = 0.02
 
@@ -232,7 +234,7 @@ class PopulationReport:
 
 @dataclass(frozen=True, slots=True)
 class LogLossDifference:
-    """The conditional logit's held-out log-loss less the likelihood ratio's.
+    """The reduced logit's held-out log-loss less the likelihood ratio's.
 
     `lower` and `upper` bound the 95% interval of the `mean` over Features,
     from a bootstrap that resamples true InChIKeys, each with all its Features.
@@ -248,8 +250,8 @@ class ModeReport:
     """One Ionization mode's held-out results, unseen and seen Features apart.
 
     `log_loss_difference` is over the unseen Features. It and the unseen
-    Features' rank-1 metrics decide the two checks the conditional logit has
-    to pass to be worth switching calibration to.
+    Features' rank-1 metrics decide the two checks of the reduced logit
+    against the likelihood ratio.
 
     `fold_rho` holds the likelihood ratio's rho the comparison uses, in fold
     order, each fitted on the fold's unseen training Features. `rho` is
@@ -271,13 +273,13 @@ class ModeReport:
 
     @property
     def rank_1_gap(self) -> float:
-        """The conditional logit's mean rank-1 posterior less the fraction correct, on unseen Features.
+        """The reduced logit's mean rank-1 posterior less the fraction correct, on unseen Features.
 
         Always defined: an Ionization mode without unseen Features is never
         reported on.
         """
         return (
-            self.unseen.conditional_logit.mean_rank_1_posterior
+            self.unseen.reduced_logit.mean_rank_1_posterior
             - self.unseen.sirius.rank_1_correct
         )
 
@@ -288,15 +290,15 @@ class ModeReport:
 
     @property
     def checks_pass(self) -> bool:
-        """Whether the conditional logit passes both checks in this Ionization mode."""
+        """Whether the reduced logit passes both checks in this Ionization mode."""
         return self.log_loss_check_passes and self.rank_1_check_passes
 
 
 @dataclass(frozen=True, slots=True)
 class TruthPoint:
-    """One held-out Feature's correct assignment under the likelihood ratio and the conditional logit.
+    """One held-out Feature's correct assignment under the likelihood ratio and the reduced logit.
 
-    `x` is ln(LR / max LR), LR = g1 / g0, and `y` the conditional logit's
+    `x` is ln(LR / max LR), LR = g1 / g0, and `y` the reduced logit's
     u - max u, each against the Feature's own candidates. Both are <= 0, and 0 means that
     weighting ranks the truth first. With several correct candidates, each
     axis takes the best-weighted one under its own weighting. Non-finite when
@@ -356,17 +358,14 @@ class CalibrationReport:
     folds: int
     #: One entry per Ionization mode, in :data:`kde.IONIZATION_MODES` order.
     modes: tuple[ModeReport, ...]
-    #: As :attr:`ModeReport.rho`, but one value over both Ionization modes,
-    #: for the MRF, which takes a single rho. Not used in the comparison.
-    pooled_rho: float
     #: Every unseen Feature with a correct assignment, by Ionization mode.
     truth_points: tuple[TruthPoint, ...]
     #: One entry per Ionization mode then mass band, lowest band first.
     mass_bands: tuple[MassBandStats, ...]
 
     @property
-    def conditional_logit_wins(self) -> bool:
-        """Whether the conditional logit passes both checks in every Ionization mode."""
+    def reduced_logit_wins(self) -> bool:
+        """Whether the reduced logit passes both checks in every Ionization mode."""
         return all(mode.checks_pass for mode in self.modes)
 
     @property
@@ -737,7 +736,7 @@ def _population_report(
 
 
 def _log_loss_difference(
-    ratio: _HeldOut, logit: _HeldOut, seed: int
+    ratio: _HeldOut, reduced: _HeldOut, seed: int
 ) -> LogLossDifference:
     """The :class:`LogLossDifference` over the unseen Features, from a seeded bootstrap.
 
@@ -746,7 +745,7 @@ def _log_loss_difference(
     """
     rows = ratio.rows
     unseen = ~rows.seen
-    difference = (logit.weights().truth_loss() - ratio.weights().truth_loss())[unseen]
+    difference = (reduced.weights().truth_loss() - ratio.weights().truth_loss())[unseen]
     _, molecule = np.unique(rows.true_inchikey[unseen], return_inverse=True)
     n_features = np.bincount(molecule)
     summed = np.bincount(molecule, weights=difference)
@@ -766,18 +765,11 @@ def _ratio_weights(rows: _ModeRows, log_ratio: NDArray[np.float64]) -> Weights:
     return weigh(rows, log_ratio, np.log(rows.size))
 
 
-def _fit_rho(ratios: Sequence[_HeldOut]) -> float:
-    """The single rho minimising the mean loss over the unseen Features of `ratios`."""
-    at_rho_1 = [_ratio_weights(ratio.rows, ratio.log_weight) for ratio in ratios]
-    return float(
-        np.exp(
-            _fit_ln_rho(
-                lambda t: np.concatenate(
-                    [w.scaled(t).truth_loss()[~w.rows.seen] for w in at_rho_1]
-                )
-            )
-        )
-    )
+def _fit_rho(ratio: _HeldOut) -> float:
+    """The rho minimising the mean loss over the unseen Features of `ratio`."""
+    at_rho_1 = _ratio_weights(ratio.rows, ratio.log_weight)
+    unseen = ~ratio.rows.seen
+    return float(np.exp(_fit_ln_rho(lambda t: at_rho_1.scaled(t).truth_loss()[unseen])))
 
 
 def evaluate_calibration(
@@ -840,22 +832,21 @@ def evaluate_calibration(
     modes: list[ModeReport] = []
     for mode, rows in mode_rows.items():
         ratio, logit, reduced = ratios[mode], logits[mode], reduced_logits[mode]
-        truth_points += _truth_points(rows, ratio.log_weight, logit.log_weight)
+        truth_points += _truth_points(rows, ratio.log_weight, reduced.log_weight)
         mass_bands += _mass_band_stats(rows, ratio.log_weight)
         modes.append(
             ModeReport(
                 ionization_mode=mode,
                 fold_rho=tuple(fold_rho[mode]),
-                rho=_fit_rho([ratio]),
+                rho=_fit_rho(ratio),
                 unseen=_population_report(ratio, logit, reduced, ~rows.seen),
                 seen=_population_report(ratio, logit, reduced, rows.seen),
-                log_loss_difference=_log_loss_difference(ratio, logit, seed),
+                log_loss_difference=_log_loss_difference(ratio, reduced, seed),
             )
         )
     return CalibrationReport(
         folds=FOLDS,
         modes=tuple(modes),
-        pooled_rho=_fit_rho(list(ratios.values())),
         truth_points=tuple(truth_points),
         mass_bands=tuple(mass_bands),
     )

@@ -9,9 +9,10 @@ ratio, the conditional logit and the reduced logit
 side by side to stdout, per Ionization mode and for seen and unseen Features
 apart, with the fitted rho (the likelihood ratio's unknown weight per
 candidate) and where each unseen held-out truth sits under the likelihood ratio
-and the conditional logit (above, on or below y = x). It ends with whether the
-conditional logit passes the two checks for switching calibration to it, which
-does not change the exit status. Everything is fitted on
+and the reduced logit (above, on or below y = x). It ends with whether the
+reduced logit, the method calibration is to use (ADR 0008), passes its two
+checks against the likelihood ratio, which does not change the exit status.
+The conditional logit is printed for reference. Everything is fitted on
 unseen Features only. The DB is opened read-only, and no artifact or
 `kde_models` row is written. The only files written are the cached training
 structures and, with `--plot PATH`, that one file: the truth points of each
@@ -312,13 +313,9 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
             _row(f"rho, {mode.ionization_mode} mode", f"{mode.rho:.4g}")
             for mode in report.modes
         ),
-        _row("rho, both modes", f"{report.pooled_rho:.4g}"),
         (
             "These are fitted on all unseen held-out Features and are not used in the "
-            "comparison, which uses each mode's rho per fold above. The value for both "
-            "modes is for the MRF. Read it as a lower bound for field data, not an "
-            "estimate: ground truth structures are library compounds, which SIRIUS's "
-            "structure databases are more likely to contain."
+            "comparison, which uses each mode's rho per fold above."
         ),
         "",
     ]
@@ -343,7 +340,7 @@ def _mode_check_rows(report: ModeReport) -> list[str]:
         row(
             2,
             report.rank_1_check_passes,
-            f"mean posterior {_fmt(unseen.conditional_logit.mean_rank_1_posterior)}, "
+            f"mean posterior {_fmt(unseen.reduced_logit.mean_rank_1_posterior)}, "
             f"fraction correct {_fmt(unseen.sirius.rank_1_correct)}, "
             f"gap {report.rank_1_gap:+.4g}",
         ),
@@ -351,29 +348,28 @@ def _mode_check_rows(report: ModeReport) -> list[str]:
 
 
 def _check_lines(report: CalibrationReport) -> list[str]:
-    """Both checks for switching calibration, per Ionization mode, and the verdict."""
+    """Both checks of the reduced logit, per Ionization mode, and the verdict."""
     return [
         (
-            "Checks for switching calibration from the likelihood ratio to the "
-            "conditional logit, over unseen held-out Features:"
+            "Checks of the reduced logit against the likelihood ratio, over unseen "
+            "held-out Features:"
         ),
         (
-            "Check 1: the 95% interval of the log-loss difference (conditional logit "
+            "Check 1: the 95% interval of the log-loss difference (reduced logit "
             f"minus likelihood ratio), from {BOOTSTRAP_RESAMPLES} bootstrap resamples "
             "of the true InChIKeys, lies entirely below zero."
         ),
         (
-            "Check 2: the conditional logit's mean rank-1 posterior is within "
+            "Check 2: the reduced logit's mean rank-1 posterior is within "
             f"{RANK_1_TOLERANCE:g} of the fraction of rank-1 candidates that is correct."
         ),
         *(row for mode in report.modes for row in _mode_check_rows(mode)),
         (
-            "The conditional logit wins: both checks pass in both Ionization modes."
-            if report.conditional_logit_wins
-            else "The conditional logit does not win: that takes both checks passing "
+            "The reduced logit wins: both checks pass in both Ionization modes."
+            if report.reduced_logit_wins
+            else "The reduced logit does not win: that takes both checks passing "
             "in both Ionization modes."
         ),
-        "Whether to switch calibration stays a human decision.",
     ]
 
 
@@ -391,8 +387,8 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
             *(line for mode in report.modes for line in _mode_lines(mode)),
             *_rho_lines(report),
             (
-                "Truth position over unseen Features, conditional logit against "
-                "likelihood ratio (above y = x: the conditional logit puts the truth "
+                "Truth position over unseen Features, reduced logit against "
+                "likelihood ratio (above y = x: the reduced logit puts the truth "
                 "closer to the top):"
             ),
             _row(
@@ -459,7 +455,7 @@ def truth_points_figure(points: Sequence[TruthPoint]) -> Figure:
         ax.set_ylim(low, high)
         ax.set_aspect("equal")
         ax.set_xlabel("ln(likelihood ratio / best likelihood ratio)")
-        ax.set_ylabel("conditional logit: score less the best score")
+        ax.set_ylabel("reduced logit: score less the best score")
         ax.legend(loc="upper left")
     return figure
 
@@ -522,8 +518,8 @@ def main(
 ) -> None:
     """Compare the likelihood ratio with the conditional and the reduced logit on held-out ground truth.
 
-    Ends with whether the conditional logit passes the two checks for
-    switching calibration to it; the exit status does not depend on it.
+    Ends with whether the reduced logit passes its two checks against the
+    likelihood ratio; the exit status does not depend on it.
     """
     try:
         config = load_config(
