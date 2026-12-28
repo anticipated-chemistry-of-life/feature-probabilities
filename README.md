@@ -288,7 +288,7 @@ SIRIUS, so "unseen" means absent from the published lists. The first run
 downloads both lists (7 MB) into
 `~/.cache/feature-probabilities/training-structures/`; later runs work offline.
 Their SHA-256, over the decompressed content, are pinned in `config.toml`, which
-only `evaluate-calibration` needs:
+only `fit-calibration` and `evaluate-calibration` need:
 
 ```toml
 [training_structures]
