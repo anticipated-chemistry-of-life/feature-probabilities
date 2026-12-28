@@ -2,18 +2,19 @@
 
 Fetches the Training molecules first (`training_molecules`, a download on the
 first run only), so a problem with them shows before the long part. Then reads
-the ground-truth rows `fit-kde` reads (`cli_fit_kde.ground_truth_select`) with
-the inputs only the conditional logit needs, cross-validates the likelihood
+the ground-truth rows `fit-calibration` reads
+(`ground_truth_features.read_ground_truth_logit_rows`), cross-validates the likelihood
 ratio, the conditional logit and the reduced logit
 (`calibration_eval.evaluate_calibration`, issues #38 and #82) and prints them
 side by side to stdout, per Ionization mode and for seen and unseen Features
 apart, with the fitted rho (the likelihood ratio's unknown weight per
 candidate) and where each unseen held-out truth sits under the likelihood ratio
-and the conditional logit (above, on or below y = x). It ends with whether the
-conditional logit passes the two checks for switching calibration to it, which
-does not change the exit status. Everything is fitted on
-unseen Features only. The DB is opened read-only, and no artifact or
-`kde_models` row is written. The only files written are the cached training
+and the reduced logit (above, on or below y = x). It ends with whether the
+reduced logit, the method calibration uses (ADR 0008), passes its two
+checks against the likelihood ratio, which does not change the exit status.
+The conditional logit is printed for reference. Everything is fitted on
+unseen Features only. The DB is opened read-only, and no calibration model is
+stored. The only files written are the cached training
 structures and, with `--plot PATH`, that one file: the truth points of each
 Ionization mode against the identity line, in the format named by the file
 extension (:func:`truth_points_figure`).
@@ -39,23 +40,16 @@ from feature_probabilities.calibration_eval import (
     FOLDS,
     RANK_1_TOLERANCE,
     CalibrationReport,
-    EvaluationRow,
     IdentityShares,
     MassBandStats,
     MethodReport,
-    MissingLogitInputError,
     ModeReport,
     NoUsableUnseenFeaturesError,
     PopulationReport,
     ReliabilityBin,
     TooFewMoleculesError,
     TruthPoint,
-    eval_features,
     evaluate_calibration,
-)
-from feature_probabilities.cli_fit_kde import (
-    NoGroundTruthDataError,
-    ground_truth_select,
 )
 from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
@@ -63,9 +57,15 @@ from feature_probabilities.config import (
     load_config,
     training_structure_checksums,
 )
-from feature_probabilities.kde import IONIZATION_MODES
+from feature_probabilities.ground_truth_features import (
+    GroundTruthLogitRow,
+    NoGroundTruthDataError,
+    ground_truth_features,
+    read_ground_truth_logit_rows,
+)
+from feature_probabilities.logit import LogitNotConvergedError, MissingLogitInputError
 from feature_probabilities.schema import (
-    FormulaCandidate,
+    IONIZATION_MODES,
     OutdatedDatabaseError,
     open_database_read_only,
 )
@@ -79,6 +79,7 @@ from feature_probabilities.training_molecules import (
 #: rather than a raw traceback.
 _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
+    LogitNotConvergedError,
     MissingLogitInputError,
     NoGroundTruthDataError,
     NoUsableUnseenFeaturesError,
@@ -97,36 +98,7 @@ _COLUMN_WIDTH = 28
 _SHARES_COLUMN_WIDTH = 12
 
 
-def _read_evaluation_rows(session: Session) -> list[EvaluationRow]:
-    """The rows `fit-kde` reads, each with the conditional logit's inputs."""
-    stmt = ground_truth_select().add_columns(FormulaCandidate.sirius_score_normalized)
-    return [
-        EvaluationRow(
-            feature_id=feature.feature_id,
-            candidate_inchikey=molecule.inchikey,
-            true_inchikey=feature.true_inchikey,
-            adduct=adduct,
-            ionization_mode=sirius_run.ionization_mode,
-            ion_mass=feature.ion_mass,
-            csi_score=annotation.csi_score,
-            rank=annotation.rank,
-            formula_candidate_score=formula_candidate_score,
-            confidence_score_exact=feature.confidence_score_exact,
-            confidence_score_approximate=feature.confidence_score_approximate,
-            expansive_search_state=feature.expansive_search_state,
-        )
-        for (
-            feature,
-            annotation,
-            molecule,
-            sirius_run,
-            adduct,
-            formula_candidate_score,
-        ) in session.execute(stmt).all()
-    ]
-
-
-def _read_ground_truth(db_path: str) -> list[EvaluationRow]:
+def _read_ground_truth(db_path: str) -> list[GroundTruthLogitRow]:
     """The ground-truth rows of the DB at `db_path`, opened read-only.
 
     Raises:
@@ -138,7 +110,7 @@ def _read_ground_truth(db_path: str) -> list[EvaluationRow]:
     engine = open_database_read_only(db_path)
     try:
         with Session(engine) as session:
-            return _read_evaluation_rows(session)
+            return read_ground_truth_logit_rows(session)
     finally:
         engine.dispose()
 
@@ -311,13 +283,9 @@ def _rho_lines(report: CalibrationReport) -> list[str]:
             _row(f"rho, {mode.ionization_mode} mode", f"{mode.rho:.4g}")
             for mode in report.modes
         ),
-        _row("rho, both modes", f"{report.pooled_rho:.4g}"),
         (
             "These are fitted on all unseen held-out Features and are not used in the "
-            "comparison, which uses each mode's rho per fold above. The value for both "
-            "modes is for the MRF. Read it as a lower bound for field data, not an "
-            "estimate: ground truth structures are library compounds, which SIRIUS's "
-            "structure databases are more likely to contain."
+            "comparison, which uses each mode's rho per fold above."
         ),
         "",
     ]
@@ -342,7 +310,7 @@ def _mode_check_rows(report: ModeReport) -> list[str]:
         row(
             2,
             report.rank_1_check_passes,
-            f"mean posterior {_fmt(unseen.conditional_logit.mean_rank_1_posterior)}, "
+            f"mean posterior {_fmt(unseen.reduced_logit.mean_rank_1_posterior)}, "
             f"fraction correct {_fmt(unseen.sirius.rank_1_correct)}, "
             f"gap {report.rank_1_gap:+.4g}",
         ),
@@ -350,29 +318,28 @@ def _mode_check_rows(report: ModeReport) -> list[str]:
 
 
 def _check_lines(report: CalibrationReport) -> list[str]:
-    """Both checks for switching calibration, per Ionization mode, and the verdict."""
+    """Both checks of the reduced logit, per Ionization mode, and the verdict."""
     return [
         (
-            "Checks for switching calibration from the likelihood ratio to the "
-            "conditional logit, over unseen held-out Features:"
+            "Checks of the reduced logit against the likelihood ratio, over unseen "
+            "held-out Features:"
         ),
         (
-            "Check 1: the 95% interval of the log-loss difference (conditional logit "
+            "Check 1: the 95% interval of the log-loss difference (reduced logit "
             f"minus likelihood ratio), from {BOOTSTRAP_RESAMPLES} bootstrap resamples "
             "of the true InChIKeys, lies entirely below zero."
         ),
         (
-            "Check 2: the conditional logit's mean rank-1 posterior is within "
+            "Check 2: the reduced logit's mean rank-1 posterior is within "
             f"{RANK_1_TOLERANCE:g} of the fraction of rank-1 candidates that is correct."
         ),
         *(row for mode in report.modes for row in _mode_check_rows(mode)),
         (
-            "The conditional logit wins: both checks pass in both Ionization modes."
-            if report.conditional_logit_wins
-            else "The conditional logit does not win: that takes both checks passing "
+            "The reduced logit wins: both checks pass in both Ionization modes."
+            if report.reduced_logit_wins
+            else "The reduced logit does not win: that takes both checks passing "
             "in both Ionization modes."
         ),
-        "Whether to switch calibration stays a human decision.",
     ]
 
 
@@ -390,8 +357,8 @@ def format_report(report: CalibrationReport, *, seed: int) -> str:
             *(line for mode in report.modes for line in _mode_lines(mode)),
             *_rho_lines(report),
             (
-                "Truth position over unseen Features, conditional logit against "
-                "likelihood ratio (above y = x: the conditional logit puts the truth "
+                "Truth position over unseen Features, reduced logit against "
+                "likelihood ratio (above y = x: the reduced logit puts the truth "
                 "closer to the top):"
             ),
             _row(
@@ -458,7 +425,7 @@ def truth_points_figure(points: Sequence[TruthPoint]) -> Figure:
         ax.set_ylim(low, high)
         ax.set_aspect("equal")
         ax.set_xlabel("ln(likelihood ratio / best likelihood ratio)")
-        ax.set_ylabel("conditional logit: score less the best score")
+        ax.set_ylabel("reduced logit: score less the best score")
         ax.legend(loc="upper left")
     return figure
 
@@ -521,8 +488,8 @@ def main(
 ) -> None:
     """Compare the likelihood ratio with the conditional and the reduced logit on held-out ground truth.
 
-    Ends with whether the conditional logit passes the two checks for
-    switching calibration to it; the exit status does not depend on it.
+    Ends with whether the reduced logit passes its two checks against the
+    likelihood ratio; the exit status does not depend on it.
     """
     try:
         config = load_config(
@@ -532,7 +499,11 @@ def main(
         training_molecules = fetch_training_molecules(
             training_structure_checksums(config), TRAINING_STRUCTURES_CACHE_DIR
         )
-        features = eval_features(_read_ground_truth(config.db_path), training_molecules)
+        features = ground_truth_features(
+            _read_ground_truth(config.db_path),
+            training_molecules,
+            require_expansive_search=True,
+        )
         if not features:
             raise NoGroundTruthDataError(_NO_GROUND_TRUTH)
         total_rows = FOLDS * sum(len(f.candidates) for f in features)

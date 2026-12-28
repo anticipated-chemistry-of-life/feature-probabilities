@@ -10,18 +10,18 @@ Table shape and FK-respecting insert order (species must exist before
 extracts, extracts before sirius_runs, sirius_runs before features, features
 before formula_candidates, molecules before molecule_links,
 molecules/formula_candidates before annotations, formula_candidates before
-compound_classes, annotations before calibration_densities):
+compound_classes, annotations before calibration_results):
 
 ``species`` -> ``extracts`` -> ``sirius_runs`` -> ``features``/``molecules``
 -> ``formula_candidates``/``molecule_links`` ->
-``annotations``/``compound_classes`` -> ``kde_models`` ->
-``calibration_densities``
+``annotations``/``compound_classes`` -> ``calibration_models``
+-> ``calibration_results``
 
 See the DuckDB schema decision (issue #4) and its checksum-column follow-up
 (issue #5) for the full column-level derivation, and ``GLOSSARY.md`` for the
 domain vocabulary (Feature, Formula candidate, Structure candidate, Molecule,
-Annotation, Compound class, Extract, SIRIUS run, Correct density, Incorrect
-density) these tables encode.
+Annotation, Compound class, Extract, SIRIUS run, Evidence ratio) these tables
+encode.
 
 Primary keys use an explicit :class:`sqlalchemy.Sequence` rather than
 ``autoincrement=True``/``Identity()``: duckdb-engine's Postgres-flavored DDL
@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 #: decision: a ground-truth run (no `extract_id`) or a field run (has one).
 SOURCE_KIND_FIELD_MZML = "field_mzml"
 SOURCE_KIND_GROUND_TRUTH_MSNLIB = "ground_truth_msnlib"
+
+#: The Ionization modes calibration is split by: the values of
+#: `sirius_runs.ionization_mode`.
+IONIZATION_MODES = ("positive", "negative")
 
 #: First-block (14-character, skeleton-level) InChIKey length, as returned
 #: by SIRIUS's `StructureCandidateFormula.inchiKey`. MSnLib's full
@@ -94,7 +98,7 @@ class OutdatedDatabaseError(Exception):
             f"differs in {', '.join(self.differences)}), so this version of "
             "feature_probabilities can't use it. It was left unchanged. "
             "Regenerate it into a new database: run `generate-groundtruth`, "
-            "then `fit-kde`, then `annotate` (ADR 0007)."
+            "then `fit-calibration`, then `annotate` (ADR 0007)."
         )
 
 
@@ -438,51 +442,66 @@ class CompoundClass(Base):
     probability: Mapped[float | None] = mapped_column(sa.Double)
 
 
-class KdeModel(Base):
-    """One `fit-kde` run's pickled calibration model.
+class CalibrationModel(Base):
+    """One `fit-calibration` run's reduced logits, one per Ionization mode (ADR 0008).
 
-    The artifact is a dict keyed by Ionization mode, each holding a correct
-    and an incorrect density. `subsample_seed` and `incorrect_subsample_size`
-    record how the incorrect density's training rows were subsampled: the seed
-    and the per-mode cap. `*_incorrect_rows_used` is the number of rows each
-    mode's incorrect density was actually fitted on (the cap, or all of the
-    mode's incorrect rows when there were fewer).
+    Each column of JSON is keyed by Ionization mode, or by CSI:FingerID
+    predictor for the checksums. `fitted_logits` holds each mode's
+    `logit.FittedLogit` as `dataclasses.asdict` gives it.
+    `training_structure_checksums` are the SHA-256 of the published lists that
+    said which Features are seen. `features_used` holds the unseen Features
+    each mode was fitted on, as `with_correct_assignment` and
+    `without_correct_assignment`.
     """
 
-    __tablename__ = "kde_models"
+    __tablename__ = "calibration_models"
 
-    kde_model_id: Mapped[int] = mapped_column(
-        sa.Integer, sa.Sequence("kde_models_kde_model_id_seq"), primary_key=True
+    calibration_model_id: Mapped[int] = mapped_column(
+        sa.Integer,
+        sa.Sequence("calibration_models_calibration_model_id_seq"),
+        primary_key=True,
     )
     fitted_at: Mapped[datetime] = mapped_column(
         sa.DateTime, server_default=sa.func.now()
     )
-    artifact_path: Mapped[str] = mapped_column(sa.String)
-    subsample_seed: Mapped[int] = mapped_column(sa.BigInteger)
-    incorrect_subsample_size: Mapped[int] = mapped_column(sa.Integer)
-    positive_incorrect_rows_used: Mapped[int] = mapped_column(sa.Integer)
-    negative_incorrect_rows_used: Mapped[int] = mapped_column(sa.Integer)
+    fitted_logits: Mapped[dict[str, object]] = mapped_column(sa.JSON)
+    training_structure_checksums: Mapped[dict[str, str]] = mapped_column(sa.JSON)
+    features_used: Mapped[dict[str, dict[str, int]]] = mapped_column(sa.JSON)
 
 
-class CalibrationDensities(Base):
-    """One KDE model version's correct and incorrect log densities for one annotation.
+class CalibrationResult(Base):
+    """One calibration model's log evidence ratio for one annotation.
 
-    Many rows per annotation -- one per KDE model version ever applied to it
-    -- so refitting the calibration never erases the ability to compare old
-    and new results. Both values are natural-log densities (`logpdf`) at the
-    annotation's (ion mass, CSI:FingerID score) in its run's Ionization mode.
+    Many rows per annotation, one per calibration model ever applied to it, so
+    that the values of several models coexist. The Evidence ratio
+    (GLOSSARY.md) is stored as its natural logarithm.
     """
 
-    __tablename__ = "calibration_densities"
+    __tablename__ = "calibration_results"
 
     annotation_id: Mapped[int] = mapped_column(
         sa.ForeignKey("annotations.annotation_id"), primary_key=True
     )
-    kde_model_id: Mapped[int] = mapped_column(
-        sa.ForeignKey("kde_models.kde_model_id"), primary_key=True
+    calibration_model_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("calibration_models.calibration_model_id"), primary_key=True
     )
-    log_correct_density: Mapped[float] = mapped_column(sa.Double)
-    log_incorrect_density: Mapped[float] = mapped_column(sa.Double)
+    log_evidence_ratio: Mapped[float] = mapped_column(sa.Double)
+
+
+#: The tables holding only values derived from the SIRIUS results. A database
+#: may lack any of them, unlike every other table (ADR 0007): opening it for
+#: writing creates them, and a read-only one is used without them.
+_CALIBRATION_TABLES = frozenset(
+    model.__tablename__ for model in (CalibrationModel, CalibrationResult)
+)
+
+#: Drops the former calibration's tables, which may still be in an existing
+#: database: the referencing one first, then the other and its sequence.
+_DROP_FORMER_CALIBRATION = (
+    "DROP TABLE IF EXISTS calibration_densities",
+    "DROP TABLE IF EXISTS kde_models",
+    "DROP SEQUENCE IF EXISTS kde_models_kde_model_id_seq",
+)
 
 
 def create_database(db_path: str | Path) -> Engine:
@@ -490,9 +509,11 @@ def create_database(db_path: str | Path) -> Engine:
 
     Safe to call on every CLI startup to guarantee the schema exists before
     writing. A new or empty database gets the tables; one that already has
-    them is left untouched. The one exception is an existing database whose
-    ``adduct`` enum holds a strict subset of ``adduct.ADDUCTS``: it is widened
-    in place, keeping every stored row (ADR 0005). Pass the literal string
+    them is left untouched, with two exceptions. In one transaction, the former
+    calibration's tables are dropped with their rows and the calibration tables
+    it lacks are created. Then an ``adduct`` enum holding a strict subset of
+    ``adduct.ADDUCTS`` is widened in place, keeping every stored row (ADR
+    0005). Pass the literal string
     ``":memory:"`` for an in-memory database (used in tests).
 
     Returns the :class:`~sqlalchemy.Engine` bound to the database, ready for
@@ -513,11 +534,11 @@ def create_database(db_path: str | Path) -> Engine:
     try:
         _refuse_unknown_adducts(engine)
         _refuse_other_layout(engine, db_path)
+        _replace_former_calibration(engine)
         _widen_adduct_enum(engine)
     except BaseException:
         engine.dispose()
         raise
-    Base.metadata.create_all(engine)
     return engine
 
 
@@ -594,6 +615,8 @@ def _column_types(connection: sa.Connection) -> dict[tuple[str, str], str]:
 def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
     """Raise unless the database has the models' columns, or none of their tables.
 
+    A calibration table may be missing altogether.
+
     The current layout is read back from an in-memory database created from the
     models, so both sides are spelled by DuckDB.
 
@@ -611,10 +634,12 @@ def _refuse_other_layout(engine: Engine, db_path: str | Path) -> None:
             current = _column_types(connection)
     finally:
         reference.dispose()
+    missing = _CALIBRATION_TABLES - {table for table, _ in stored}
     differences = sorted(
         f"{table}.{column}"
         for table, column in stored.keys() | current.keys()
-        if stored.get((table, column)) != current.get((table, column))
+        if table not in missing
+        and stored.get((table, column)) != current.get((table, column))
     )
     if differences:
         raise OutdatedDatabaseError(db_path, differences)
@@ -705,6 +730,18 @@ def _refuse_unknown_adducts(engine: Engine) -> None:
     unknown = [value for value in stored if value not in ADDUCTS]
     if unknown:
         raise UnknownStoredAdductError(unknown)
+
+
+def _replace_former_calibration(engine: Engine) -> None:
+    """Drop the former calibration's tables and create the missing ones, in one transaction.
+
+    Has to run before the adduct enum is widened: `calibration_densities`
+    references `annotations`, which widening drops and re-creates.
+    """
+    with engine.begin() as connection:
+        for statement in _DROP_FORMER_CALIBRATION:
+            connection.exec_driver_sql(statement)
+        Base.metadata.create_all(connection)
 
 
 def _widen_adduct_enum(engine: Engine) -> None:

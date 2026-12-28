@@ -8,7 +8,6 @@ needed since this module touches neither DuckDB nor SIRIUS.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 import pytest
 from scipy.stats import gaussian_kde
@@ -17,10 +16,7 @@ from feature_probabilities.groundtruth import (
     CorrectAssignmentRow,
     IncorrectAssignmentRow,
 )
-from feature_probabilities.kde import EmptyStratumError, fit_stratified_kdes
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from feature_probabilities.kde import fit_stratified_kdes
 
 
 def _row(
@@ -103,7 +99,6 @@ def _incorrect_row(
         ionization_mode=ionization_mode,
         ion_mass=ion_mass,
         csi_score=csi_score,
-        truth_listed=True,
     )
 
 
@@ -194,26 +189,3 @@ def test_same_rows_and_seed_give_the_same_subsample_and_another_seed_differs() -
 
     assert _points(first["positive"].incorrect) == _points(again["positive"].incorrect)
     assert _points(first["positive"].incorrect) != _points(other["positive"].incorrect)
-
-
-@pytest.mark.parametrize(
-    ("present_rows", "missing_mode"),
-    [(_positive_rows, "negative"), (_negative_rows, "positive")],
-)
-def test_a_mode_without_correct_rows_raises_empty_stratum_error_naming_it(
-    present_rows: Callable[[], list[CorrectAssignmentRow]], missing_mode: str
-) -> None:
-    with pytest.raises(EmptyStratumError, match=missing_mode):
-        fit_stratified_kdes(present_rows(), _all_incorrect_rows())
-
-
-def test_a_mode_without_incorrect_rows_raises_empty_stratum_error_naming_it() -> None:
-    with pytest.raises(EmptyStratumError, match="negative"):
-        fit_stratified_kdes(
-            _positive_rows() + _negative_rows(), _incorrect_rows("positive", 10)
-        )
-
-
-def test_empty_input_raises_empty_stratum_error() -> None:
-    with pytest.raises(EmptyStratumError):
-        fit_stratified_kdes([], [])

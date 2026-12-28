@@ -87,22 +87,32 @@ An existing database is not migrated when the version number changes:
 
 ## Database layout
 
-Every command that opens a database (`generate-groundtruth`, `fit-kde`,
-`evaluate-calibration`, `annotate` and `export-scores`) first compares its
+Every command that opens a database (`generate-groundtruth`,
+`fit-calibration`, `evaluate-calibration`, `annotate` and `export-scores`) first compares its
 columns and closed enums with the current schema. A database written by a
 version of the code with another layout is refused, before any SIRIUS work,
 with an error that names it and the columns that differ. It is left unchanged,
 so it can still be queried, and it is not migrated (ADR 0007): regenerate it
 into a new database. A new or empty database is created normally by the
-commands that write one. The one difference that is not refused is a narrower
-`adduct` enum (below).
+commands that write one. Two differences are not refused: a narrower `adduct`
+enum (below), and missing calibration tables (`calibration_models`,
+`calibration_results`). They hold only values derived from the SIRIUS results,
+so the commands that write create them and `evaluate-calibration` reads the
+database without them.
+
+A database made before these two tables replaced `kde_models` and
+`calibration_densities` keeps working without regeneration: the first command
+that opens it for writing drops the two old tables, with their rows, and creates
+the new ones. Run `fit-calibration` and `annotate` to calibrate it again; no
+SIRIUS analysis is needed for cached runs. Commands that only read leave it
+unchanged.
 
 To regenerate, move the old file away from `db_path` (or give all three
 commands the same `--db` with a new path), then run, in this order:
 
 ```
 generate-groundtruth
-fit-kde
+fit-calibration
 annotate --mzml-dir mzml --metadata-csv metadata.tsv
 ```
 
@@ -127,8 +137,8 @@ WHERE isfinite(confidence_score_exact);
 ## Adduct enum
 
 Every stored adduct is a value of the closed `adduct` enum (ADR 0005). When
-a version of the code adds a value, `generate-groundtruth`, `fit-kde` and
-`annotate` widen an existing database's enum in place the next time they
+a version of the code adds a value, `generate-groundtruth`,
+`fit-calibration` and `annotate` widen an existing database's enum in place the next time they
 open it, keeping every stored run, and there is nothing to regenerate or
 rerun. A database holding an adduct value the code doesn't know was written
 by a newer version: those commands refuse it, naming the value, before any
@@ -189,48 +199,67 @@ spells `[M + CH2O2 - H]-`).
 
 ## Calibration
 
-`fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
-the correct density on correct assignments and the incorrect density on
-incorrect ones (a candidate whose first-block InChIKey differs from the true
-structure's). Each is a 1D Gaussian KDE over CSI:FingerID score, per
-Ionization mode, with Scott's-rule bandwidth. Ion mass is not a dimension: it
-is the same for every candidate of a Feature, so a mass term would only carry
-Feature-level "is the truth listed" odds and inflate the log likelihood ratio
-at high mass (see ADR 0006 for the evidence). Rows come from the Features kept
-by the (true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
-truth ranked below Top-k. Instrument type does not split calibration, and there
-is no fallback KDE (ADR 0002). The incorrect density is fitted on a seeded
-uniform subsample of at most 20,000 incorrect rows per mode (ADR 0004); the
-correct density is never subsampled. The seed and size are stored on the
-`kde_models` row, with the rows each mode used. If either mode has no correct
-or no incorrect assignments, `fit-kde` fails and names that mode.
+`annotate` calibrates each field run's Features with a calibration model fitted
+on the Ground truth set by `fit-calibration` (see below): a reduced logit per
+Ionization mode ([ADR 0008](docs/adr/0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md)).
+It scores all of a Feature's structure candidates and its Unknown molecule
+together, from the CSI:FingerID score, the Formula candidate's normalized SIRIUS
+score, SIRIUS's rank 1 and the Confidence scores, and stores for every
+candidate j the **log evidence ratio**
 
-The summary also compares, per Ionization mode, incorrect rows of Features
-whose truth is listed with those whose truth is unlisted: row count, CSI score
-median and q10/q90, and the mean and q10/q90 of ln g0_listed − ln g0_unlisted
-at the pooled g0's training subsample. It is diagnostic only: the artifact and
-`kde_models` row stay pooled, and an empty subpopulation is reported, not an
-error.
+```
+ln r_j = u_j - z_f + ln n_f
+```
 
-`annotate` calibrates each field run's Features: for every (Feature, candidate)
-pair it stores the natural log of the correct density and of the incorrect
-density, both for the Ionization mode recorded on that run, in the
-`calibration_densities` table (one row per annotation and KDE model). Both
-Feature-probability table exports (`annotate --export` and
-`queries/feature_molecule_scores.sql`) carry them as `log_correct_density` and
-`log_incorrect_density`; the old `calibration_score` column is gone. The
-incorrect density (g0) is the one fitted on the seeded subsample above, so the
-difference of the two columns is a log likelihood ratio on the subsample's
-scale (ADR 0004). An artifact that is incompatible, whether it lacks either
-density for either mode (an old one-KDE-per-mode artifact) or holds 2D (ion
-mass, score) densities, is rejected before any mzML reaches SIRIUS, whether it
-is named by `--kde-model` or is the newest model; rerun `fit-kde`.
+with u_j the candidate's score, z_f that of the Unknown molecule and n_f the
+number of the Feature's structure candidates, in the `calibration_results` table
+(one row per annotation and calibration model). Within a Feature,
+exp(ln r_j) / (n_f + Σ_k exp(ln r_k)) is the model's posterior of candidate j,
+and n_f over the same sum is that of the Unknown molecule. A value therefore
+depends on the whole Feature: dropping candidate rows changes what the others
+mean.
+
+The MRF weighs the Unknown molecule as ρ·n_f, so **ρ** is a correction to the
+odds of the Unknown molecule, and ρ = 1 means "as in the ground truth". A ρ
+fitted for the former likelihood ratio does not apply to an evidence ratio.
+
+`annotate --export` carries the value as `log_evidence_ratio`. It applies the
+model `--calibration-model <id>` names, or the most recently fitted one, and
+stops before SIRIUS starts when there is none. Calibrating cached runs
+again starts no SIRIUS analysis; with the same model it changes nothing, and
+another model adds its values next to the earlier ones. A Feature without
+structure candidates gets no value. A Feature with candidates that lacks a
+Confidence score or a normalized SIRIUS score fails its file, with an error that
+names the Feature; its SIRIUS run is kept and the batch goes on. A `-Infinity`
+Confidence score is valid and gives finite values. A missing Expansive search
+state is no error here or in `fit-calibration`: the reduced logit does not read
+it.
+
+`export-scores` and `queries/feature_molecule_scores.sql` give the stored
+values under the same column name, `log_evidence_ratio`.
 
 The exports pick runs differently. `annotate --export` covers the runs the
 batch used, cached or not. `export-scores` covers the runs of the files a
 metadata table names (see [Exporting the scores](#exporting-the-scores)). `queries/feature_molecule_scores.sql` covers every
 mzML in the database, one SIRIUS run each: the most recently created field run
 of each input file checksum, so a reprocessed mzML is never counted twice.
+
+### Fitting the calibration model
+
+`fit-calibration` fits the reduced logit (ADR 0008), one per Ionization mode,
+on every unseen ground truth Feature, without folds, and stores it in the
+database as a `calibration_models` row: the input scaling and weights of each
+mode, the checksums of the training structure lists and the number of Features
+each mode was fitted on. There is no artifact file. It reads the Features
+`evaluate-calibration` reads, after the same (true InChIKey, adduct) dedup, and
+needs the same published training structures (see below), which it downloads on
+first use, before it reads the ground truth.
+
+It takes `--config`, `--db` and `--smoke-test`, and prints the id of the stored
+model and, per Ionization mode, the unseen Features it was fitted on, with and
+without a correct assignment, and the seen Features left out. It fails and
+stores nothing if a mode has no unseen Feature with a correct assignment or
+none without one, or if a fit does not converge.
 
 ### Evaluating the weighting
 
@@ -241,14 +270,16 @@ the **conditional logit**, one model that scores all candidates of a Feature
 and the Unknown molecule together, using the Confidence scores among other
 inputs; and the **reduced logit**, the same model without the inputs most likely
 to reflect MSnLib's composition. It ends with two checks that say whether the
-conditional logit beats the likelihood ratio. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
+reduced logit, the method calibration uses
+([ADR 0008](docs/adr/0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md)),
+beats the likelihood ratio; the conditional logit is there for reference. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
 reports only top-1, top-5 and how often the candidate SIRIUS ranks first is
 correct, which can differ from top-1 when scores tie (it has no weights, so no
 posterior or log-loss). It takes `--config`, `--db`,
-`--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-kde`
+`--seed` (default 0) and `--plot PATH`, reads the same Features as `fit-calibration`
 and prints all methods side by side, per Ionization mode and for seen and
 unseen Features apart. Besides the cached training structures below, it writes
-nothing unless `--plot` is given: no artifact, no `kde_models` row, no file.
+nothing unless `--plot` is given: no calibration model, no file.
 `--plot PATH` writes exactly that one file, in the format its extension names
 (`.png`, `.pdf`, `.svg`, ...;
 a path without one is rejected before the run): one panel per Ionization mode
@@ -267,7 +298,7 @@ SIRIUS, so "unseen" means absent from the published lists. The first run
 downloads both lists (7 MB) into
 `~/.cache/feature-probabilities/training-structures/`; later runs work offline.
 Their SHA-256, over the decompressed content, are pinned in `config.toml`, which
-only `evaluate-calibration` needs:
+only `fit-calibration` and `evaluate-calibration` need:
 
 ```toml
 [training_structures]
@@ -281,15 +312,25 @@ file is left. A cached list that does not match the pinned checksum is downloade
 again.
 
 Each distinct true InChIKey, seen or unseen, goes to exactly one of 5 folds by a
-seeded shuffle. In every fold both densities are refitted on the unseen training
-Features with the function `fit-kde` uses, so the incorrect density is
-subsampled from their rows only; all held-out Features are scored. Nothing is
-ever fitted on a seen Feature.
+seeded shuffle. In every fold both densities (below) are refitted on the unseen
+training Features; all held-out Features are scored. Nothing is ever fitted on a
+seen Feature.
 
-**Likelihood ratio.** Weights are w_j = g1_j / g0_j, with a uniform prior over
-candidates. With unknown weight v, a candidate's posterior is w_j / (Σw + v) and
-the Unknown molecule's is v / (Σw + v), where v = ρ·n_f, n_f being the number of
-the Feature's candidates. ρ is fitted per Ionization mode and fold on the unseen
+**Likelihood ratio.** Weights are w_j = g1_j / g0_j, the correct density over
+the incorrect density, with a uniform prior over candidates. The correct density
+is fitted on correct assignments and the incorrect one on incorrect ones (a
+candidate whose first-block InChIKey differs from the true structure's),
+including those of Features whose truth ranked below Top-k. Each is a 1D
+Gaussian KDE over CSI:FingerID score, per Ionization mode, with Scott's-rule
+bandwidth. Ion mass is not a dimension: it is the same for every candidate of a
+Feature, so a mass term would only carry Feature-level "is the truth listed"
+odds and inflate the log likelihood ratio at high mass (ADR 0006). The incorrect
+density is fitted on a uniform subsample, seeded by `--seed`, of at most 20,000
+incorrect rows per mode (ADR 0004); the correct density is never subsampled.
+These densities exist only for this comparison: nothing stores them. With
+unknown weight v, a candidate's posterior is w_j / (Σw + v) and the Unknown
+molecule's is v / (Σw + v), where v = ρ·n_f, n_f being the number of the
+Feature's candidates. ρ is fitted per Ionization mode and fold on the unseen
 training Features, by a bounded 1-D search over ln ρ minimising the mean −ln
 posterior of the truth (the Unknown molecule for a Feature without a correct
 assignment).
@@ -311,7 +352,8 @@ Inputs are standardised and weights fitted per Ionization mode and fold on the
 unseen training Features, minimising the same mean −ln posterior of the truth
 plus 1e-6 times the sum of the squared weights (intercept excepted). A NULL
 Confidence score, Expansive search state or normalized SIRIUS score on a Feature
-with candidates fails the run, naming the Feature.
+with candidates fails the run, naming the Feature. A fit that does not converge
+fails the run, naming the Ionization mode.
 
 **Reduced logit.** The conditional logit without ln n_f, the ion mass and
 Expansive search in z, and otherwise identical: same Features, folds, scaling
@@ -323,8 +365,7 @@ is how much of the conditional logit's gain rests on them.
 Within the evaluation, a density is interpolated linearly in log space from an
 exactly evaluated grid over the score range, 25 points per kernel bandwidth,
 separately for seen and unseen Features. When that grid would need at least as
-many points as there are candidates, they are evaluated exactly. `fit-kde` and
-`annotate` always evaluate exactly.
+many points as there are candidates, they are evaluated exactly.
 
 Per Ionization mode, the report gives each fold's fitted ρ, then, for
 unseen and for seen Features separately, pooled over the held-out folds (`n/a`
@@ -346,22 +387,19 @@ for a metric over no Features):
 
 After the modes, the report gives:
 
-- the fitted ρ (`rho`) per Ionization mode, and one ρ over both modes for the
-  MRF, which takes a single value. Each is fitted on all unseen Features'
-  held-out likelihood ratios at once, and none is used in the comparison, which
-  uses the ρ of each mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
-  truth structures are library compounds, which SIRIUS's structure databases are
-  more likely to contain;
-- where the truth sits under the likelihood ratio and under the conditional
+- the fitted ρ (`rho`) per Ionization mode, fitted on all unseen Features'
+  held-out likelihood ratios at once. It is not used in the comparison, which
+  uses the ρ of each mode and fold;
+- where the truth sits under the likelihood ratio and under the reduced
   logit: for every unseen Feature with a
   correct assignment, one point x = ln(LR / max LR), LR = g1 / g0, and y = u −
-  max u, the conditional logit's score, both against the Feature's own candidates (with several correct
+  max u, the reduced logit's score, both against the Feature's own candidates (with several correct
   candidates, the best-weighted one under each of the two). Both are ≤ 0, and 0
   means that weighting ranks the truth first. The report gives the share of
   points above, on (|y − x| ≤ 1e-9) and below the identity line y = x, per
   Ionization mode and overall, with n and the number of non-finite points (a
   density that underflowed) left out; a mode with no points shows `n/a`.
-  **Above** favours the conditional logit: it puts the truth closer to the top
+  **Above** favours the reduced logit: it puts the truth closer to the top
   than the likelihood ratio does. On means both rank it equally, typically both first.
   The shares only say how the truth ranks: the normalization by the Feature's
   best candidate removes each weighting's absolute scale, which is what
@@ -377,20 +415,19 @@ After the modes, the report gives:
   of about 1.5–2.3 in the 600 Da and above bands, measured over seen and unseen
   Features together, is the accepted bias of fitting on score alone; a mean far
   outside that, or one in the <600 Da band far from 1, is a problem;
-- the two checks of the conditional logit against the likelihood ratio, per
+- the two checks of the reduced logit against the likelihood ratio, per
   Ionization mode, on unseen held-out Features, each printed as `pass` or `FAIL`
   with its numbers:
-  1. the 95% interval of the log-loss difference, conditional logit minus
+  1. the 95% interval of the log-loss difference, reduced logit minus
      likelihood ratio, lies entirely below zero. The interval comes from 2,000
      seeded bootstrap resamples of the true InChIKeys, each drawn with all its
      Features, so repeated Features of one molecule do not narrow it;
-  2. the conditional logit's mean rank-1 posterior is within 0.02 of the
+  2. the reduced logit's mean rank-1 posterior is within 0.02 of the
      fraction of rank-1 candidates that is correct.
 
-  The conditional logit wins only if both checks pass in both Ionization modes,
-  and the report says whether it does. The reduced logit is not checked. The exit
-  status does not depend on the outcome, and switching calibration stays a human
-  decision.
+  The reduced logit wins only if both checks pass in both Ionization modes,
+  and the report says whether it does. The conditional logit is not checked. The
+  exit status does not depend on the outcome.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys fails the run. So does a training split whose unseen Features leave an
@@ -412,7 +449,7 @@ polarities and instruments. Two columns are required:
   needs a line added there.
 
 Each field run records both values, is analysed under its Instrument type's
-SIRIUS profile, and is calibrated with the densities for its Ionization mode. Neither
+SIRIUS profile, and is calibrated with the logit for its Ionization mode. Neither
 column is copied into the Extract's extra metadata. A missing column, a
 blank or invalid `ionization_mode`, or an `instrument_model` with no known
 Instrument type fails the run with an error naming the file, just like an
@@ -449,7 +486,7 @@ cache](#sirius-run-cache); the directory the file is in plays no part).
 `--files-from-metadata`. Files with a reusable run are not listed, so a batch
 with nothing left to do prints the header alone. Metadata errors fail the plan
 as they fail `annotate`. `--plan` cannot be combined with `--force`, `--export`
-or `--kde-model`.
+or `--calibration-model`.
 
 ```
 annotate --mzml-dir mzml --metadata-csv metadata.tsv --files-from-metadata --plan
@@ -478,7 +515,7 @@ every feature, sorted by `species`, `extract_id`, `run_id`, `feature_id`, then
 SIRIUS rank:
 
 ```
-species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_correct_density,log_incorrect_density
+species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_evidence_ratio
 ```
 
 `species`, `extract_id` and `extraction_method` are those stored in the
@@ -501,15 +538,16 @@ under `--allow-missing`, and nothing is written. The repairs are:
 `--force` runs SIRIUS on every file of the table it gets, so give it a table
 with only the named rows.
 
-The densities are those of the most recently fitted calibration model, or of the
-one `--kde-model` names by its stored path, at full precision. A structure
-that model never scored keeps its row with both cells empty; `export-scores`
-computes no densities, so run `annotate` with that model to fill them.
+The log evidence ratios are those of the most recently fitted calibration model,
+or of the one `--calibration-model <id>` names, at full precision. A structure
+that model never scored keeps its row with an empty cell; `export-scores`
+calibrates nothing. A database without that calibration model stops the export:
+run `fit-calibration`, then `annotate`.
 
 Stdout is one JSON object:
 
 ```json
-{"kde_model_id": 2, "kde_model_artifact_path": "models/kde_model.pkl", "rows": 120, "rows_without_densities": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
+{"calibration_model_id": 2, "rows": 120, "rows_without_evidence_ratio": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
 ```
 
 `status` is `needs_sirius` or `missing`, as in `annotate --plan`.
@@ -522,11 +560,11 @@ can be checked end to end in minutes. Every setting lives in `config.toml`'s
 
 ```
 generate-groundtruth --smoke-test   # resets the smoke DB; first N spectra per Ionization mode
-fit-kde --smoke-test                # fits from the smoke DB
+fit-calibration --smoke-test        # fits the reduced logit from the smoke DB
 annotate --smoke-test               # annotates data/smoke_test/ into the smoke DB and exports
 ```
 
-The smoke DB, KDE pickles and export live under `db/smoke_test/` and
-`models/smoke_test/`, never touching the real database. `--db` cannot be
+The smoke DB and export live under `db/smoke_test/`, never touching the real
+database. `--db` cannot be
 combined with `--smoke-test`; `annotate`'s other flags override their
 `[smoke_test]` defaults.

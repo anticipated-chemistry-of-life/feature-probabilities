@@ -6,9 +6,8 @@ overriding individual keys. Precedence, highest to lowest:
 1. CLI flag values passed as ``overrides`` (a ``None`` entry means "flag not set"
    and is skipped, leaving lower layers untouched).
 2. Values present in the TOML config file.
-3. Hardcoded defaults baked into this module (currently: ``"models/kde_model.pkl"``
-   for ``kde_output_path``, and empty ``{}`` dicts for the
-   ``[sirius.analysis_params]``/``[sirius.import_params]`` tables, when a
+3. Hardcoded defaults baked into this module (currently: empty ``{}`` dicts for
+   the ``[sirius.analysis_params]``/``[sirius.import_params]`` tables, when a
    config file omits them; ``db_path``, ``required_sirius_version``,
    ``ground_truth_revision``, and ``[sirius] top_k`` have no such default and
    are required).
@@ -18,8 +17,8 @@ mode (:class:`SmokeTestConfig`, :func:`for_smoke_test`); when present, every
 one of its keys is required.
 
 The ``[training_structures]`` section holds the checksums only
-``evaluate-calibration`` needs, so loading does not check it;
-:func:`training_structure_checksums` does.
+``fit-calibration`` and ``evaluate-calibration`` need, so loading does not check
+it; :func:`training_structure_checksums` does.
 
 A missing or malformed config file raises :class:`ConfigError` with an
 actionable message instead of letting a raw ``tomllib`` traceback surface.
@@ -46,14 +45,12 @@ TRAINING_STRUCTURE_KEYS = {1: "predictor_1_sha256", 2: "predictor_2_sha256"}
 
 _SMOKE_TEST_STRING_KEYS = (
     "db_path",
-    "kde_output_path",
     "mzml_dir",
     "metadata_csv",
     "export_path",
 )
 
 _DEFAULTS: TOMLTable = {
-    "kde_output_path": "models/kde_model.pkl",
     "sirius": {
         "analysis_params": {},
         "import_params": {},
@@ -83,8 +80,7 @@ class SiriusConfig:
 class SmokeTestConfig:
     """The ``[smoke_test]`` section: a small, isolated end-to-end pipeline run.
 
-    ``db_path``/``kde_output_path`` replace the top-level ones (see
-    :func:`for_smoke_test`); ``spectra_per_ionization_mode`` caps
+    ``db_path`` replaces the top-level one (see :func:`for_smoke_test`); ``spectra_per_ionization_mode`` caps
     ``generate-groundtruth``'s Ground truth set; the rest are ``annotate``'s
     defaults for its otherwise-required inputs and its export. Each smoke
     mzML's Ionization mode and Instrument type come from the smoke metadata
@@ -92,7 +88,6 @@ class SmokeTestConfig:
     """
 
     db_path: str
-    kde_output_path: str
     spectra_per_ionization_mode: int
     mzml_dir: str
     metadata_csv: str
@@ -106,7 +101,6 @@ class Config:
     db_path: str
     required_sirius_version: str
     ground_truth_revision: str
-    kde_output_path: str
     sirius: SiriusConfig
     smoke_test: SmokeTestConfig | None = None
     #: The ``[training_structures]`` section as read, unchecked:
@@ -166,7 +160,6 @@ def load_config(
         db_path=str(merged["db_path"]),
         required_sirius_version=str(merged["required_sirius_version"]),
         ground_truth_revision=str(merged["ground_truth_revision"]),
-        kde_output_path=str(merged["kde_output_path"]),
         sirius=SiriusConfig(
             top_k=_top_k(sirius_data.get("top_k"), path),
             analysis_params=dict(sirius_data.get("analysis_params") or {}),
@@ -245,7 +238,7 @@ def training_structure_checksums(config: Config) -> dict[int, str]:
 
 
 def for_smoke_test(config: Config) -> tuple[Config, SmokeTestConfig]:
-    """`config` with its DB and KDE output paths swapped for ``[smoke_test]``'s.
+    """`config` with its DB path swapped for ``[smoke_test]``'s.
 
     Returns the swapped config together with its (now guaranteed present)
     ``[smoke_test]`` section.
@@ -267,9 +260,5 @@ def for_smoke_test(config: Config) -> tuple[Config, SmokeTestConfig]:
             f"db_path {config.db_path!r}; --smoke-test resets its database, so "
             "it must point elsewhere."
         )
-    smoke_config = replace(
-        config,
-        db_path=smoke_test.db_path,
-        kde_output_path=smoke_test.kde_output_path,
-    )
+    smoke_config = replace(config, db_path=smoke_test.db_path)
     return smoke_config, smoke_test

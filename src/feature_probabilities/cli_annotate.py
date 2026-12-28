@@ -10,37 +10,31 @@ mzML's peak-picking
 and the just-upserted file's ``extract_id``) plus issue #25's remaining CLI
 surface:
 
-- ``--kde-model <path>`` selects the ``kde_models`` row whose
-  ``artifact_path`` equals ``<path>``; omitted, it defaults to the most
-  recently fitted row (highest ``kde_model_id``). Its artifact is loaded
-  once, before any mzML reaches SIRIUS, and must hold a KDE for both
-  Ionization modes (an older artifact fails, telling the operator to rerun
-  ``fit-kde``). Every processed file's annotations (both freshly run and
-  cache-hit) are calibrated via ``calibrate.apply_calibration`` (#24): the
-  correct and incorrect density for the file's SIRIUS run's Ionization mode
-  are evaluated per annotation and stored as natural-log densities --
-  re-pointing ``--kde-model`` at a different, already-fitted pickle for an
+- ``--calibration-model <id>`` selects the calibration model `fit-calibration`
+  stored; omitted, it defaults to the most recently fitted one. It is resolved
+  before any mzML reaches SIRIUS. Every processed file's Features (both freshly
+  run and cache-hit) are calibrated via ``calibrate.apply_calibration``: the
+  reduced logit of the file's Ionization mode gives each structure candidate a
+  log evidence ratio (ADR 0008). Naming a different model for an
   already-processed batch adds a second, coexisting set of
-  ``calibration_densities`` rows without any new SIRIUS calls (a pure cache
-  hit); re-running with the *same* model overwrites those rows in place
-  (`apply_calibration`'s upsert semantics), keeping an unchanged rerun
-  idempotent.
+  ``calibration_results`` rows without any new SIRIUS calls (a pure cache
+  hit); re-running with the *same* model changes nothing.
 - ``--force`` sets the SIRIUS ``JobSubmission.recompute`` field and passes
   ``force=True`` through to `run_cache.get_or_create_run`, bypassing the
   cache lookup for every file.
 - A single mzML's SIRIUS-and-calibration failure (any exception raised
   while running, persisting, or scoring it) is caught, recorded into the
-  batch's summary, and rolled back in isolation -- `annotate_batch` now
-  `commit`s after every file (success or failure) rather than once at the
-  end, so an earlier file's successful, already-committed work survives a
-  later file's failure. A malformed batch-level input (a missing metadata
+  batch's summary, and rolled back in isolation -- `annotate_batch` `commit`s
+  each file's SIRIUS run before calibrating it, and its values after, so an
+  earlier file's work survives a later file's failure, and a file that fails
+  calibration keeps its SIRIUS run. A malformed batch-level input (a missing metadata
   row, a SIRIUS version mismatch) still aborts the whole run immediately,
   before any file is processed. `main` exits non-zero and prints every
   failed file's name and error in the final summary whenever
   `AnnotateSummary.failures` is non-empty.
 - ``--export <path>`` writes the batch's feature-probability table -- one
   row per feature-structure-candidate pair from every successfully
-  processed file, with its log correct density and log incorrect density, to
+  processed file, with its log evidence ratio, to
   CSV or Parquet
   (selected by ``<path>``'s suffix): the literal deliverable GLOSSARY.md's
   Feature-probability table entry names.
@@ -54,8 +48,8 @@ surface:
   (``sirius_protocol/STAR_Protocol_PySirius.md``, step 10).
 - Each analysed feature keeps only its ``config.sirius.top_k`` best-ranked
   structure candidates (GLOSSARY.md's Top-k), the same k
-  ``generate-groundtruth`` applies, so the densities are only
-  evaluated on the candidate population they were fitted on.
+  ``generate-groundtruth`` applies, so the calibration is only
+  applied to the candidate population it was fitted on.
 - ``--smoke-test`` annotates into the config's ``[smoke_test]`` database,
   taking ``--mzml-dir``, ``--metadata-csv`` and ``--export`` from
   ``[smoke_test]`` unless passed explicitly (the two inputs are otherwise
@@ -78,7 +72,7 @@ an Instrument type through the shared `instrument` resolver. Both are
 recorded on the file's SIRIUS run, never on its Extract (GLOSSARY.md's
 Extract entry). The Instrument type selects the SIRIUS profile the file is
 analysed under (`instrument.analysis_params_for_instrument_type`); the
-Ionization mode selects the correct and incorrect density that calibrate its Features. A missing or
+Ionization mode selects the logit that calibrates its Features. A missing or
 invalid value raises a `MetadataError` naming the file before that file
 reaches SIRIUS, aborting the run just as a missing metadata row does.
 """
@@ -98,11 +92,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.calibrate import (
-    IncompatibleKdeArtifactError,
-    NoKdeModelError,
+    NoCalibrationModelError,
     apply_calibration,
-    load_kdes,
-    resolve_kde_model,
+    fitted_logits,
+    resolve_calibration_model,
 )
 from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
@@ -130,7 +123,7 @@ from feature_probabilities.metadata import (
 from feature_probabilities.run_cache import RunCacheError, get_or_create_run
 from feature_probabilities.schema import (
     Annotation,
-    CalibrationDensities,
+    CalibrationResult,
     Extract,
     Feature,
     FormulaCandidate,
@@ -154,6 +147,7 @@ from feature_probabilities.sirius import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from feature_probabilities.schema import CalibrationModel
     from feature_probabilities.sirius import SiriusInterface
 
 #: `--export` output columns, one row per feature-structure-candidate pair.
@@ -169,8 +163,7 @@ _EXPORT_COLUMNS = (
     "csi_score",
     "rank",
     "adduct",
-    "log_correct_density",
-    "log_incorrect_density",
+    "log_evidence_ratio",
 )
 
 #: `--export` suffixes this CLI knows how to write, mapped to the
@@ -196,7 +189,7 @@ _CLICK_EXCEPTION_ERRORS = (
     ConfigError,
     MetadataError,
     MzmlDirectoryError,
-    NoKdeModelError,
+    NoCalibrationModelError,
     OutdatedDatabaseError,
     RunCacheError,
     SiriusCredentialsError,
@@ -229,7 +222,7 @@ class AnnotateSummary:
     cache_hits: int
     features_seen: int
     annotations_seen: int
-    kde_model_id: int
+    calibration_model_id: int
     calibration_results_seen: int
     failures: tuple[FileFailure, ...] = ()
     missing_files: tuple[str, ...] = ()
@@ -290,14 +283,13 @@ def plan_batch(
 
 
 def _export_rows(
-    session: Session, run_ids: Sequence[int], kde_model_id: int
+    session: Session, run_ids: Sequence[int], calibration_model_id: int
 ) -> pd.DataFrame:
     """Every processed `run_ids` annotation, joined into one export row each.
 
-    Inner-joins `calibration_densities` on `kde_model_id`: every annotation
-    `annotate_batch` processes this run was just calibrated against exactly
-    that model (`apply_calibration` covers the whole `result.annotations`
-    set, cache hit or not), so no annotation is dropped by the join.
+    Inner-joins `calibration_results` on `calibration_model_id`: every
+    annotation of a processed run was just calibrated with exactly that model,
+    cache hit or not, so none is dropped by the join.
     """
     if not run_ids:
         return pd.DataFrame(columns=_EXPORT_COLUMNS)
@@ -315,8 +307,7 @@ def _export_rows(
             Annotation.csi_score,
             Annotation.rank,
             FormulaCandidate.adduct,
-            CalibrationDensities.log_correct_density,
-            CalibrationDensities.log_incorrect_density,
+            CalibrationResult.log_evidence_ratio,
         )
         .join(Feature, Annotation.feature_id == Feature.feature_id)
         .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
@@ -327,9 +318,9 @@ def _export_rows(
             Annotation.formula_candidate_id == FormulaCandidate.formula_candidate_id,
         )
         .join(
-            CalibrationDensities,
-            (CalibrationDensities.annotation_id == Annotation.annotation_id)
-            & (CalibrationDensities.kde_model_id == kde_model_id),
+            CalibrationResult,
+            (CalibrationResult.annotation_id == Annotation.annotation_id)
+            & (CalibrationResult.calibration_model_id == calibration_model_id),
         )
         .where(Feature.run_id.in_(run_ids))
         .order_by(Feature.feature_id, Annotation.annotation_id)
@@ -367,10 +358,9 @@ def annotate_batch(
     mzml_dir: Path,
     metadata_csv: Path,
     work_dir: Path,
-    kde_model_path: Path | None = None,
+    model: CalibrationModel,
     force: bool = False,
     export_path: Path | None = None,
-    fit_kde_command: str = "fit-kde",
     files_from_metadata: bool = False,
 ) -> AnnotateSummary:
     """Upsert `metadata_csv` and run every `mzml_dir` file through cache-aware SIRIUS.
@@ -378,8 +368,8 @@ def annotate_batch(
     With `files_from_metadata`, only the files `metadata_csv` names are run,
     and those `mzml_dir` lacks are returned as `missing_files`.
 
-    Resolves the `kde_models` row to apply (`calibrate.resolve_kde_model`) and loads
-    its per-Ionization-mode KDEs once, up front. For each mzML file
+    `model` is the calibration model to apply, which the caller resolves before
+    it starts SIRIUS (`calibrate.resolve_calibration_model`). For each mzML file
     (processed in sorted-by-name order): looks up its metadata row by the
     table's `filename` column (`find_metadata_row_for_mzml`), reads its
     Ionization mode and Instrument type from that row (`read_acquisition`),
@@ -389,29 +379,23 @@ def annotate_batch(
     `extract_id`, both acquisition values, `config.sirius.import_params`, and
     `config.sirius.analysis_params` under the Instrument type's SIRIUS
     profile (with `JobSubmission.recompute` also set from `force`), then
-    calibrates every one of its annotations (`apply_calibration`) with the
-    resolved model's correct and incorrect density for that Ionization mode.
+    calibrates every one of its Features (`apply_calibration`) with `model`'s
+    logit for that Ionization mode.
 
-    `commit`s `session` after every file -- on success, so an earlier
-    file's work survives a later file's failure; on failure, `rollback`s
-    first, then records a `FileFailure` and moves on to the next file
-    rather than aborting the whole batch. Either way `sirius` is shut down
+    `commit`s `session` after every file's SIRIUS run and again after its
+    calibration, so earlier work survives a later failure. On failure,
+    `rollback`s first, then records a `FileFailure` and moves on to the next
+    file rather than aborting the whole batch. Either way `sirius` is shut down
     after the file, freeing the heap SIRIUS never releases on its own. Only
-    errors raised *before* any file is processed (SIRIUS version mismatch,
-    an unresolvable `--kde-model` or incompatible KDE artifact), a file's
-    missing metadata row or invalid acquisition value, or a shutdown
-    propagate out of this function.
-    If `export_path` is given, writes the feature-probability table for
-    every successfully processed file once the batch finishes.
-    `fit_kde_command` is the command a missing-KDE error tells the operator
-    to run.
+    errors raised *before* any file is processed (SIRIUS version mismatch), a
+    file's missing metadata row or invalid acquisition value, or a shutdown
+    propagate out of this function. If `export_path` is given, writes the
+    feature-probability table for every successfully processed file once the
+    batch finishes.
 
     Raises:
         SiriusVersionMismatchError: the installed SIRIUS version doesn't
             match `config.required_sirius_version`.
-        NoKdeModelError: `kde_model_path` doesn't resolve to a `kde_models`
-            row, or its artifact is incompatible (a mode lacks a KDE, or a
-            density is not over CSI:FingerID score alone).
         MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
         AnnotateError: `export_path`'s extension is unsupported.
         MetadataError: `metadata_csv` is malformed, or an mzML file has no
@@ -420,16 +404,9 @@ def annotate_batch(
         SiriusShutdownError: SIRIUS didn't exit after a file.
     """
     require_matching_sirius_version(sirius, config.required_sirius_version)
-    kde_model = resolve_kde_model(
-        session, kde_model_path, fit_kde_command=fit_kde_command
-    )
-    try:
-        densities = load_kdes(kde_model.artifact_path)
-    except IncompatibleKdeArtifactError as exc:
-        raise NoKdeModelError(
-            f"{exc} Rerun {fit_kde_command} to fit a correct and an "
-            "incorrect density per Ionization mode over CSI:FingerID score."
-        ) from exc
+    # Read now: a rollback expires `model`.
+    model_id = model.calibration_model_id
+    logits = fitted_logits(model)
     export_writer_name = (
         _export_writer_name(export_path) if export_path is not None else None
     )
@@ -461,13 +438,11 @@ def annotate_batch(
         )
         try:
             result = get_or_create_run(session, sirius, request, force=force)
-            calibration_summary = apply_calibration(
-                session,
-                densities,
-                kde_model.kde_model_id,
-                annotation_ids=[
-                    annotation.annotation_id for annotation in result.annotations
-                ],
+            run_id = result.run.run_id
+            feature_ids = [feature.feature_id for feature in result.features]
+            session.commit()
+            calibrated = apply_calibration(
+                session, logits, model_id, feature_ids=feature_ids
             )
             session.commit()
         except Exception as exc:  # noqa: BLE001 -- one bad file must not abort the batch
@@ -481,14 +456,14 @@ def annotate_batch(
         cache_hits += 1 if result.from_cache else 0
         features_seen += len(result.features)
         annotations_seen += len(result.annotations)
-        calibration_results_seen += calibration_summary.annotations_calibrated
-        processed_run_ids.append(result.run.run_id)
+        calibration_results_seen += calibrated
+        processed_run_ids.append(run_id)
 
     if (
         export_path is not None and export_writer_name is not None
     ):  # narrows for type-checkers
         _write_export(
-            _export_rows(session, processed_run_ids, kde_model.kde_model_id),
+            _export_rows(session, processed_run_ids, model_id),
             export_path,
             export_writer_name,
         )
@@ -498,7 +473,7 @@ def annotate_batch(
         cache_hits=cache_hits,
         features_seen=features_seen,
         annotations_seen=annotations_seen,
-        kde_model_id=kde_model.kde_model_id,
+        calibration_model_id=model_id,
         calibration_results_seen=calibration_results_seen,
         failures=tuple(failures),
         missing_files=tuple(missing_files),
@@ -513,7 +488,7 @@ def _format_summary(summary: AnnotateSummary) -> str:
             f"({summary.cache_hits} cache hit(s), {newly_run} newly run), covering "
             f"{summary.features_seen} feature(s), {summary.annotations_seen} "
             f"annotation(s), and {summary.calibration_results_seen} calibration "
-            f"result(s) from kde_models row {summary.kde_model_id}."
+            f"result(s) from calibration model {summary.calibration_model_id}."
         )
     ]
     if summary.failures:
@@ -593,14 +568,11 @@ def _required_inputs(
     ),
 )
 @click.option(
-    "--kde-model",
-    "kde_model_path",
-    type=click.Path(path_type=Path),
+    "--calibration-model",
+    "calibration_model_id",
+    type=int,
     default=None,
-    help=(
-        "Path of the fitted kde_models pickle to apply (default: the most "
-        "recently fitted row)."
-    ),
+    help="Id of the calibration model to apply (default: the most recently fitted).",
 )
 @click.option(
     "--force",
@@ -658,7 +630,7 @@ def main(
     db_path: str | None,
     mzml_dir: Path | None,
     metadata_csv: Path | None,
-    kde_model_path: Path | None,
+    calibration_model_id: int | None,
     force: bool,
     export_path: Path | None,
     smoke_test: bool,
@@ -672,7 +644,7 @@ def main(
         for option, given in (
             ("--force", force),
             ("--export", export_path is not None),
-            ("--kde-model", kde_model_path is not None),
+            ("--calibration-model", calibration_model_id is not None),
         ):
             if given:
                 raise click.UsageError(f"--plan cannot be combined with {option}.")
@@ -685,13 +657,13 @@ def main(
             config_path if config_path is not None else DEFAULT_CONFIG_PATH,
             overrides={"db_path": db_path},
         )
-        fit_kde_command = "fit-kde"
+        fit_calibration_command = "fit-calibration"
         if smoke_test:
             config, smoke_test_config = for_smoke_test(config)
             mzml_dir = mzml_dir or Path(smoke_test_config.mzml_dir)
             metadata_csv = metadata_csv or Path(smoke_test_config.metadata_csv)
             export_path = export_path or Path(smoke_test_config.export_path)
-            fit_kde_command = "fit-kde --smoke-test"
+            fit_calibration_command = "fit-calibration --smoke-test"
         mzml_dir, metadata_csv = _required_inputs(mzml_dir, metadata_csv)
         if plan:
             _write_plan(
@@ -705,12 +677,18 @@ def main(
             return
         engine = create_database(config.db_path)
         try:
-            sirius = Sirius(headless=True)
-            try:
-                with (
-                    tempfile.TemporaryDirectory(prefix="annotate-") as tmp,
-                    Session(engine) as session,
-                ):
+            with (
+                tempfile.TemporaryDirectory(prefix="annotate-") as tmp,
+                Session(engine) as session,
+            ):
+                # Before SIRIUS starts, so that a missing model costs nothing.
+                model = resolve_calibration_model(
+                    session,
+                    calibration_model_id,
+                    fit_calibration_command=fit_calibration_command,
+                )
+                sirius = Sirius(headless=True)
+                try:
                     summary = annotate_batch(
                         session,
                         sirius,
@@ -718,17 +696,16 @@ def main(
                         mzml_dir=mzml_dir,
                         metadata_csv=metadata_csv,
                         work_dir=Path(tmp),
-                        kde_model_path=kde_model_path,
+                        model=model,
                         force=force,
                         export_path=export_path,
-                        fit_kde_command=fit_kde_command,
                         files_from_metadata=files_from_metadata,
                     )
-            finally:
-                # Covers runs that end before or without a per-file
-                # shutdown (no files, a metadata/version error, Ctrl-C);
-                # a no-op when the last file already shut SIRIUS down.
-                sirius.shutdown()
+                finally:
+                    # Covers runs that end before or without a per-file
+                    # shutdown (no files, a metadata/version error, Ctrl-C);
+                    # a no-op when the last file already shut SIRIUS down.
+                    sirius.shutdown()
         finally:
             engine.dispose()
     except _CLICK_EXCEPTION_ERRORS as exc:

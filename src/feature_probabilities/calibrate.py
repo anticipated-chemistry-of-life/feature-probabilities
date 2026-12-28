@@ -1,300 +1,172 @@
-"""Applies a fitted KDE pickle to a batch of already-annotated features.
+"""Applies a calibration model to the Features of field runs (ADR 0008).
 
-Given a loaded per-Ionization-mode artifact (`fit-kde`'s pickle shape,
-`kde.fit_stratified_kdes`'s output: a correct and an incorrect density per
-mode) and an explicit set of `annotations` already in the DB, calibration
-evaluates each annotation's natural-log correct density and natural-log
-incorrect density -- `logpdf` of each density at `csi_score` alone
-(ADR 0002, ADR 0004, ADR 0006) -- and upserts one `calibration_densities` row per
-`(annotation_id, kde_model_id)`.
+A calibration model is one reduced logit per Ionization mode, stored in the
+database by `fit-calibration`. It gives each structure candidate its log
+evidence ratio, stored as one `calibration_results` row per
+`(annotation_id, calibration_model_id)`. A value depends on the whole Feature,
+so :func:`apply_calibration` takes Features, never single annotations.
 
-Each Ionization mode's densities are evaluated over that mode's
-annotations in chunks of at most `EVALUATION_CHUNK_SIZE`, one `logpdf` call
-per density per chunk -- never one call per annotation, since every call
-does work proportional to the density's training set before it evaluates a
-single point.
-
-Density selection: the owning `sirius_runs` row's Ionization mode, with no
-fallback. :func:`load_kdes` refuses an artifact lacking either mode (e.g. an
-old instrument-keyed pickle) or holding a non-1D density (an old
-(ion mass, score) pickle), so every SIRIUS run's mode always has both
-densities.
-
-:func:`resolve_kde_model` selects the `kde_models` row a command works with:
-the one `--kde-model` names, else the most recently fitted one.
-
-Deliberately does **not** touch the `Sirius` wrapper, and never writes
-`sirius_runs`/`features`/`annotations` -- pure DB read/compute/write against
-`calibration_densities` only, as issue #24 requires. The caller always states
-which annotations to calibrate (there is no "every annotation in the DB"
-default): the whole DB includes ground-truth annotations, which are never
-meant to receive calibration densities. `annotate` relies on this module's
-upsert semantics to stay idempotent when reprocessing an unchanged,
-cache-hit batch.
-
-Trust boundary: :func:`load_kdes` unpickles a `fit-kde`-produced artifact.
-Per `cli_fit_kde._pickle_kdes`'s same documented trust boundary, this never
-crosses a trust boundary -- it's a same-deployment, operator-controlled
-filesystem path (`kde_models.artifact_path`), never untrusted/network input.
+The caller states which Features to calibrate: the database also holds ground
+truth Features, which are never meant to get a value. It never touches SIRIUS
+and writes `calibration_results` only.
 """
 
 from __future__ import annotations
 
-import pickle
 from collections import defaultdict
-from dataclasses import dataclass
-from itertools import batched
-from pathlib import Path
+from itertools import groupby
+from operator import attrgetter
 from typing import TYPE_CHECKING
 
-import numpy as np
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect, select
 
-from feature_probabilities.kde import IONIZATION_MODES, ModeDensities
+from feature_probabilities.logit import FittedLogit, logit_feature, logit_inputs
 from feature_probabilities.schema import (
     Annotation,
-    CalibrationDensities,
+    CalibrationModel,
+    CalibrationResult,
     Feature,
-    KdeModel,
+    FormulaCandidate,
+    Molecule,
     SiriusRun,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Sequence
+
+    from sqlalchemy.orm import Session
+
+    from feature_probabilities.logit import LogitFeature
 
 
-#: Most annotations one density `logpdf` call evaluates. scipy whitens a KDE's whole
-#: training set on every call, so a call per annotation repeats that work for
-#: each of them; a chunk pays it once, while keeping the arrays a call holds
-#: a bounded size however large the batch.
-EVALUATION_CHUNK_SIZE = 10_000
+class NoCalibrationModelError(Exception):
+    """Raised when the database holds no calibration model, or not the one asked for."""
 
 
-class IncompatibleKdeArtifactError(Exception):
-    """Raised when a KDE artifact cannot be used: a mode lacks a density, or a density is not 1D over score."""
+def resolve_calibration_model(
+    session: Session,
+    calibration_model_id: int | None,
+    *,
+    fit_calibration_command: str,
+) -> CalibrationModel:
+    """The calibration model `calibration_model_id` names, else the newest one.
 
+    A database opened read-only may lack the calibration tables, and then holds
+    no model.
 
-class NoKdeModelError(Exception):
-    """Raised when `--kde-model` (or its default) can't be resolved to a usable model.
-
-    Either `--kde-model` names a path with no matching `kde_models` row, it
-    was omitted and the table has no rows at all -- `fit-kde` hasn't run
-    yet -- or the resolved row's artifact lacks a KDE for an Ionization mode,
-    e.g. it was fitted before calibration split by Ionization mode.
-    """
-
-
-@dataclass(frozen=True, slots=True)
-class CalibrationSummary:
-    """A basic summary of what one `apply_calibration` call did."""
-
-    annotations_calibrated: int
-    kde_model_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class CalibrationTarget:
-    """One annotation to calibrate: its id plus its CSI:FingerID score.
-
-    `ionization_mode` comes from the owning `sirius_runs` row and selects
-    the correct and incorrect density that are evaluated at the score.
-    """
-
-    annotation_id: int
-    csi_score: float
-    ionization_mode: str
-
-
-def load_kdes(artifact_path: str | Path) -> dict[str, ModeDensities]:
-    """Unpickle a `fit-kde` artifact back into its Ionization-mode-keyed densities.
-
-    Trust boundary: `artifact_path` is always a `kde_models.artifact_path`
-    written by this same deployment's `fit-kde` (never untrusted/network
-    input) -- see this module's docstring.
+    "Newest" is the highest id rather than `fitted_at`, which two fits can tie
+    on.
 
     Raises:
-        IncompatibleKdeArtifactError: the artifact has no pair of correct and
-            incorrect densities for one of `kde.IONIZATION_MODES`, e.g. it
-            is an old single-KDE-per-mode artifact, or a density is not 1D
-            over CSI:FingerID score, e.g. an old (ion mass, score) artifact.
+        NoCalibrationModelError: naming `fit_calibration_command`.
     """
-    with Path(artifact_path).open("rb") as handle:
-        artifact = pickle.load(handle)
-    problems = [
-        f"{mode} (no correct and incorrect density)"
-        for mode in IONIZATION_MODES
-        if not isinstance(artifact.get(mode), ModeDensities)
-    ]
-    if problems:
-        raise IncompatibleKdeArtifactError(
-            f"KDE artifact {str(artifact_path)!r} is not a two-density artifact: "
-            f"Ionization mode(s) {', '.join(problems)}."
-        )
-    not_1d = [
-        mode
-        for mode in IONIZATION_MODES
-        if artifact[mode].correct.d != 1 or artifact[mode].incorrect.d != 1
-    ]
-    if not_1d:
-        raise IncompatibleKdeArtifactError(
-            f"KDE artifact {str(artifact_path)!r} has densities that are not 1D "
-            f"over CSI:FingerID score for Ionization mode(s) {', '.join(not_1d)} "
-            "(an older ion-mass-and-score fit); rerun fit-kde."
-        )
-    return artifact
-
-
-def resolve_kde_model(
-    session: Session, kde_model_path: Path | None, *, fit_kde_command: str
-) -> KdeModel:
-    """The `kde_models` row `--kde-model` selects, or the most recently fitted one.
-
-    "Most recently fitted" is the highest `kde_model_id` -- the same
-    monotonic-sequence idiom `run_cache._find_matching_run` uses for "most
-    recent", rather than `fitted_at`, which two rows inserted in the same
-    test/batch can tie on at DuckDB's `now()` resolution.
-
-    Raises:
-        NoKdeModelError: `kde_model_path` matches no `kde_models.artifact_path`,
-            or (when omitted) the table has zero rows.
-    """
-    if kde_model_path is not None:
-        kde_model = session.scalars(
-            select(KdeModel).where(KdeModel.artifact_path == str(kde_model_path))
-        ).one_or_none()
-        if kde_model is None:
-            raise NoKdeModelError(
-                f"No kde_models row found with artifact_path={str(kde_model_path)!r}. "
-                "Pass the exact path a fit-kde run printed."
-            )
-        return kde_model
-
-    kde_model = session.scalars(
-        select(KdeModel).order_by(KdeModel.kde_model_id.desc())
-    ).first()
-    if kde_model is None:
-        raise NoKdeModelError(
-            f"No kde_models row found. Run {fit_kde_command} first, or pass "
-            "--kde-model explicitly."
-        )
-    return kde_model
-
-
-def _annotation_targets(
-    session: Session, annotation_ids: Sequence[int]
-) -> list[CalibrationTarget]:
-    """Every `annotation_ids` row to calibrate, joined with its run's Ionization mode.
-
-    Joins `annotations` -> `features` -> `sirius_runs` to pull in the
-    owning run's Ionization mode.
-    """
-    stmt = (
-        select(
-            Annotation.annotation_id,
-            Annotation.csi_score,
-            SiriusRun.ionization_mode,
-        )
-        .join(Feature, Annotation.feature_id == Feature.feature_id)
-        .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
-        .where(Annotation.annotation_id.in_(annotation_ids))
+    none_fitted = NoCalibrationModelError(
+        f"The database holds no calibration model. Run {fit_calibration_command} first."
     )
-    return [
-        CalibrationTarget(
-            annotation_id=annotation_id,
-            csi_score=csi_score,
-            ionization_mode=ionization_mode,
-        )
-        for annotation_id, csi_score, ionization_mode in session.execute(stmt).all()
-    ]
+    if not inspect(session.connection()).has_table(CalibrationModel.__tablename__):
+        raise none_fitted
+    if calibration_model_id is not None:
+        model = session.get(CalibrationModel, calibration_model_id)
+        if model is None:
+            raise NoCalibrationModelError(
+                f"No calibration model with id {calibration_model_id}. Pass an id "
+                f"that {fit_calibration_command} printed, or run it to fit one."
+            )
+        return model
+    model = session.scalars(
+        select(CalibrationModel).order_by(CalibrationModel.calibration_model_id.desc())
+    ).first()
+    if model is None:
+        raise none_fitted
+    return model
 
 
-def _evaluate_in_chunks(
-    densities: dict[str, ModeDensities],
-    targets: Sequence[CalibrationTarget],
-    chunk_size: int,
-) -> Iterator[tuple[int, float, float]]:
-    """Yield `(annotation_id, log_correct_density, log_incorrect_density)` per target.
-
-    Groups `targets` by Ionization mode, then evaluates that mode's correct
-    and incorrect densities' `logpdf` over its group `chunk_size` points at
-    a time. `logpdf` rather than `pdf`: far from the training data a density
-    underflows to 0.0, whose log is -inf.
-
-    Raises:
-        KeyError: `densities` has none for a target's Ionization mode.
-    """
-    targets_by_mode: defaultdict[str, list[CalibrationTarget]] = defaultdict(list)
-    for target in targets:
-        targets_by_mode[target.ionization_mode].append(target)
-
-    for ionization_mode, mode_targets in targets_by_mode.items():
-        mode_densities = densities[ionization_mode]
-        for chunk in batched(mode_targets, chunk_size):
-            points = np.array([target.csi_score for target in chunk])
-            for target, log_correct, log_incorrect in zip(
-                chunk,
-                mode_densities.correct.logpdf(points),
-                mode_densities.incorrect.logpdf(points),
-                strict=True,
-            ):
-                yield target.annotation_id, float(log_correct), float(log_incorrect)
+def fitted_logits(model: CalibrationModel) -> dict[str, FittedLogit]:
+    """Each Ionization mode's reduced logit, as `model` stores it."""
+    return {
+        mode: FittedLogit.from_json(stored)
+        for mode, stored in model.fitted_logits.items()
+    }
 
 
 def apply_calibration(
     session: Session,
-    densities: dict[str, ModeDensities],
-    kde_model_id: int,
+    logits: dict[str, FittedLogit],
+    calibration_model_id: int,
     *,
-    annotation_ids: Sequence[int],
-    chunk_size: int = EVALUATION_CHUNK_SIZE,
-) -> CalibrationSummary:
-    """Evaluate both densities for every `annotation_ids` row and persist+commit them.
+    feature_ids: Sequence[int],
+) -> int:
+    """Score `feature_ids` with `logits` and store a value per annotation.
 
-    Groups the targeted annotations by their SIRIUS run's Ionization mode --
-    there is no fallback -- and evaluates that mode's correct and incorrect
-    density `logpdf` over each group's `csi_score` points in one
-    call per chunk of at most `chunk_size` annotations, never one call per
-    annotation. `chunk_size` only bounds each call; it never changes a stored
-    value. Then upserts one `calibration_densities` row keyed
-    `(annotation_id, kde_model_id)` per annotation: a fresh pair is inserted,
-    an already-calibrated pair has both log densities updated in place.
+    Each Feature is scored over all of its structure candidates; one without
+    any gets no value. A value already stored for `calibration_model_id` is
+    overwritten, so calibrating again with the same model changes nothing.
+    The caller commits.
 
-    Running this a second time with a *different* `kde_model_id` for the
-    same annotations inserts a second, coexisting set of rows rather than
-    overwriting the first, per the schema's `calibration_densities` versioning
-    design (composite `(annotation_id, kde_model_id)` primary key).
-    Re-running with the *same* `kde_model_id` (e.g. `annotate` reprocessing
-    an unchanged, cache-hit batch) is idempotent -- it recomputes and
-    overwrites those rows' values rather than raising a primary-key
-    conflict.
+    Returns the number of annotations scored.
 
     Raises:
-        KeyError: `densities` has none for an annotation's Ionization mode.
-        ValueError: `chunk_size` is below 1 and an annotation is targeted.
-        sqlalchemy.exc.IntegrityError: `kde_model_id` doesn't reference an
-            existing `kde_models` row.
+        MissingLogitInputError: a Feature with candidates lacks an input of the
+            logit. Nothing is stored.
     """
-    targets = _annotation_targets(session, annotation_ids)
-    for annotation_id, log_correct, log_incorrect in _evaluate_in_chunks(
-        densities, targets, chunk_size
-    ):
-        existing = session.get(CalibrationDensities, (annotation_id, kde_model_id))
-        if existing is not None:
-            existing.log_correct_density = log_correct
-            existing.log_incorrect_density = log_incorrect
-        else:
-            session.add(
-                CalibrationDensities(
-                    annotation_id=annotation_id,
-                    kde_model_id=kde_model_id,
-                    log_correct_density=log_correct,
-                    log_incorrect_density=log_incorrect,
-                )
-            )
-    session.commit()
+    # Candidates by InChIKey, the order the logit was fitted and evaluated in.
+    rows = session.execute(
+        select(
+            Annotation.annotation_id,
+            Feature.feature_id,
+            SiriusRun.ionization_mode,
+            Molecule.inchikey.label("candidate_inchikey"),
+            Feature.ion_mass,
+            Annotation.csi_score,
+            Annotation.rank,
+            FormulaCandidate.sirius_score_normalized.label("formula_candidate_score"),
+            Feature.confidence_score_exact,
+            Feature.confidence_score_approximate,
+            Feature.expansive_search_state,
+        )
+        .join(Feature, Annotation.feature_id == Feature.feature_id)
+        .join(SiriusRun, Feature.run_id == SiriusRun.run_id)
+        .join(Molecule, Annotation.molecule_id == Molecule.molecule_id)
+        .join(
+            FormulaCandidate,
+            Annotation.formula_candidate_id == FormulaCandidate.formula_candidate_id,
+        )
+        .where(Feature.feature_id.in_(feature_ids))
+        .order_by(Feature.feature_id, Molecule.inchikey)
+    ).all()
 
-    return CalibrationSummary(
-        annotations_calibrated=len(targets),
-        kde_model_id=kde_model_id,
-    )
+    features: defaultdict[str, list[LogitFeature]] = defaultdict(list)
+    annotation_ids: defaultdict[str, list[int]] = defaultdict(list)
+    for _, of_feature in groupby(rows, key=attrgetter("feature_id")):
+        candidates = list(of_feature)
+        mode = candidates[0].ionization_mode
+        features[mode].append(logit_feature(candidates))
+        annotation_ids[mode].extend(row.annotation_id for row in candidates)
+
+    stored = {
+        result.annotation_id: result
+        for result in session.scalars(
+            select(CalibrationResult).where(
+                CalibrationResult.calibration_model_id == calibration_model_id,
+                CalibrationResult.annotation_id.in_(
+                    [row.annotation_id for row in rows]
+                ),
+            )
+        )
+    }
+    for mode, of_mode in features.items():
+        ratios = logits[mode].log_evidence_ratios(logit_inputs(mode, of_mode).reduced())
+        for annotation_id, ratio in zip(
+            annotation_ids[mode], ratios.tolist(), strict=True
+        ):
+            if annotation_id in stored:
+                stored[annotation_id].log_evidence_ratio = ratio
+            else:
+                session.add(
+                    CalibrationResult(
+                        annotation_id=annotation_id,
+                        calibration_model_id=calibration_model_id,
+                        log_evidence_ratio=ratio,
+                    )
+                )
+    return len(rows)

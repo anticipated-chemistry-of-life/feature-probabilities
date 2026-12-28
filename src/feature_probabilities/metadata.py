@@ -48,8 +48,7 @@ from feature_probabilities.instrument import (
     UnknownInstrumentError,
     resolve_instrument_type,
 )
-from feature_probabilities.kde import IONIZATION_MODES
-from feature_probabilities.schema import Extract, Species
+from feature_probabilities.schema import IONIZATION_MODES, Extract, Species
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session

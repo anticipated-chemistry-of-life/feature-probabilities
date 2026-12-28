@@ -8,8 +8,8 @@ the SIRIUS installed on the developer's machine, with the checked-in
 production batch does. It carries the `real_sirius` marker; the guards and the
 module-scoped shutdown of the instance it starts live in `conftest.py`.
 
-Only the KDE artifact is seeded: a small `gaussian_kde` pair and its
-`kde_models` row, since fitting one needs the ground-truth set.
+Only the calibration model is seeded, a hand-built one, since fitting one needs
+the ground-truth set.
 
 Each test passes `annotate_and_check` an mzML directory and its metadata file
 and names the Ionization mode and Instrument type the run must record.
@@ -17,28 +17,24 @@ and names the Ionization mode and Instrument type the run must record.
 
 from __future__ import annotations
 
-import pickle
 import zipfile
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
+from annotate_helpers import seed_calibration_model
 from click.testing import CliRunner
-from scipy.stats import gaussian_kde
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_annotate import main
-from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
     SLOT_CLASSYFIRE_OTHER,
     Annotation,
     CompoundClass,
     Feature,
     FormulaCandidate,
-    KdeModel,
     Molecule,
     MoleculeLink,
     SiriusRun,
@@ -87,41 +83,6 @@ NEGATIVE_FIXTURE_METADATA = (
     REPO_ROOT / "tests" / "fixtures" / "negative_rosaceae_trimmed_metadata.tsv"
 )
 
-#: CSI:FingerID scores spread widely enough that any real candidate's score
-#: gets a finite density from both KDEs. Correct assignments score higher
-#: than incorrect ones (ADR 0004).
-_CORRECT_SCORES = np.linspace(-150.0, 0.0, 20)
-_INCORRECT_SCORES = np.linspace(-500.0, -100.0, 20)
-
-
-def _seed_kde_model(db_path: Path, artifact_path: Path) -> None:
-    """Create `db_path` with a small two-density KDE artifact and its row."""
-    correct = gaussian_kde(_CORRECT_SCORES)
-    incorrect = gaussian_kde(_INCORRECT_SCORES)
-    densities = {
-        mode: ModeDensities(correct=correct, incorrect=incorrect)
-        for mode in ("positive", "negative")
-    }
-    artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    with artifact_path.open("wb") as handle:
-        pickle.dump(densities, handle)
-
-    engine = create_database(str(db_path))
-    try:
-        with Session(engine) as session:
-            session.add(
-                KdeModel(
-                    artifact_path=str(artifact_path),
-                    subsample_seed=0,
-                    incorrect_subsample_size=20_000,
-                    positive_incorrect_rows_used=20,
-                    negative_incorrect_rows_used=20,
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
 
 def annotate_and_check(
     tmp_path: Path,
@@ -138,7 +99,7 @@ def annotate_and_check(
     """
     db_path = tmp_path / "db" / "database.duckdb"
     export_path = tmp_path / "feature_probabilities.csv"
-    _seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = CliRunner().invoke(
         main,

@@ -17,7 +17,7 @@ The globally deduplicated, skeleton-level chemical identity a structure candidat
 _Avoid_: structure candidate (that's the per-feature, scored occurrence; a Molecule is the shared, unscored identity)
 
 **Annotation**:
-One feature–structure-candidate pair: a structure candidate's CSI:FingerID score, together with its Feature's Ionization mode. Calibration consumes only the score and Ionization mode; ion mass is not a calibration dimension (ADR 0006).
+One feature–structure-candidate pair: a structure candidate's CSI:FingerID score, together with its Feature's Ionization mode. **Calibration** reads it together with the other Annotations of its Feature (ADR 0008).
 
 **Extract**:
 The physical sample (a species plus, e.g., organ) that one or more SIRIUS runs are acquired from. Purely biological/sample provenance — acquisition-specific detail (ionization mode, instrument type) lives on the SIRIUS run, not here.
@@ -35,7 +35,7 @@ The maximum number of best-ranked (by CSI:FingerID score) structure candidates p
 _Avoid_: candidate cap, candidate limit, max candidates
 
 **Ground truth set**:
-The `ALL_ENERGIES` spectra of MSnLib (each a merge of one compound's MS2 scans across all collision energies) at a pinned dataset revision, in both Ionization modes, all acquired on Orbitrap. Excludes spectra whose identity is ambiguous (matched to more than one library compound) and spectra whose adduct SIRIUS cannot detect. Each is given to SIRIUS with the measured MS1 scan around its precursor, from MSnLib's raw mzML files. Used to fit the correct density and the incorrect density.
+The `ALL_ENERGIES` spectra of MSnLib (each a merge of one compound's MS2 scans across all collision energies) at a pinned dataset revision, in both Ionization modes, all acquired on Orbitrap. Excludes spectra whose identity is ambiguous (matched to more than one library compound) and spectra whose adduct SIRIUS cannot detect. Each is given to SIRIUS with the measured MS1 scan around its precursor, from MSnLib's raw mzML files. Used to fit the calibration model.
 _Avoid_: MassSpecGym (the former ground truth set)
 
 **Training molecule**:
@@ -63,7 +63,7 @@ A molecular formula, together with an **Adduct**, that SIRIUS proposes for a **F
 _Avoid_: formula (unqualified), formula result
 
 **Confidence score**:
-SIRIUS's own estimate, one per **Feature**, that its top-ranked **Structure candidate** is correct (exact) or is correct or very similar to the correct structure (approximate). Distinct from the **Likelihood ratio**, which **Calibration** gives every candidate.
+SIRIUS's own estimate, one per **Feature**, that its top-ranked **Structure candidate** is correct (exact) or is correct or very similar to the correct structure (approximate). Distinct from the **Evidence ratio**, which **Calibration** gives every candidate and which reads this score among its inputs.
 _Avoid_: confidence (unqualified), probability
 
 **Expansive search**:
@@ -91,18 +91,18 @@ The explanation that a Feature's true identity is none of its structure candidat
 _Avoid_: none-of-the-above, decoy
 
 **Calibration**:
-The step that fits the correct density and the incorrect density on the ground truth set and evaluates both at every feature–candidate pair. Split by Ionization mode and by nothing else. Names the step, not a value.
+The step that fits the reduced logit on the unseen Features of the ground truth set and gives every feature–candidate pair of a field run its **Evidence ratio** (ADR 0008). Split by Ionization mode and by nothing else. Names the step, not a value.
 
 **Correct density**:
-The density of correct assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Ion mass is not a dimension: every candidate of a Feature shares its ion mass. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
+The density of correct assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Fitted only by `evaluate-calibration`, as part of the **Likelihood ratio** it compares against. Ion mass is not a dimension: every candidate of a Feature shares its ion mass. Not a probability: its absolute scale is arbitrary, and only its ratio to the incorrect density carries meaning.
 _Avoid_: calibration score (former name), probability, confidence
 
 **Incorrect density**:
-The density of incorrect assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair.
+The density of incorrect assignments over CSI:FingerID score in the pair's Ionization mode, evaluated at a feature–candidate pair. Fitted only by `evaluate-calibration`, like the **Correct density**.
 _Avoid_: null density, background density, decoy density
 
 **Likelihood ratio**:
-A feature–candidate pair's correct density divided by its incorrect density. Within one Feature, each candidate's posterior weight is proportional to its prior times its likelihood ratio; on its own it is not a probability.
+A feature–candidate pair's correct density divided by its incorrect density. Within one Feature, each candidate's posterior weight is proportional to its prior times its likelihood ratio; on its own it is not a probability. The former calibration value: now only the comparison in `evaluate-calibration` (ADR 0008).
 _Avoid_: calibration score, relative score
 
 **Evidence ratio**:
@@ -110,4 +110,4 @@ How strongly the evidence favours one **Structure candidate** over the **Unknown
 _Avoid_: likelihood ratio, candidate odds, calibration score
 
 **Feature-probability table**:
-`annotate`'s final exported table (one row per feature–structure-candidate pair with its correct density and incorrect density) — the deliverable the whole pipeline produces for a batch of new mzML files.
+`annotate`'s final exported table (one row per feature–structure-candidate pair with its log **Evidence ratio**) — the deliverable the whole pipeline produces for a batch of new mzML files.

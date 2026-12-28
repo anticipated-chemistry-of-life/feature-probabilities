@@ -25,5 +25,5 @@ A new `formula_candidates` table holds every formula candidate of each analysed 
 - `dbflags` is not stored: the API does not return it, and the links name the databases.
 - Spectral library matches, de novo structures and ZODIAC scores have no table or column, because the pipeline does not run those tools. Enabling one is a separate decision.
 - Reading the ClassyFire classes is the slowest addition: about 24 s per 300 Features in a pilot.
-- Existing databases are not migrated, since their SIRIUS projects were deleted. Every command refuses a database with the old layout, and it has to be regenerated, ground truth included.
+- Existing databases are not migrated, since their SIRIUS projects were deleted. Every command refuses a database with the old layout, and it has to be regenerated, ground truth included. The calibration tables are exempt, since they hold only derived values: a database may lack them.
 - The columns of the `annotate` and `export-scores` CSVs do not change.

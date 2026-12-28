@@ -29,7 +29,8 @@ score come back, best first.
 `get_formula_candidates` mirrors SIRIUS's invariant that every structure
 candidate belongs to a formula candidate: each requested feature's canned
 structure candidates (all of them, not only the Top-k) imply their formula
-candidates, ranked in order of appearance. `canned_formula_candidates`
+candidates, ranked in order of appearance, each with a normalized SIRIUS score
+of 1. `canned_formula_candidates`
 (falling back to `default_formula_candidates`), each a mapping from
 `(aligned_feature_id, formula_id)`, adds formula candidates without a
 structure candidate and replaces implied ones. Both come back reduced by
@@ -295,6 +296,7 @@ class FakeSirius:
                     molecular_formula=row.candidate.molecular_formula,
                     adduct=row.candidate.adduct,
                     rank=rank,
+                    sirius_score_normalized=1.0,
                 )
         ion_masses = {
             feature.aligned_feature_id: feature.ion_mass for feature in features

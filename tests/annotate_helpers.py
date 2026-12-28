@@ -1,26 +1,34 @@
 """What the `annotate` and `export-scores` command-line tests share.
 
-`FakeSirius` stands in for SIRIUS. `kde_models` rows point at real, small
-`scipy.stats.gaussian_kde` pickles.
+`FakeSirius` stands in for SIRIUS. Calibration models are hand-built logits
+with identity scaling, so a test knows the values they give.
 """
 
 from __future__ import annotations
 
-import pickle
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
 from click.testing import CliRunner, Result
-from PySirius import AlignedFeature, DataQuality, StructureCandidateFormula
-from scipy.stats import gaussian_kde
+from PySirius import (
+    AlignedFeature,
+    ConfidenceMode,
+    DataQuality,
+    FeatureAnnotations,
+    StructureCandidateFormula,
+)
+from PySirius import FormulaCandidate as SiriusFormulaCandidate
 from sqlalchemy.orm import Session
 
 from feature_probabilities.cli_annotate import main
-from feature_probabilities.kde import ModeDensities
-from feature_probabilities.schema import KdeModel, create_database
+from feature_probabilities.logit import FittedLogit, Scaling
+from feature_probabilities.schema import (
+    CalibrationModel,
+    create_database,
+)
 from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
@@ -51,36 +59,6 @@ EX-002,EX-002.mzML,Panthera tigris,9694,Felidae,root,positive,LC-MS QExactive Pl
 """
 
 
-#: (ion_mass, csi_score) points bracketing `fake_sirius_for`'s default
-#: candidate (151.0, -100.0), so every Ionization mode's KDE can score it.
-KDE_POINTS = [(150.0, -100.0), (151.0, -99.0), (149.5, -101.0), (152.0, -98.5)]
-
-
-#: A distinctly different point cloud, so a KDE fit on it disagrees with
-#: `KDE_POINTS`'s -- lets tests tell "which model actually got applied"
-#: apart by the resulting `calibration_densities.log_correct_density` alone.
-OTHER_KDE_POINTS = [(151.0, -100.0), (151.2, -99.8), (150.8, -100.2), (151.1, -99.9)]
-
-
-#: Far below `KDE_POINTS` in CSI:FingerID score: incorrect assignments score
-#: lower than correct ones (ADR 0004). A second cloud gives the two Ionization
-#: modes distinct incorrect densities.
-INCORRECT_KDE_POINTS = [
-    (150.0, -300.0),
-    (151.0, -310.0),
-    (149.5, -290.0),
-    (152.0, -305.0),
-]
-
-
-OTHER_INCORRECT_KDE_POINTS = [
-    (150.0, -250.0),
-    (151.0, -260.0),
-    (149.5, -240.0),
-    (152.0, -255.0),
-]
-
-
 def write_config(tmp_path: Path, db_path: Path) -> Path:
     config_path = tmp_path / "config.toml"
     config_path.write_text(CONFIG_TOML.format(db_path=db_path))
@@ -106,7 +84,10 @@ def aligned_feature(
     quality: DataQuality = DataQuality.GOOD,
     *,
     adduct: str = "[M+H]+",
+    confidence_score: float | None = 0.8,
+    expansive_search_state: ConfidenceMode | None = ConfidenceMode.OFF,
 ) -> AlignedFeature:
+    """A Feature with both Confidence scores at `confidence_score`, None for none."""
     return AlignedFeature(
         aligned_feature_id=feature_id,
         external_feature_id=feature_id,
@@ -114,6 +95,12 @@ def aligned_feature(
         charge=1,
         detected_adducts=[adduct],
         quality=quality,
+        top_annotations=FeatureAnnotations(
+            confidence_exact_match=confidence_score,
+            confidence_approx_match=confidence_score,
+            expansive_search_state=expansive_search_state,
+            expanded_databases=[],
+        ),
     )
 
 
@@ -148,6 +135,50 @@ def fake_sirius_for(
     )
 
 
+def field_fake(
+    features: dict[str, tuple[float | None, list[tuple[float, float | None]]]],
+    *,
+    expansive_search_state: ConfidenceMode | None = ConfidenceMode.OFF,
+) -> FakeSirius:
+    """A `FakeSirius` over `features`: each id's Confidence score and candidates.
+
+    A candidate is its (CSI:FingerID score, normalized SIRIUS score), best
+    first, so the position gives its rank and its InChIKey.
+    """
+    fake = FakeSirius(default_features=[], default_results=[])
+    for feature_id, (confidence_score, candidates) in features.items():
+        feature = aligned_feature(
+            feature_id,
+            confidence_score=confidence_score,
+            expansive_search_state=expansive_search_state,
+        )
+        fake.default_features.append(feature)
+        for position, (csi_score, formula_score) in enumerate(candidates, start=1):
+            formula_id = f"formula-{position}"
+            fake.default_results.append(
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=structure_candidate(chr(64 + position) * 14).model_copy(
+                        update={
+                            "csi_score": csi_score,
+                            "rank": position,
+                            "formula_id": formula_id,
+                        }
+                    ),
+                )
+            )
+            fake.default_formula_candidates[feature_id, formula_id] = (
+                SiriusFormulaCandidate(
+                    formula_id=formula_id,
+                    molecular_formula="C2H6O",
+                    adduct="[M+H]+",
+                    rank=position,
+                    sirius_score_normalized=formula_score,
+                )
+            )
+    return fake
+
+
 def patch_seams(monkeypatch: pytest.MonkeyPatch, *, fake: FakeSirius) -> None:
     monkeypatch.setattr(
         "feature_probabilities.cli_annotate.Sirius", lambda **kwargs: fake
@@ -165,65 +196,63 @@ def open_db(db_path: Path) -> Iterator[Session]:
         engine.dispose()
 
 
-def fitted_density(points: list[tuple[float, float]]) -> gaussian_kde:
-    """A 1D density over the points' CSI:FingerID scores."""
-    return gaussian_kde(np.array([score for _mass, score in points]))
+def _flat_logit(unknown_score: float) -> dict[str, object]:
+    """A stored logit scoring every candidate 0 and the Unknown molecule `unknown_score`."""
+    fitted = FittedLogit(
+        of_candidate=Scaling([0.0] * 2, [1.0] * 2),
+        confidence_score=Scaling([0.0] * 3, [1.0] * 3),
+        best_score=Scaling([0.0], [1.0]),
+        composition=Scaling([], []),
+        candidate_weights=[0.0] * 6,
+        unknown_weights=[unknown_score, 0.0, 0.0, 0.0, 0.0],
+    )
+    return asdict(fitted)
 
 
-def two_density(
-    positive: gaussian_kde, negative: gaussian_kde
-) -> dict[str, ModeDensities]:
-    """A two-density artifact whose correct densities are `positive`/`negative`."""
-    incorrect = fitted_density(INCORRECT_KDE_POINTS)
-    return {
-        "positive": ModeDensities(correct=positive, incorrect=incorrect),
-        "negative": ModeDensities(correct=negative, incorrect=incorrect),
-    }
+def insert_calibration_model(
+    engine: Engine,
+    *,
+    unknown_score: float = 0.0,
+    negative_unknown_score: float | None = None,
+) -> int:
+    """Insert a model giving a Feature's n_f candidates ln n_f - `unknown_score`.
 
-
-def insert_kde_model(engine: Engine, artifact_path: Path, kdes: object) -> int:
-    """Pickle `kdes` to `artifact_path` and insert its `kde_models` row.
-
-    Returns the new row's `kde_model_id`.
+    `negative_unknown_score` differs the negative mode's. Returns the new
+    model's id.
     """
-    artifact_path.parent.mkdir(parents=True, exist_ok=True)
-    with artifact_path.open("wb") as handle:
-        pickle.dump(kdes, handle)
-
+    negative = (
+        unknown_score if negative_unknown_score is None else negative_unknown_score
+    )
     with Session(engine) as session:
-        kde_model = KdeModel(
-            artifact_path=str(artifact_path),
-            subsample_seed=0,
-            incorrect_subsample_size=20_000,
-            positive_incorrect_rows_used=4,
-            negative_incorrect_rows_used=4,
+        model = CalibrationModel(
+            fitted_logits={
+                "positive": _flat_logit(unknown_score),
+                "negative": _flat_logit(negative),
+            },
+            training_structure_checksums={},
+            features_used={},
         )
-        session.add(kde_model)
+        session.add(model)
         session.commit()
-        return kde_model.kde_model_id
+        return model.calibration_model_id
 
 
-def seed_kde_artifact(db_path: Path, artifact_path: Path, kdes: object) -> int:
-    """`insert_kde_model` into `db_path`, which is created if it doesn't exist yet.
-
-    Mirrors `main`'s own idempotent `create_database` call.
-    """
+def seed_calibration_model(
+    db_path: Path,
+    *,
+    unknown_score: float = 0.0,
+    negative_unknown_score: float | None = None,
+) -> int:
+    """`insert_calibration_model` into `db_path`, created if it doesn't exist yet."""
     engine = create_database(str(db_path))
     try:
-        return insert_kde_model(engine, artifact_path, kdes)
+        return insert_calibration_model(
+            engine,
+            unknown_score=unknown_score,
+            negative_unknown_score=negative_unknown_score,
+        )
     finally:
         engine.dispose()
-
-
-def seed_kde_model(
-    db_path: Path,
-    artifact_path: Path,
-    *,
-    points: list[tuple[float, float]] | None = None,
-) -> int:
-    """`seed_kde_artifact` with both modes' correct densities fitted on `points`."""
-    fitted = fitted_density(points if points is not None else KDE_POINTS)
-    return seed_kde_artifact(db_path, artifact_path, two_density(fitted, fitted))
 
 
 def invoke(
