@@ -3,12 +3,12 @@
 Takes the metadata table and mzML directory `annotate --files-from-metadata`
 takes, and writes to ``--output`` every structure candidate of the one SIRIUS
 run `annotate` would reuse for each named file, whatever else the database
-holds. It never starts SIRIUS, computes no densities, and opens the database
-read-only; the calibration model is only looked up, never loaded.
+holds. It never starts SIRIUS, calibrates nothing, and opens the database
+read-only; of the calibration model it reads only the stored values.
 
 The CSV has the columns of ``queries/feature_molecule_scores.sql`` and is
-written by DuckDB itself, so the rows never become Python objects: densities
-at full precision, and an empty cell where the model never scored the
+written by DuckDB itself, so the rows never become Python objects: log evidence
+ratios at full precision, and an empty cell where the model never scored the
 annotation. Stdout is one JSON object naming the calibration model used (see
 `ExportReport`).
 """
@@ -26,7 +26,10 @@ import click
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from feature_probabilities.calibrate import NoKdeModelError, resolve_kde_model
+from feature_probabilities.calibrate import (
+    NoCalibrationModelError,
+    resolve_calibration_model,
+)
 from feature_probabilities.config import DEFAULT_CONFIG_PATH, ConfigError, load_config
 from feature_probabilities.field_run import (
     MISSING,
@@ -65,28 +68,29 @@ SELECT
     e.extra_metadata ->> 'extraction_method' AS extraction_method,
     f.feature_id,
     m.inchikey AS inchikey_2d,
-    cd.log_correct_density,
-    cd.log_incorrect_density
+    cr.log_evidence_ratio
 FROM sirius_runs AS r
 JOIN extracts AS e ON e.extract_id = r.extract_id
 JOIN species AS s ON s.species_id = e.species_id
 JOIN features AS f ON f.run_id = r.run_id
 JOIN annotations AS a ON a.feature_id = f.feature_id
 JOIN molecules AS m ON m.molecule_id = a.molecule_id
-LEFT JOIN calibration_densities AS cd
-    ON cd.annotation_id = a.annotation_id AND cd.kde_model_id = {kde_model_id}
+LEFT JOIN calibration_results AS cr
+    ON cr.annotation_id = a.annotation_id
+    AND cr.calibration_model_id = {calibration_model_id}
 WHERE r.run_id IN ({run_ids})
 ORDER BY species, e.extract_id, r.run_id, f.feature_id, a.rank, m.inchikey
 """
 
-#: The number of those annotations the model `{kde_model_id}` never scored.
+#: The number of those annotations the model `{calibration_model_id}` never scored.
 _UNSCORED_QUERY = """
 SELECT count(*)
 FROM features AS f
 JOIN annotations AS a ON a.feature_id = f.feature_id
-LEFT JOIN calibration_densities AS cd
-    ON cd.annotation_id = a.annotation_id AND cd.kde_model_id = {kde_model_id}
-WHERE f.run_id IN ({run_ids}) AND cd.annotation_id IS NULL
+LEFT JOIN calibration_results AS cr
+    ON cr.annotation_id = a.annotation_id
+    AND cr.calibration_model_id = {calibration_model_id}
+WHERE f.run_id IN ({run_ids}) AND cr.annotation_id IS NULL
 """
 
 
@@ -112,10 +116,9 @@ class FileWithoutRun:
 class ExportReport:
     """What one export did; printed to stdout as JSON under these keys."""
 
-    kde_model_id: int
-    kde_model_artifact_path: str
+    calibration_model_id: int
     rows: int
-    rows_without_densities: int
+    rows_without_evidence_ratio: int
     files_without_run: tuple[FileWithoutRun, ...]
 
 
@@ -259,7 +262,7 @@ def export_scores(
     mzml_dir: Path,
     metadata_csv: Path,
     output: Path,
-    kde_model_path: Path | None = None,
+    calibration_model_id: int | None = None,
     allow_missing: bool = False,
 ) -> ExportReport:
     """Write the scores of the files `metadata_csv` names to the CSV `output`.
@@ -274,8 +277,8 @@ def export_scores(
             run than the file's row gives.
         MzmlDirectoryError: `mzml_dir` doesn't exist or isn't a directory.
         MetadataError: the table is malformed, or a named file's row is.
-        NoKdeModelError: `kde_model_path` (or, omitted, the database) gives
-            no `kde_models` row.
+        NoCalibrationModelError: the database holds no calibration model, or
+            none with `calibration_model_id`.
     """
     metadata_df = load_metadata_csv(metadata_csv)
     mzml_paths, missing = listed_mzml_files(mzml_dir, metadata_df)
@@ -284,9 +287,11 @@ def export_scores(
     engine = open_database_read_only(config.db_path)
     try:
         with Session(engine) as session:
-            kde_model = resolve_kde_model(
-                session, kde_model_path, fit_kde_command="fit-kde"
-            )
+            model_id = resolve_calibration_model(
+                session,
+                calibration_model_id,
+                fit_calibration_command="fit-calibration",
+            ).calibration_model_id
             reused: list[_ReusedRun] = []
             without_run: list[FileWithoutRun] = []
             for file in reusable_field_runs(session, config, mzml_paths, metadata_df):
@@ -308,14 +313,13 @@ def export_scores(
             rows, unscored = _write_scores(
                 session,
                 sorted({file.run_id for file in reused}),
-                kde_model.kde_model_id,
+                model_id,
                 output,
             )
             return ExportReport(
-                kde_model_id=kde_model.kde_model_id,
-                kde_model_artifact_path=kde_model.artifact_path,
+                calibration_model_id=model_id,
                 rows=rows,
-                rows_without_densities=unscored,
+                rows_without_evidence_ratio=unscored,
                 files_without_run=tuple(without_run),
             )
     finally:
@@ -334,13 +338,13 @@ def _files_without_run_message(files: Sequence[FileWithoutRun]) -> str:
 
 
 def _write_scores(
-    session: Session, run_ids: Sequence[int], kde_model_id: int, output: Path
+    session: Session, run_ids: Sequence[int], calibration_model_id: int, output: Path
 ) -> tuple[int, int]:
     """Write `run_ids`' rows to `output`; the row count and how many are unscored."""
     selection = {
         # `NULL` keeps the `IN` list valid, and empty, without any run.
         "run_ids": ", ".join(str(run_id) for run_id in run_ids) or "NULL",
-        "kde_model_id": kde_model_id,
+        "calibration_model_id": calibration_model_id,
     }
     output.parent.mkdir(parents=True, exist_ok=True)
     connection = session.connection()
@@ -394,13 +398,13 @@ def _write_scores(
     help="CSV file the scores are written to (overwritten).",
 )
 @click.option(
-    "--kde-model",
-    "kde_model_path",
-    type=click.Path(path_type=Path),
+    "--calibration-model",
+    "calibration_model_id",
+    type=int,
     default=None,
     help=(
-        "Path of the fitted kde_models pickle whose densities to export "
-        "(default: the most recently fitted row)."
+        "Id of the calibration model whose values to export "
+        "(default: the most recently fitted)."
     ),
 )
 @click.option(
@@ -418,7 +422,7 @@ def main(
     mzml_dir: Path,
     metadata_csv: Path,
     output: Path,
-    kde_model_path: Path | None,
+    calibration_model_id: int | None,
     allow_missing: bool,
 ) -> None:
     """Export the scores of the files a metadata table names, without SIRIUS."""
@@ -432,7 +436,7 @@ def main(
             mzml_dir=mzml_dir,
             metadata_csv=metadata_csv,
             output=output,
-            kde_model_path=kde_model_path,
+            calibration_model_id=calibration_model_id,
             allow_missing=allow_missing,
         )
     except (
@@ -440,7 +444,7 @@ def main(
         ExportError,
         MetadataError,
         MzmlDirectoryError,
-        NoKdeModelError,
+        NoCalibrationModelError,
         OutdatedDatabaseError,
     ) as exc:
         raise click.ClickException(str(exc)) from exc

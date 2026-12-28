@@ -226,9 +226,8 @@ Confidence score or a normalized SIRIUS score fails its file, with an error that
 names the Feature; its SIRIUS run is kept and the batch goes on. A `-Infinity`
 Confidence score is valid and gives finite values.
 
-`export-scores` and `queries/feature_molecule_scores.sql` still carry the two
-log densities of `fit-kde`, which `annotate` no longer computes: runs annotated
-now have empty cells there.
+`export-scores` and `queries/feature_molecule_scores.sql` give the stored
+values under the same column name, `log_evidence_ratio`.
 
 The exports pick runs differently. `annotate --export` covers the runs the
 batch used, cached or not. `export-scores` covers the runs of the files a
@@ -236,7 +235,7 @@ metadata table names (see [Exporting the scores](#exporting-the-scores)). `queri
 mzML in the database, one SIRIUS run each: the most recently created field run
 of each input file checksum, so a reprocessed mzML is never counted twice.
 
-### The densities `export-scores` still selects
+### The densities of `fit-kde`
 
 `fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
 the correct density on correct assignments and the incorrect density on
@@ -248,7 +247,7 @@ Feature-level "is the truth listed" odds and inflate the log likelihood ratio
 at high mass (see ADR 0006 for the evidence). Rows come from the Features kept
 by the (true InChIKey, SIRIUS-detected adduct) dedup, including Features whose
 truth ranked below Top-k. Instrument type does not split calibration, and there
-is no fallback KDE (ADR 0002). The incorrect density is fitted on a seeded
+is no fallback KDE (ADR 0002). No command reads these densities any more. The incorrect density is fitted on a seeded
 uniform subsample of at most 20,000 incorrect rows per mode (ADR 0004); the
 correct density is never subsampled. The seed and size are stored on the
 `kde_models` row, with the rows each mode used. If either mode has no correct
@@ -523,7 +522,7 @@ every feature, sorted by `species`, `extract_id`, `run_id`, `feature_id`, then
 SIRIUS rank:
 
 ```
-species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_correct_density,log_incorrect_density
+species,extract_id,run_id,ionization_mode,instrument_type,extraction_method,feature_id,inchikey_2d,log_evidence_ratio
 ```
 
 `species`, `extract_id` and `extraction_method` are those stored in the
@@ -546,15 +545,16 @@ under `--allow-missing`, and nothing is written. The repairs are:
 `--force` runs SIRIUS on every file of the table it gets, so give it a table
 with only the named rows.
 
-The densities are those of the most recently fitted `kde_models` row, or of the
-one `--kde-model` names by its stored path, at full precision. A structure
-that model never scored keeps its row with both cells empty; `export-scores`
-computes no densities, and neither does `annotate` any more.
+The log evidence ratios are those of the most recently fitted calibration model,
+or of the one `--calibration-model <id>` names, at full precision. A structure
+that model never scored keeps its row with an empty cell; `export-scores`
+calibrates nothing. A database without that calibration model stops the export:
+run `fit-calibration`, then `annotate`.
 
 Stdout is one JSON object:
 
 ```json
-{"kde_model_id": 2, "kde_model_artifact_path": "models/kde_model.pkl", "rows": 120, "rows_without_densities": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
+{"calibration_model_id": 2, "rows": 120, "rows_without_evidence_ratio": 0, "files_without_run": [{"filename": "run_003.mzML", "status": "missing"}]}
 ```
 
 `status` is `needs_sirius` or `missing`, as in `annotate --plan`.
@@ -567,7 +567,7 @@ can be checked end to end in minutes. Every setting lives in `config.toml`'s
 
 ```
 generate-groundtruth --smoke-test   # resets the smoke DB; first N spectra per Ionization mode
-fit-kde --smoke-test                # fits the densities `export-scores` selects
+fit-kde --smoke-test                # fits the densities
 fit-calibration --smoke-test        # fits the reduced logit from the smoke DB
 annotate --smoke-test               # annotates data/smoke_test/ into the smoke DB and exports
 ```

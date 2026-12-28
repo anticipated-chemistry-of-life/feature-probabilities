@@ -32,8 +32,6 @@ from annotate_helpers import (
     open_db,
     patch_seams,
     seed_calibration_model,
-    seed_kde_model,
-    store_densities,
     structure_candidate,
     write_config,
     write_csv,
@@ -1407,7 +1405,7 @@ def _run_field_query(db_path: Path) -> pd.DataFrame:
         connection.close()
 
 
-def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
+def test_the_field_run_query_returns_the_ratio_of_the_latest_calibration_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
@@ -1415,23 +1413,20 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_calibration_model(db_path)
+    seed_calibration_model(db_path, unknown_score=1.0)
     first = invoke(config_path, mzml_dir, csv_path)
     assert first.exit_code == 0, first.output
-    older = seed_kde_model(db_path, tmp_path / "kde-v1.pkl")
-    store_densities(db_path, older, -1.0, -2.0)
 
     # Fitted but never applied: the latest model has scored nothing yet.
-    newer = seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
+    seed_calibration_model(db_path, unknown_score=2.0)
     unscored = _run_field_query(db_path)
     assert len(unscored) == 1
-    assert unscored["log_correct_density"].isna().all()
-    assert unscored["log_incorrect_density"].isna().all()
+    assert unscored["log_evidence_ratio"].isna().all()
 
-    store_densities(db_path, newer, -3.5, -7.25)
+    second = invoke(config_path, mzml_dir, csv_path)
 
-    [row] = _run_field_query(db_path).to_dict("records")
-    assert (row["log_correct_density"], row["log_incorrect_density"]) == (-3.5, -7.25)
+    assert second.exit_code == 0, second.output
+    assert list(_run_field_query(db_path)["log_evidence_ratio"]) == [-2.0]
 
 
 def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
@@ -1486,8 +1481,7 @@ def test_the_field_run_query_names_the_run_its_acquisition_and_extraction_method
         "extraction_method",
         "feature_id",
         "inchikey_2d",
-        "log_correct_density",
-        "log_incorrect_density",
+        "log_evidence_ratio",
     ]
     [row] = scores.to_dict("records")
     assert (

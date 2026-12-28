@@ -1,12 +1,10 @@
 -- Every molecule assigned to every feature of the latest field SIRIUS run
--- of every mzML, per species and extract, with its log correct density and
--- log incorrect density.
+-- of every mzML, per species and extract, with its log evidence ratio.
 --
 -- One row per annotation (feature-molecule pair). `inchikey_2d` is the
 -- first-block (skeleton-level) InChIKey stored in `molecules`.
--- `log_correct_density` and `log_incorrect_density` come from the most
--- recently fitted KDE model; both are NULL for an annotation that model
--- never calibrated. Features without any assigned molecule produce no row.
+-- `log_evidence_ratio` comes from the most recently fitted calibration model;
+-- it is NULL for an annotation that model never calibrated. Features without any assigned molecule produce no row.
 -- Ground truth (MSnLib) runs have no extract and are excluded.
 --
 -- One SIRIUS run per mzML: only the most recent field run of each input
@@ -28,11 +26,9 @@
 --   duckdb -readonly -csv db/database.duckdb \
 --     < queries/feature_molecule_scores.sql > feature_molecule_scores.csv
 
-WITH latest_kde_model AS (
-    SELECT kde_model_id
-    FROM kde_models
-    ORDER BY fitted_at DESC, kde_model_id DESC
-    LIMIT 1
+WITH latest_calibration_model AS (
+    SELECT max(calibration_model_id) AS calibration_model_id
+    FROM calibration_models
 ),
 latest_field_runs AS (
     SELECT run_id, extract_id, ionization_mode, instrument_type
@@ -52,15 +48,16 @@ SELECT
     e.extra_metadata ->> 'extraction_method' AS extraction_method,
     f.feature_id,
     m.inchikey AS inchikey_2d,
-    cd.log_correct_density,
-    cd.log_incorrect_density
+    cr.log_evidence_ratio
 FROM species AS s
 JOIN extracts AS e ON e.species_id = s.species_id
 JOIN latest_field_runs AS r ON r.extract_id = e.extract_id
 JOIN features AS f ON f.run_id = r.run_id
 JOIN annotations AS a ON a.feature_id = f.feature_id
 JOIN molecules AS m ON m.molecule_id = a.molecule_id
-LEFT JOIN calibration_densities AS cd
-    ON cd.annotation_id = a.annotation_id
-    AND cd.kde_model_id = (SELECT kde_model_id FROM latest_kde_model)
+LEFT JOIN calibration_results AS cr
+    ON cr.annotation_id = a.annotation_id
+    AND cr.calibration_model_id = (
+        SELECT calibration_model_id FROM latest_calibration_model
+    )
 ORDER BY species, e.extract_id, r.run_id, f.feature_id, a.rank;
