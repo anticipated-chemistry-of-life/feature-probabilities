@@ -1,5 +1,7 @@
 # The likelihood ratio is fitted on CSI:FingerID score alone
 
+_Superseded by [ADR 0008](0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md) for what calibration fits and exports. It still describes the likelihood ratio `evaluate-calibration` compares against._
+
 The correct density g1 and the incorrect density g0 used to be 2D `gaussian_kde`s over (ion mass, CSI:FingerID score). The mass axis wrecked the likelihood ratio at high mass. In positive-mode field rows, ln(g1/g0) reached 252.7, and 173 rows exceeded 10, all at 1139–1751 Da. g1 has more spread in mass than g0, and g0's 20k subsample held only about 10 incorrect rows at 1200 Da or more. For the worst row, 209 of its 252 nats came from the mass marginal ln g1(m) − ln g0(m). That term carries no candidate-level signal, because every candidate of a Feature shares its ion mass. It is Feature-level "is the truth listed" odds, which shrink at high mass because Features there have fewer candidates. The MRF already accounts for that through the unknown molecule's weight ρ·n_f (MRF ADR-0018/0020), so keeping it would count it twice. Each Ionization mode's g1 and g0 are now 1D `gaussian_kde`s over score alone. Everything else stays as in ADR 0004: Scott's rule, g1 on every correct row, g0 on a seeded uniform subsample of at most 20,000 incorrect rows, and the same two export columns. Over 10.0 M positive field rows, the score-only ratio has a maximum ln LR of 4.85.
 
 ## Considered Options

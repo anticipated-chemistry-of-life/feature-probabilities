@@ -105,5 +105,9 @@ _Avoid_: null density, background density, decoy density
 A feature–candidate pair's correct density divided by its incorrect density. Within one Feature, each candidate's posterior weight is proportional to its prior times its likelihood ratio; on its own it is not a probability.
 _Avoid_: calibration score, relative score
 
+**Evidence ratio**:
+How strongly the evidence favours one **Structure candidate** over the **Unknown molecule**: the odds between the two, times the number of the **Feature**'s structure candidates. Unlike the **Likelihood ratio**, it depends on the whole Feature, not on the candidate's score alone. Not a probability.
+_Avoid_: likelihood ratio, candidate odds, calibration score
+
 **Feature-probability table**:
 `annotate`'s final exported table (one row per feature–structure-candidate pair with its correct density and incorrect density) — the deliverable the whole pipeline produces for a batch of new mzML files.

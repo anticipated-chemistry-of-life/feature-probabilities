@@ -1,5 +1,7 @@
 # Calibration exports a likelihood ratio against incorrect assignments
 
+_Superseded by [ADR 0008](0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md) for what calibration fits and exports. It still describes the likelihood ratio `evaluate-calibration` compares against._
+
 Calibration used to export only the correct density g1 (then called the calibration score), and the MRF divided each candidate's g1 by its Feature's best row (MRF ADR-0012). That is exact only if the incorrect density g0 is flat in CSI:FingerID score, and it is not. In the ground truth snapshot, correct assignments have a median score of −215 and incorrect ones −317. If the true molecule sits among a Feature's candidates like any other row, and rows are independent given the truth, each candidate's posterior weight is its prior times g1/g0, while ∏ g0 over the Feature cancels. The unknown molecule's weight is then a constant prior odds, not a multiple of the Feature's best row. So calibration now fits g0 as well, and the Feature-probability table carries both densities, as natural logs, in the columns `log_correct_density` (ln g1) and `log_incorrect_density` (ln g0). The MRF side adopts these column names.
 
 ## Considered Options
