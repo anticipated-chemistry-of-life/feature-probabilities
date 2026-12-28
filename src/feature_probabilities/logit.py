@@ -350,6 +350,15 @@ class FittedLogit:
             of_unknown @ np.asarray(self.unknown_weights),
         )
 
+    def log_evidence_ratios(self, inputs: LogitInputs) -> NDArray[np.float64]:
+        """ln r_j = u_j - z_f + ln n_f of every candidate of `inputs` (ADR 0008).
+
+        r_j is the Evidence ratio: exp(ln r_j) over n_f plus the Feature's
+        summed ones is the logit's posterior of candidate j.
+        """
+        u, z = self.score(inputs)
+        return u - z[inputs.feature] + np.log(inputs.size)[inputs.feature]
+
     def _design(
         self, inputs: LogitInputs
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:

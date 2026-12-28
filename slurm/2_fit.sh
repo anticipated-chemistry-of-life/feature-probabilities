@@ -14,5 +14,5 @@
 set -euo pipefail
 
 uv run generate-groundtruth ;
-uv run fit-kde ;
+uv run fit-calibration ;
 uv run evaluate-calibration --plot logit_vs_lr.svg ;

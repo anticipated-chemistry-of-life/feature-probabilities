@@ -95,7 +95,7 @@ class OutdatedDatabaseError(Exception):
             f"differs in {', '.join(self.differences)}), so this version of "
             "feature_probabilities can't use it. It was left unchanged. "
             "Regenerate it into a new database: run `generate-groundtruth`, "
-            "then `fit-kde`, then `annotate` (ADR 0007)."
+            "then `fit-calibration`, then `annotate` (ADR 0007)."
         )
 
 

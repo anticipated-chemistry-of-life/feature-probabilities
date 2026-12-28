@@ -1,7 +1,7 @@
 """Tests for the `export-scores` CLI: the scores of the files a metadata table names.
 
-Databases are built by running `annotate` with `FakeSirius`, then exported
-through `click.testing.CliRunner`.
+Databases are built by running `annotate` with `FakeSirius`, given densities
+directly, then exported through `click.testing.CliRunner`.
 """
 
 from __future__ import annotations
@@ -14,17 +14,17 @@ from typing import TYPE_CHECKING
 import pytest
 from annotate_helpers import (
     BASE_CSV,
-    KDE_POINTS,
     OTHER_KDE_POINTS,
     TWO_EXTRACT_CSV,
     aligned_feature,
     fake_sirius_for,
-    fitted_density,
     forbid_sirius,
     invoke,
     open_db,
     patch_seams,
+    seed_calibration_model,
     seed_kde_model,
+    store_densities,
     structure_candidate,
     write_config,
     write_csv,
@@ -55,8 +55,12 @@ _COLUMNS = [
 ]
 
 
+#: The log correct and log incorrect density `_Setup` gives every annotation.
+_LOG_DENSITIES = (-3.5, -7.25)
+
+
 class _Setup:
-    """A database `annotate` filled from `table`, with one KDE model."""
+    """A database `annotate` filled from `table`, scored by one KDE model."""
 
     def __init__(
         self,
@@ -72,6 +76,7 @@ class _Setup:
         self.config_path = write_config(tmp_path, self.db_path)
         self.model_path = tmp_path / "kde-v1.pkl"
         self.model_id = seed_kde_model(self.db_path, self.model_path)
+        seed_calibration_model(self.db_path)
         self.mzml_dir = write_mzml_dir(tmp_path, list(names))
         self.table = write_csv(tmp_path, table)
         patch_seams(monkeypatch, fake=fake or fake_sirius_for())
@@ -82,6 +87,7 @@ class _Setup:
     def annotate(self, *extra_args: str) -> None:
         result = invoke(self.config_path, self.mzml_dir, self.table, *extra_args)
         assert result.exit_code == 0, result.output
+        store_densities(self.db_path, self.model_id, *_LOG_DENSITIES)
 
     def export(self, *extra_args: str) -> Result:
         return CliRunner().invoke(
@@ -213,9 +219,10 @@ def test_the_newest_calibration_model_is_the_default_and_another_can_be_named(
     assert named.exit_code == 0, named.output
     assert json.loads(named.stdout)["kde_model_id"] == setup.model_id
     [row] = setup.rows()
-    assert float(row["log_correct_density"]) == pytest.approx(
-        float(fitted_density(KDE_POINTS).logpdf(-100.0)[0])
-    )
+    assert (
+        float(row["log_correct_density"]),
+        float(row["log_incorrect_density"]),
+    ) == _LOG_DENSITIES
 
 
 def test_a_named_file_without_a_reusable_run_stops_the_export_by_name(

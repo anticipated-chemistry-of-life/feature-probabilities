@@ -5,14 +5,16 @@ monkeypatched to `FakeSirius` (no real SIRIUS process) -- the one seam
 issue #9's Testing Decisions call for. mzML content is a tiny fixture byte
 string (SIRIUS's mzML parsing itself is never exercised, only the
 checksum/cache path through it), and the metadata CSV is a small fixture
-shaped like a real batch's. `kde_models` rows point at real, small
-`scipy.stats.gaussian_kde` pickles (no KDE mocking), per the project's
-testing decisions.
+shaped like a real batch's. Calibration models are hand-built where the test
+needs known values, and fitted by `fit-calibration` on synthetic ground truth
+where it needs what a real fit does.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -21,43 +23,51 @@ import pandas as pd
 import pytest
 from annotate_helpers import (
     BASE_CSV,
-    INCORRECT_KDE_POINTS,
-    KDE_POINTS,
-    OTHER_INCORRECT_KDE_POINTS,
-    OTHER_KDE_POINTS,
     TWO_EXTRACT_CSV,
     aligned_feature,
     fake_sirius_for,
-    fitted_density,
     forbid_sirius,
-    insert_kde_model,
+    insert_calibration_model,
     invoke,
     open_db,
     patch_seams,
-    seed_kde_artifact,
+    seed_calibration_model,
     seed_kde_model,
+    store_densities,
     structure_candidate,
-    two_density,
     write_config,
     write_csv,
     write_mzml_dir,
 )
 from click.testing import CliRunner, Result
 from db_helpers import add_formula_candidate
+from ground_truth_helpers import SEEN_INCHIKEYS, seeded_db
+from ground_truth_helpers import write_config as write_fit_config
 from PySirius import DataQuality
-from scipy.stats import gaussian_kde
+from PySirius import FormulaCandidate as SiriusFormulaCandidate
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from feature_probabilities import cli_fit_calibration
 from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_annotate import main
-from feature_probabilities.kde import ModeDensities
+from feature_probabilities.ground_truth_features import (
+    ground_truth_features,
+    read_ground_truth_logit_rows,
+)
+from feature_probabilities.logit import (
+    LogitCandidate,
+    LogitFeature,
+    fit_logit,
+    logit_inputs,
+    weigh,
+)
 from feature_probabilities.schema import (
     SLOT_NPC_PATHWAY,
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
     Annotation,
-    CalibrationDensities,
+    CalibrationResult,
     CompoundClass,
     Extract,
     Feature,
@@ -79,11 +89,6 @@ if TYPE_CHECKING:
 ACQUISITION_CSV = """sample_id,filename,taxon_scientific_name,ionization_mode,instrument_model
 EX-001,EX-001.mzML,Panthera leo,{ionization_mode},{instrument_model}
 """
-
-
-def _fitted_2d(points: list[tuple[float, float]]) -> gaussian_kde:
-    """An old-style density over (ion mass, score), which `annotate` refuses."""
-    return gaussian_kde(np.array(points).T)
 
 
 @pytest.mark.parametrize(
@@ -113,7 +118,7 @@ def test_a_field_run_takes_its_acquisition_from_its_metadata_row(
     patch_seams(monkeypatch, fake=fake)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -129,7 +134,7 @@ def test_a_field_run_takes_its_acquisition_from_its_metadata_row(
         )
 
 
-def test_one_batch_scores_each_files_features_with_its_own_modes_kde(
+def test_one_batch_scores_each_files_features_with_its_own_modes_logit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML", "EX-002.mzML"])
@@ -140,69 +145,17 @@ def test_one_batch_scores_each_files_features_with_its_own_modes_kde(
         "EX-002,EX-002.mzML,Panthera tigris,negative,LC-MS QExactive Plus\n",
     )
     patch_seams(monkeypatch, fake=fake_sirius_for())
-
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    correct = {
-        "positive": fitted_density(KDE_POINTS),
-        "negative": fitted_density(OTHER_KDE_POINTS),
-    }
-    incorrect = {
-        "positive": fitted_density(INCORRECT_KDE_POINTS),
-        "negative": fitted_density(OTHER_INCORRECT_KDE_POINTS),
-    }
-    seed_kde_artifact(
-        db_path,
-        tmp_path / "kde.pkl",
-        {
-            mode: ModeDensities(correct=correct[mode], incorrect=incorrect[mode])
-            for mode in correct
-        },
-    )
+    seed_calibration_model(db_path, unknown_score=1.0, negative_unknown_score=-2.0)
+    export_path = tmp_path / "export.csv"
 
-    result = invoke(config_path, mzml_dir, csv_path)
+    result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
 
     assert result.exit_code == 0, result.output
-    # `fake_sirius_for`'s one Feature: ion mass 151.0, CSI:FingerID score -100.
-    point = -100.0
-    expected_correct = {
-        mode: float(density.logpdf(point)[0]) for mode, density in correct.items()
-    }
-    expected_incorrect = {
-        mode: float(density.logpdf(point)[0]) for mode, density in incorrect.items()
-    }
-    assert expected_correct["positive"] != pytest.approx(expected_correct["negative"])
-    assert expected_incorrect["positive"] != pytest.approx(
-        expected_incorrect["negative"]
-    )
-    with open_db(db_path) as session:
-        scored = session.execute(
-            select(
-                Extract.sample_id,
-                SiriusRun.ionization_mode,
-                CalibrationDensities.log_correct_density,
-                CalibrationDensities.log_incorrect_density,
-            )
-            .select_from(Extract)
-            .join(SiriusRun, SiriusRun.extract_id == Extract.extract_id)
-            .join(Feature, Feature.run_id == SiriusRun.run_id)
-            .join(Annotation, Annotation.feature_id == Feature.feature_id)
-            .join(
-                CalibrationDensities,
-                CalibrationDensities.annotation_id == Annotation.annotation_id,
-            )
-            .order_by(Extract.sample_id)
-        ).all()
-    assert [(sample_id, mode) for sample_id, mode, *_ in scored] == [
-        ("EX-001", "positive"),
-        ("EX-002", "negative"),
-    ]
-    assert [log_correct for _, _, log_correct, _ in scored] == pytest.approx(
-        [expected_correct["positive"], expected_correct["negative"]]
-    )
-    assert [log_incorrect for *_, log_incorrect in scored] == pytest.approx(
-        [expected_incorrect["positive"], expected_incorrect["negative"]]
-    )
+    df = pd.read_csv(export_path).sort_values("sample_id")
+    # One candidate per Feature: ln r = ln 1 - the Unknown molecule's score.
+    assert list(df["log_evidence_ratio"]) == pytest.approx([-1.0, 2.0])
 
 
 @pytest.mark.parametrize(
@@ -260,7 +213,7 @@ def test_an_invalid_acquisition_value_fails_naming_the_file_before_sirius(
     patch_seams(monkeypatch, fake=fake)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -301,7 +254,7 @@ def test_a_metadata_table_without_an_acquisition_column_fails_naming_the_file(
     patch_seams(monkeypatch, fake=fake)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -323,7 +276,7 @@ def test_acquisition_columns_are_not_copied_into_the_extracts_extra_metadata(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -333,91 +286,7 @@ def test_acquisition_columns_are_not_copied_into_the_extracts_extra_metadata(
         assert extract.extra_metadata == {"collector": "field team A"}
 
 
-def _artifact_old_single_kde() -> dict[str, object]:
-    fitted = fitted_density(KDE_POINTS)
-    return {"positive": fitted, "negative": fitted}
-
-
-def _artifact_2d_densities() -> dict[str, object]:
-    fitted = _fitted_2d(KDE_POINTS)
-    both = ModeDensities(correct=fitted, incorrect=fitted)
-    return {"positive": both, "negative": both}
-
-
-def _artifact_missing_incorrect_density() -> dict[str, object]:
-    full = two_density(fitted_density(KDE_POINTS), fitted_density(KDE_POINTS))
-    return {"positive": full["positive"], "negative": fitted_density(KDE_POINTS)}
-
-
-def _artifact_missing_a_mode() -> dict[str, object]:
-    return {
-        "positive": two_density(fitted_density(KDE_POINTS), fitted_density(KDE_POINTS))[
-            "positive"
-        ]
-    }
-
-
-@pytest.mark.parametrize(
-    "artifact",
-    [
-        _artifact_old_single_kde,
-        _artifact_missing_incorrect_density,
-        _artifact_missing_a_mode,
-        _artifact_2d_densities,
-        lambda: dict.fromkeys(
-            ("Orbitrap", "QTOF", "__global__"), fitted_density(KDE_POINTS)
-        ),
-    ],
-    ids=[
-        "old-single-kde",
-        "missing-incorrect-density",
-        "missing-negative",
-        "2d-ion-mass-and-score",
-        "instrument-keyed",
-    ],
-)
-def test_an_incompatible_artifact_fails_before_any_sirius_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: Callable[[], object]
-) -> None:
-    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    seed_kde_artifact(db_path, tmp_path / "kde.pkl", artifact())
-
-    result = invoke(config_path, mzml_dir, csv_path)
-
-    assert result.exit_code != 0
-    assert "fit-kde" in result.output
-    assert fake.create_project_calls == []
-    assert fake.import_spectra_calls == []
-    assert fake.run_calls == []
-
-
-def test_a_2d_artifact_named_by_kde_model_is_refused_with_a_rerun_fit_kde_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    old_path = tmp_path / "old.pkl"
-    seed_kde_artifact(db_path, old_path, _artifact_2d_densities())
-    seed_kde_model(db_path, tmp_path / "new.pkl")
-
-    result = invoke(config_path, mzml_dir, csv_path, "--kde-model", str(old_path))
-
-    assert result.exit_code != 0
-    assert "rerun fit-kde" in result.output
-    assert fake.run_calls == []
-
-
-def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
+def _seed_ground_truth_graph(engine: Engine, calibration_model_id: int) -> None:
     """One ground truth Feature with every adduct column set, plus its dependent rows."""
     with Session(engine) as session:
         run = SiriusRun(
@@ -470,11 +339,10 @@ def _seed_ground_truth_graph(engine: Engine, kde_model_id: int) -> None:
         )
         session.flush()
         session.add(
-            CalibrationDensities(
+            CalibrationResult(
                 annotation_id=annotation.annotation_id,
-                kde_model_id=kde_model_id,
-                log_correct_density=-3.5,
-                log_incorrect_density=-7.25,
+                calibration_model_id=calibration_model_id,
+                log_evidence_ratio=-3.5,
             )
         )
         session.commit()
@@ -495,11 +363,8 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
     older = database_with_adducts(
         db_path, [adduct for adduct in ADDUCTS if adduct != new_adduct]
     )
-    fitted = fitted_density(KDE_POINTS)
-    kde_model_id = insert_kde_model(
-        older, tmp_path / "kde.pkl", two_density(fitted, fitted)
-    )
-    _seed_ground_truth_graph(older, kde_model_id)
+    model_id = insert_calibration_model(older)
+    _seed_ground_truth_graph(older, model_id)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -525,14 +390,11 @@ def test_a_database_with_a_narrower_adduct_enum_is_widened_keeping_its_rows(
             )
         ).all()
         assert compound_class.name == "Alkaloids"
-        densities = session.get(
-            CalibrationDensities, (annotation.annotation_id, kde_model_id)
+        stored_result = session.get(
+            CalibrationResult, (annotation.annotation_id, model_id)
         )
-        assert densities is not None
-        assert (densities.log_correct_density, densities.log_incorrect_density) == (
-            -3.5,
-            -7.25,
-        )
+        assert stored_result is not None
+        assert stored_result.log_evidence_ratio == -3.5
 
         new_feature = session.scalars(
             select(Feature).where(Feature.true_inchikey.is_(None))
@@ -560,8 +422,7 @@ def test_a_database_holding_an_unknown_adduct_is_refused_before_any_sirius_work(
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
     newer = database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+"])
-    fitted = fitted_density(KDE_POINTS)
-    insert_kde_model(newer, tmp_path / "kde.pkl", two_density(fitted, fitted))
+    insert_calibration_model(newer)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -582,7 +443,7 @@ def test_full_run_populates_expected_rows_through_the_fake_wrapper(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    kde_model_id = seed_kde_model(db_path, tmp_path / "kde.pkl")
+    model_id = seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -608,10 +469,8 @@ def test_full_run_populates_expected_rows_through_the_fake_wrapper(
         assert feature.true_adduct is None
         annotation = session.scalars(select(Annotation)).one()
 
-        densities = session.get(
-            CalibrationDensities, (annotation.annotation_id, kde_model_id)
-        )
-        assert densities is not None
+        stored = session.get(CalibrationResult, (annotation.annotation_id, model_id))
+        assert stored is not None
 
 
 def test_a_detected_dimer_adduct_in_sirius_spelling_is_stored_as_its_enum_value(
@@ -623,7 +482,7 @@ def test_a_detected_dimer_adduct_in_sirius_spelling_is_stored_as_its_enum_value(
     patch_seams(monkeypatch, fake=fake)
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -643,7 +502,7 @@ def test_second_run_with_unchanged_inputs_makes_zero_wrapper_calls(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     first = invoke(config_path, mzml_dir, csv_path)
     assert first.exit_code == 0, first.output
@@ -662,10 +521,8 @@ def test_second_run_with_unchanged_inputs_makes_zero_wrapper_calls(
         assert runs[0].import_params_checksum is not None
         assert len(session.scalars(select(Feature)).all()) == 1
         assert len(session.scalars(select(Extract)).all()) == 1
-        # Re-scoring an unchanged, cache-hit batch against the same
-        # kde_model_id updates the existing row in place rather than
-        # raising a primary-key conflict.
-        assert len(session.scalars(select(CalibrationDensities)).all()) == 1
+        # Calibrating a cache-hit batch again with the same model keeps one row.
+        assert len(session.scalars(select(CalibrationResult)).all()) == 1
 
 
 def test_only_good_and_decent_features_are_analysed_and_persisted(
@@ -704,7 +561,7 @@ def test_only_good_and_decent_features_are_analysed_and_persisted(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -728,7 +585,7 @@ def test_mzml_file_with_no_matching_metadata_row_fails_fast_with_nonzero_exit(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -776,7 +633,7 @@ def test_missing_mzml_dir_fails_fast_with_nonzero_exit(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, tmp_path / "does-not-exist-dir", csv_path)
 
@@ -793,7 +650,7 @@ def test_missing_metadata_csv_fails_fast_with_nonzero_exit(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, tmp_path / "does-not-exist.csv")
 
@@ -801,42 +658,40 @@ def test_missing_metadata_csv_fails_fast_with_nonzero_exit(
     assert "does-not-exist.csv" in result.output
 
 
-def test_missing_kde_model_fails_fast_with_nonzero_exit(
+def test_without_a_calibration_model_nothing_is_analysed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
     fake = fake_sirius_for()
     patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    # No kde_models row seeded at all.
+    config_path = write_config(tmp_path, tmp_path / "database.duckdb")
 
     result = invoke(config_path, mzml_dir, csv_path)
 
-    assert result.exit_code != 0
-    assert "kde_models" in result.output
+    assert result.exit_code == 1, result.output
+    assert "Run fit-calibration first" in result.output
     assert fake.import_spectra_calls == []
 
 
-def test_kde_model_flag_with_no_matching_row_fails_fast_with_nonzero_exit(
+def test_an_unknown_calibration_model_id_fails_before_anything_is_analysed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
     fake = fake_sirius_for()
     patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
+    db_path = tmp_path / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
-    bogus_path = str(tmp_path / "does-not-exist.pkl")
+    unknown = seed_calibration_model(db_path) + 1
 
-    result = invoke(config_path, mzml_dir, csv_path, "--kde-model", bogus_path)
+    result = invoke(
+        config_path, mzml_dir, csv_path, "--calibration-model", str(unknown)
+    )
 
-    assert result.exit_code != 0
-    assert bogus_path in result.output
+    assert result.exit_code == 1, result.output
+    assert f"No calibration model with id {unknown}" in result.output
+    assert "fit-calibration" in result.output
     assert fake.import_spectra_calls == []
 
 
@@ -851,7 +706,7 @@ def test_db_flag_overrides_the_config_files_db_path(
     config_only_db_path = tmp_path / "db" / "unused.duckdb"
     config_path = write_config(tmp_path, config_only_db_path)
     override_db_path = tmp_path / "db" / "overridden.duckdb"
-    seed_kde_model(override_db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(override_db_path)
 
     result = CliRunner().invoke(
         main,
@@ -882,7 +737,7 @@ def test_multiple_mzml_files_each_get_their_own_run_and_extract(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -900,91 +755,66 @@ def test_multiple_mzml_files_each_get_their_own_run_and_extract(
         }
 
 
-def test_omitting_kde_model_defaults_to_most_recently_fitted_row(
+def _results(db_path: Path) -> dict[int, float]:
+    """The stored log evidence ratio per calibration model, of the one annotation."""
+    with open_db(db_path) as session:
+        return {
+            row.calibration_model_id: row.log_evidence_ratio
+            for row in session.scalars(select(CalibrationResult))
+        }
+
+
+def test_the_newest_calibration_model_is_applied_unless_another_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
+    csv_path = write_csv(tmp_path)
+    patch_seams(monkeypatch, fake=fake_sirius_for())
+    db_path = tmp_path / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    older = seed_calibration_model(db_path, unknown_score=1.0)
+    newer = seed_calibration_model(db_path, unknown_score=2.0)
+    export_path = tmp_path / "export.csv"
+    export = ("--export", str(export_path))
+
+    result = invoke(config_path, mzml_dir, csv_path, *export)
+
+    assert result.exit_code == 0, result.output
+    assert list(pd.read_csv(export_path)["log_evidence_ratio"]) == [-2.0]
+    assert _results(db_path) == {newer: -2.0}
+
+    result = invoke(
+        config_path, mzml_dir, csv_path, "--calibration-model", str(older), *export
+    )
+
+    assert result.exit_code == 0, result.output
+    assert list(pd.read_csv(export_path)["log_evidence_ratio"]) == [-1.0]
+
+
+def test_a_cached_run_is_calibrated_without_a_new_analysis_keeping_other_models_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
     fake = fake_sirius_for()
     patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
+    db_path = tmp_path / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde-v1.pkl", points=OTHER_KDE_POINTS)
-    kde_model_2_id = seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
+    first = seed_calibration_model(db_path, unknown_score=1.0)
+    assert invoke(config_path, mzml_dir, csv_path).exit_code == 0
 
+    again = invoke(config_path, mzml_dir, csv_path)
+
+    assert again.exit_code == 0, again.output
+    assert _results(db_path) == {first: -1.0}
+
+    second = seed_calibration_model(db_path, unknown_score=2.0)
     result = invoke(config_path, mzml_dir, csv_path)
 
     assert result.exit_code == 0, result.output
-    with open_db(db_path) as session:
-        annotation = session.scalars(select(Annotation)).one()
-        scores = session.scalars(select(CalibrationDensities)).all()
-        assert [row.kde_model_id for row in scores] == [kde_model_2_id]
-        assert scores[0].annotation_id == annotation.annotation_id
-
-
-def test_explicit_kde_model_flag_applies_that_pickle_instead_of_the_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    kde_model_1_path = tmp_path / "kde-v1.pkl"
-    kde_model_1_id = seed_kde_model(db_path, kde_model_1_path, points=OTHER_KDE_POINTS)
-    seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
-
-    result = invoke(
-        config_path, mzml_dir, csv_path, "--kde-model", str(kde_model_1_path)
-    )
-
-    assert result.exit_code == 0, result.output
-    with open_db(db_path) as session:
-        scores = session.scalars(select(CalibrationDensities)).all()
-        assert [row.kde_model_id for row in scores] == [kde_model_1_id]
-
-
-def test_repointing_kde_model_on_cached_batch_adds_scores_without_new_sirius_calls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
-
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    kde_model_1_id = seed_kde_model(db_path, tmp_path / "kde-v1.pkl")
-
-    first = invoke(config_path, mzml_dir, csv_path)
-    assert first.exit_code == 0, first.output
-    assert len(fake.run_calls) == 1
-
-    kde_model_2_path = tmp_path / "kde-v2.pkl"
-    kde_model_2_id = seed_kde_model(db_path, kde_model_2_path, points=OTHER_KDE_POINTS)
-
-    second = invoke(
-        config_path, mzml_dir, csv_path, "--kde-model", str(kde_model_2_path)
-    )
-
-    assert second.exit_code == 0, second.output
-    # Purely a cache hit -- re-pointing --kde-model never touches SIRIUS.
     assert len(fake.import_spectra_calls) == 1
     assert len(fake.run_calls) == 1
-
-    with open_db(db_path) as session:
-        annotation = session.scalars(select(Annotation)).one()
-        scores = {
-            row.kde_model_id: row
-            for row in session.scalars(select(CalibrationDensities)).all()
-        }
-        assert set(scores) == {kde_model_1_id, kde_model_2_id}
-        assert all(
-            row.annotation_id == annotation.annotation_id for row in scores.values()
-        )
+    assert _results(db_path) == {first: -1.0, second: -2.0}
 
 
 def test_force_flag_calls_wrapper_for_every_file_even_when_cached(
@@ -997,7 +827,7 @@ def test_force_flag_calls_wrapper_for_every_file_even_when_cached(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     first = invoke(config_path, mzml_dir, csv_path)
     assert first.exit_code == 0, first.output
@@ -1025,7 +855,7 @@ def test_one_file_failure_is_reported_others_succeed_and_exit_is_nonzero(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -1040,7 +870,7 @@ def test_one_file_failure_is_reported_others_succeed_and_exit_is_nonzero(
             select(Extract).where(Extract.sample_id == "EX-001")
         ).one()
         assert runs[0].extract_id == extract.extract_id
-        assert len(session.scalars(select(CalibrationDensities)).all()) == 1
+        assert len(session.scalars(select(CalibrationResult)).all()) == 1
 
 
 def test_every_file_runs_on_a_fresh_sirius_instance_even_after_a_failure(
@@ -1059,7 +889,7 @@ def test_every_file_runs_on_a_fresh_sirius_instance_even_after_a_failure(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -1082,7 +912,7 @@ def test_export_writes_one_csv_row_per_annotation(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     export_path = tmp_path / "feature_probabilities.csv"
 
     result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
@@ -1097,8 +927,7 @@ def test_export_writes_one_csv_row_per_annotation(
     assert row["external_feature_id"] == "fake-feature-1"
     assert row["inchikey"] == "AAAAAAAAAAAAAA"
     assert row["csi_score"] == pytest.approx(-100.0)
-    assert np.isfinite(row["log_correct_density"])
-    assert np.isfinite(row["log_incorrect_density"])
+    assert row["log_evidence_ratio"] == 0.0
     assert row["adduct"] == "[M+Na]+"
     assert list(df.columns) == [
         "annotation_id",
@@ -1112,8 +941,7 @@ def test_export_writes_one_csv_row_per_annotation(
         "csi_score",
         "rank",
         "adduct",
-        "log_correct_density",
-        "log_incorrect_density",
+        "log_evidence_ratio",
     ]
 
 
@@ -1127,7 +955,7 @@ def test_export_writes_parquet_when_given_a_parquet_extension(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     export_path = tmp_path / "feature_probabilities.parquet"
 
     result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
@@ -1136,8 +964,8 @@ def test_export_writes_parquet_when_given_a_parquet_extension(
     df = pd.read_parquet(export_path)
     assert len(df) == 1
     assert df.iloc[0]["sample_id"] == "EX-001"
-    assert list(df.columns[-2:]) == ["log_correct_density", "log_incorrect_density"]
-    assert np.isfinite(df.iloc[0]["log_correct_density"])
+    assert df.columns[-1] == "log_evidence_ratio"
+    assert df.iloc[0]["log_evidence_ratio"] == 0.0
 
 
 def test_export_rejects_an_unsupported_file_extension(
@@ -1150,7 +978,7 @@ def test_export_rejects_an_unsupported_file_extension(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     export_path = tmp_path / "feature_probabilities.json"
 
     result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
@@ -1172,7 +1000,7 @@ def test_export_only_includes_successfully_processed_files(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     export_path = tmp_path / "feature_probabilities.csv"
 
     result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
@@ -1233,7 +1061,7 @@ def test_smoke_test_runs_the_configured_input_into_the_smoke_db_and_exports(
     config_path, db_path, smoke_db_path, smoke_export_path = _write_smoke_setup(
         tmp_path
     )
-    seed_kde_model(smoke_db_path, tmp_path / "smoke-kde.pkl")
+    seed_calibration_model(smoke_db_path)
 
     result = CliRunner().invoke(main, ["--config", str(config_path), "--smoke-test"])
 
@@ -1251,7 +1079,7 @@ def test_smoke_test_explicit_flags_override_its_configured_input(
     fake = fake_sirius_for()
     patch_seams(monkeypatch, fake=fake)
     config_path, _, smoke_db_path, smoke_export_path = _write_smoke_setup(tmp_path)
-    seed_kde_model(smoke_db_path, tmp_path / "smoke-kde.pkl")
+    seed_calibration_model(smoke_db_path)
     other_mzml_dir = write_mzml_dir(tmp_path, ["EX-002.mzML"])
     other_csv_path = write_csv(tmp_path, TWO_EXTRACT_CSV)
     other_export_path = tmp_path / "other.csv"
@@ -1285,7 +1113,7 @@ def test_smoke_test_rejects_the_db_flag(tmp_path: Path) -> None:
     assert "--db" in result.output
 
 
-def test_smoke_test_without_a_kde_model_points_at_the_smoke_fit_kde(
+def test_smoke_test_without_a_calibration_model_points_at_the_smoke_fit_calibration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     patch_seams(monkeypatch, fake=fake_sirius_for())
@@ -1294,24 +1122,32 @@ def test_smoke_test_without_a_kde_model_points_at_the_smoke_fit_kde(
     result = CliRunner().invoke(main, ["--config", str(config_path), "--smoke-test"])
 
     assert result.exit_code != 0
-    assert "fit-kde --smoke-test" in result.output
+    assert "fit-calibration --smoke-test" in result.output
 
 
-def test_smoke_test_with_an_incomplete_kde_artifact_points_at_the_smoke_fit_kde(
+@pytest.mark.usefixtures("cached_training_structures")
+def test_smoke_test_annotates_after_the_smoke_fit_calibration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     patch_seams(monkeypatch, fake=fake_sirius_for())
-    config_path, _, smoke_db_path, _ = _write_smoke_setup(tmp_path)
-    seed_kde_artifact(
-        smoke_db_path,
-        tmp_path / "smoke-kde.pkl",
-        {"positive": fitted_density(KDE_POINTS)},
+    _, ground_truth_db = seeded_db(tmp_path)
+    smoke_setup = tmp_path / "setup"
+    smoke_setup.mkdir()
+    config_path, _, smoke_db_path, smoke_export_path = _write_smoke_setup(smoke_setup)
+    ground_truth_db.rename(smoke_db_path)
+    pins = write_fit_config(tmp_path, ground_truth_db).read_text()
+    config_path.write_text(
+        config_path.read_text() + pins[pins.index("[training_structures]") :]
     )
 
+    fitted = CliRunner().invoke(
+        cli_fit_calibration.main, ["--config", str(config_path), "--smoke-test"]
+    )
     result = CliRunner().invoke(main, ["--config", str(config_path), "--smoke-test"])
 
-    assert result.exit_code != 0
-    assert "fit-kde --smoke-test" in result.output
+    assert fitted.exit_code == 0, fitted.output
+    assert result.exit_code == 0, result.output
+    assert np.isfinite(pd.read_csv(smoke_export_path)["log_evidence_ratio"]).all()
 
 
 def test_without_smoke_test_a_missing_input_flag_is_reported_before_the_config(
@@ -1325,39 +1161,222 @@ def test_without_smoke_test_a_missing_input_flag_is_reported_before_the_config(
     assert "--mzml-dir" in result.output
 
 
-def test_a_far_tail_annotation_stores_finite_log_densities(
+def _field_fake(features: dict[str, tuple[float | None, list[tuple[float, float]]]]):
+    """A `FakeSirius` over `features`: each id's Confidence score and candidates.
+
+    A candidate is its (CSI:FingerID score, normalized SIRIUS score), best
+    first, so the position gives its rank and its InChIKey.
+    """
+    fake = FakeSirius(default_features=[], default_results=[])
+    for feature_id, (confidence_score, candidates) in features.items():
+        feature = aligned_feature(feature_id, confidence_score=confidence_score)
+        fake.default_features.append(feature)
+        for position, (csi_score, formula_score) in enumerate(candidates, start=1):
+            formula_id = f"formula-{position}"
+            fake.default_results.append(
+                FeatureStructureCandidate(
+                    feature=feature,
+                    candidate=structure_candidate(chr(64 + position) * 14).model_copy(
+                        update={
+                            "csi_score": csi_score,
+                            "rank": position,
+                            "formula_id": formula_id,
+                        }
+                    ),
+                )
+            )
+            fake.default_formula_candidates[feature_id, formula_id] = (
+                SiriusFormulaCandidate(
+                    formula_id=formula_id,
+                    molecular_formula="C2H6O",
+                    adduct="[M+H]+",
+                    rank=position,
+                    sirius_score_normalized=formula_score,
+                )
+            )
+    return fake
+
+
+def _annotate_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_path: Path, fake: FakeSirius
+) -> pd.DataFrame:
+    """One positive-mode file's exported rows, by Feature and InChIKey."""
+    patch_seams(monkeypatch, fake=fake)
+    export_path = tmp_path / "export.csv"
+    result = invoke(
+        config_path,
+        write_mzml_dir(tmp_path, ["EX-001.mzML"]),
+        write_csv(tmp_path),
+        "--export",
+        str(export_path),
+    )
+    assert result.exit_code == 0, result.output
+    return pd.read_csv(export_path).sort_values(["external_feature_id", "inchikey"])
+
+
+def _fit_calibration(config_path: Path) -> None:
+    result = CliRunner().invoke(
+        cli_fit_calibration.main, ["--config", str(config_path)]
+    )
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.usefixtures("cached_training_structures")
+def test_the_exported_values_give_the_posteriors_of_the_reduced_logit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both densities underflow to 0.0 as plain pdfs here; their logs stay finite."""
-    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
-    csv_path = write_csv(tmp_path)
-    patch_seams(monkeypatch, fake=fake_sirius_for())
-    db_path = tmp_path / "db" / "database.duckdb"
-    config_path = write_config(tmp_path, db_path)
-    far_correct = fitted_density(
-        [(10.0, 500.0), (11.0, 501.0), (9.5, 499.0), (12.0, 502.0)]
-    )
-    far_incorrect = fitted_density(
-        [(20.0, 900.0), (21.0, 901.0), (19.5, 899.0), (22.0, 902.0)]
-    )
-    assert far_correct.pdf(-100.0)[0] == 0.0
-    assert far_incorrect.pdf(-100.0)[0] == 0.0
-    densities = {
-        mode: ModeDensities(correct=far_correct, incorrect=far_incorrect)
-        for mode in ("positive", "negative")
+    config_path, db_path = seeded_db(tmp_path)
+    _fit_calibration(config_path)
+    fields = {
+        "a": (0.8, [(0.9, 0.7), (0.3, 0.2), (0.1, 0.1)]),
+        "b": (0.2, [(0.5, 0.6), (0.4, 0.4)]),
     }
-    seed_kde_artifact(db_path, tmp_path / "kde.pkl", densities)
 
-    result = invoke(config_path, mzml_dir, csv_path)
+    df = _annotate_and_export(tmp_path, monkeypatch, config_path, _field_fake(fields))
 
-    assert result.exit_code == 0, result.output
+    posteriors = []
+    for _, of_feature in df.groupby("external_feature_id"):
+        ratios = np.exp(of_feature["log_evidence_ratio"].to_numpy())
+        posteriors.extend(ratios / (len(ratios) + ratios.sum()))
+
+    # The evaluation's own weighting, fitted on the same unseen Features.
     with open_db(db_path) as session:
-        stored = session.scalars(select(CalibrationDensities)).one()
-    assert np.isfinite(stored.log_correct_density)
-    assert np.isfinite(stored.log_incorrect_density)
-    assert stored.log_correct_density == pytest.approx(
-        float(far_correct.logpdf(-100.0)[0])
+        ground_truth = ground_truth_features(
+            read_ground_truth_logit_rows(session),
+            {key for keys in SEEN_INCHIKEYS.values() for key in keys},
+        )
+    unseen = [f for f in ground_truth if f.ionization_mode == "positive" and not f.seen]
+    model = fit_logit(
+        logit_inputs("positive", unseen).reduced(),
+        np.array([c.correct for f in unseen for c in f.candidates]),
+        training=np.ones(len(unseen), dtype=np.bool_),
     )
+    inputs = logit_inputs(
+        "positive",
+        [
+            LogitFeature(
+                confidence_score_exact=confidence_score,
+                confidence_score_approximate=confidence_score,
+                expansive_search=False,
+                candidates=tuple(
+                    LogitCandidate(151.0, csi_score, rank, formula_score)
+                    for rank, (csi_score, formula_score) in enumerate(candidates, 1)
+                ),
+            )
+            for confidence_score, candidates in fields.values()
+        ],
+    ).reduced()
+    rows = SimpleNamespace(
+        first=inputs.first,
+        feature=inputs.feature,
+        listed=np.zeros(len(inputs.first), dtype=np.bool_),
+        correct=np.zeros(len(inputs.feature), dtype=np.bool_),
+    )
+    expected = weigh(rows, *model.score(inputs)).candidate_posteriors()
+    assert posteriors == pytest.approx(expected.tolist())
+    # The ground truth teaches that the higher CSI:FingerID score is the truth.
+    assert posteriors[0] > posteriors[1] > posteriors[2]
+
+
+@pytest.mark.usefixtures("cached_training_structures")
+def test_a_higher_confidence_score_raises_the_rank_1_candidates_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, db_path = seeded_db(tmp_path)
+    # Mostly, a Feature lists its truth exactly when SIRIUS is confident.
+    with open_db(db_path) as session:
+        for feature in session.scalars(select(Feature)):
+            i = int(feature.external_feature_id.rsplit("-", 1)[1])
+            listed = i >= 3 and i != 15
+            confident = listed != (i in (2, 7, 11))
+            score = 0.9 if confident else 0.1
+            feature.confidence_score_exact = score
+            feature.confidence_score_approximate = score
+        session.commit()
+    _fit_calibration(config_path)
+    candidates = [(0.8, 0.7), (0.3, 0.2)]
+
+    df = _annotate_and_export(
+        tmp_path,
+        monkeypatch,
+        config_path,
+        _field_fake({"high": (0.9, candidates), "low": (0.1, candidates)}),
+    )
+
+    rank_1 = df[df["rank"] == 1].set_index("external_feature_id")
+    assert (
+        rank_1.loc["high", "log_evidence_ratio"]
+        > rank_1.loc["low", "log_evidence_ratio"]
+    )
+
+
+def test_a_minus_infinity_confidence_score_gives_finite_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    seed_calibration_model(db_path)
+    fake = _field_fake({"a": (-math.inf, [(-100.0, 0.7), (-120.0, 0.3)])})
+
+    df = _annotate_and_export(tmp_path, monkeypatch, config_path, fake)
+
+    # Two candidates and an Unknown molecule, all scored alike.
+    assert list(df["log_evidence_ratio"]) == pytest.approx([math.log(2)] * 2)
+
+
+@pytest.mark.parametrize(
+    ("confidence_score", "formula_score", "named"),
+    [
+        (None, 0.5, "exact Confidence score"),
+        (0.5, None, "normalized SIRIUS score"),
+    ],
+    ids=["no-confidence-score", "no-normalized-sirius-score"],
+)
+def test_a_feature_lacking_a_logit_input_fails_its_file_and_the_batch_goes_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    confidence_score: float | None,
+    formula_score: float | None,
+    named: str,
+) -> None:
+    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML", "EX-002.mzML"])
+    csv_path = write_csv(tmp_path, TWO_EXTRACT_CSV)
+    fake = fake_sirius_for()
+    lacking = _field_fake({"a": (confidence_score, [(-100.0, formula_score)])})
+    bad_file = mzml_dir / "EX-001.mzML"
+    fake.canned_features[bad_file] = lacking.default_features
+    fake.canned_results[bad_file] = lacking.default_results
+    fake.canned_formula_candidates[bad_file] = lacking.default_formula_candidates
+    patch_seams(monkeypatch, fake=fake)
+    db_path = tmp_path / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    seed_calibration_model(db_path)
+    export_path = tmp_path / "export.csv"
+
+    result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
+
+    assert result.exit_code == 1, result.output
+    with open_db(db_path) as session:
+        feature_id = session.scalars(
+            select(Feature.feature_id).where(Feature.external_feature_id == "a")
+        ).one()
+    assert "1 file(s) FAILED" in result.output
+    assert f"EX-001.mzML: Feature {feature_id} " in result.output
+    assert named in result.output
+    assert list(pd.read_csv(export_path)["sample_id"]) == ["EX-002"]
+
+
+def test_a_feature_without_structure_candidates_needs_no_confidence_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    seed_calibration_model(db_path)
+    fake = _field_fake({"a": (0.8, [(-100.0, 0.7)]), "empty": (None, [])})
+
+    df = _annotate_and_export(tmp_path, monkeypatch, config_path, fake)
+
+    assert list(df["external_feature_id"]) == ["a"]
 
 
 def test_the_run_summary_counts_calibration_results(
@@ -1368,7 +1387,7 @@ def test_the_run_summary_counts_calibration_results(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -1396,29 +1415,23 @@ def test_the_field_run_query_returns_both_log_densities_of_the_latest_kde_model(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde-v1.pkl", points=OTHER_KDE_POINTS)
+    seed_calibration_model(db_path)
     first = invoke(config_path, mzml_dir, csv_path)
     assert first.exit_code == 0, first.output
+    older = seed_kde_model(db_path, tmp_path / "kde-v1.pkl")
+    store_densities(db_path, older, -1.0, -2.0)
 
     # Fitted but never applied: the latest model has scored nothing yet.
-    seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
+    newer = seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
     unscored = _run_field_query(db_path)
     assert len(unscored) == 1
     assert unscored["log_correct_density"].isna().all()
     assert unscored["log_incorrect_density"].isna().all()
 
-    second = invoke(config_path, mzml_dir, csv_path)
-    assert second.exit_code == 0, second.output
+    store_densities(db_path, newer, -3.5, -7.25)
 
-    scored = _run_field_query(db_path)
-    assert len(scored) == 1
-    point = -100.0
-    assert scored.iloc[0]["log_correct_density"] == pytest.approx(
-        float(fitted_density(KDE_POINTS).logpdf(point)[0])
-    )
-    assert scored.iloc[0]["log_incorrect_density"] == pytest.approx(
-        float(fitted_density(INCORRECT_KDE_POINTS).logpdf(point)[0])
-    )
+    [row] = _run_field_query(db_path).to_dict("records")
+    assert (row["log_correct_density"], row["log_incorrect_density"]) == (-3.5, -7.25)
 
 
 def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
@@ -1429,10 +1442,9 @@ def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde-v1.pkl", points=OTHER_KDE_POINTS)
+    seed_calibration_model(db_path)
     first = invoke(config_path, mzml_dir, csv_path)
     assert first.exit_code == 0, first.output
-    seed_kde_model(db_path, tmp_path / "kde-v2.pkl")
 
     second = invoke(config_path, mzml_dir, csv_path, "--force")
 
@@ -1443,13 +1455,6 @@ def test_the_field_run_query_exports_only_the_latest_sirius_run_of_an_mzml(
         ).all()
     [row] = _run_field_query(db_path).to_dict("records")
     assert row["run_id"] == newer_run_id
-    point = -100.0
-    assert row["log_correct_density"] == pytest.approx(
-        float(fitted_density(KDE_POINTS).logpdf(point)[0])
-    )
-    assert row["log_incorrect_density"] == pytest.approx(
-        float(fitted_density(INCORRECT_KDE_POINTS).logpdf(point)[0])
-    )
 
 
 def test_the_field_run_query_names_the_run_its_acquisition_and_extraction_method(
@@ -1464,7 +1469,7 @@ def test_the_field_run_query_names_the_run_its_acquisition_and_extraction_method
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     result = invoke(config_path, mzml_dir, csv_path)
     assert result.exit_code == 0, result.output
     with open_db(db_path) as session:
@@ -1505,7 +1510,7 @@ def test_the_field_run_query_leaves_a_missing_extraction_method_null(
     patch_seams(monkeypatch, fake=fake_sirius_for())
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     result = invoke(config_path, mzml_dir, csv_path)
     assert result.exit_code == 0, result.output
 
@@ -1520,10 +1525,10 @@ _PLAN_HEADER = "filename\tstatus"
 
 
 def _listed_setup(tmp_path: Path, names: list[str]) -> tuple[Path, Path, Path, Path]:
-    """Config, DB path, mzML directory and a `TWO_EXTRACT_CSV` table, with a KDE model."""
+    """Config, DB path, mzML directory and a `TWO_EXTRACT_CSV` table, with a model."""
     db_path = tmp_path / "db.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     return (
         config_path,
         db_path,
@@ -1663,7 +1668,7 @@ def test_plan_lists_an_annotated_file_whose_caching_key_changed(
 ) -> None:
     db_path = tmp_path / "db.duckdb"
     config_path = write_config(tmp_path, db_path)
-    seed_kde_model(db_path, tmp_path / "kde.pkl")
+    seed_calibration_model(db_path)
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
     patch_seams(monkeypatch, fake=fake_sirius_for())
@@ -1687,8 +1692,8 @@ def test_plan_lists_an_annotated_file_whose_caching_key_changed(
 
 @pytest.mark.parametrize(
     "extra_args",
-    [["--force"], ["--export", "out.csv"], ["--kde-model", "kde.pkl"]],
-    ids=["force", "export", "kde-model"],
+    [["--force"], ["--export", "out.csv"], ["--calibration-model", "1"]],
+    ids=["force", "export", "calibration-model"],
 )
 def test_plan_refuses_options_that_only_apply_to_annotating(
     tmp_path: Path, extra_args: list[str]
