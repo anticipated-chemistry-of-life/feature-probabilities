@@ -28,8 +28,14 @@ from typing import TYPE_CHECKING
 import pytest
 import sqlalchemy as sa
 from dotenv import load_dotenv
+from ground_truth_helpers import TRAINING_LISTS
 from PySirius import SiriusSDK
 
+from feature_probabilities import (
+    cli_evaluate_calibration,
+    cli_fit_calibration,
+    training_molecules,
+)
 from feature_probabilities.schema import ADDUCT_TYPE, Base
 
 if TYPE_CHECKING:
@@ -125,6 +131,23 @@ def _shut_down_started_sirius(request: pytest.FixtureRequest) -> Iterator[None]:
         process.kill()
         process.wait(timeout=30)
     SiriusSDK().reset_sdk_class()
+
+
+@pytest.fixture
+def cached_training_structures(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both published lists already cached; a download fails the test."""
+    cache_dir = tmp_path_factory.mktemp("training-structures")
+    for predictor, content in TRAINING_LISTS.items():
+        (cache_dir / f"predictor-{predictor}.txt").write_bytes(content)
+    for cli in (cli_evaluate_calibration, cli_fit_calibration):
+        monkeypatch.setattr(cli, "TRAINING_STRUCTURES_CACHE_DIR", cache_dir)
+
+    def no_network(url: str, timeout: float) -> None:
+        raise OSError(f"no network in tests: {url}")
+
+    monkeypatch.setattr(training_molecules.urllib.request, "urlopen", no_network)
 
 
 @pytest.fixture

@@ -44,8 +44,8 @@ metadata_csv = "data/smoke_test/metadata.tsv"
 export_path = "db/smoke_test/feature_probabilities.csv"
 
 # SHA-256 of the training structures SIRIUS publishes for CSI:FingerID, one
-# list per predictor, over the decompressed content. Only evaluate-calibration
-# needs them, to tell which ground truth Features are seen (GLOSSARY.md). Bump
+# list per predictor, over the decompressed content. Only fit-calibration and
+# evaluate-calibration need them, to tell which ground truth Features are seen (GLOSSARY.md). Bump
 # deliberately when SIRIUS publishes new lists: it changes which are.
 [training_structures]
 predictor_1_sha256 = "8233408b254cc4ce937597808998bdd2fd81fe6ab2968e7b96c062f062615393"

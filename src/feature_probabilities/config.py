@@ -18,8 +18,8 @@ mode (:class:`SmokeTestConfig`, :func:`for_smoke_test`); when present, every
 one of its keys is required.
 
 The ``[training_structures]`` section holds the checksums only
-``evaluate-calibration`` needs, so loading does not check it;
-:func:`training_structure_checksums` does.
+``fit-calibration`` and ``evaluate-calibration`` need, so loading does not check
+it; :func:`training_structure_checksums` does.
 
 A missing or malformed config file raises :class:`ConfigError` with an
 actionable message instead of letting a raw ``tomllib`` traceback surface.

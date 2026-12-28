@@ -39,7 +39,6 @@ from feature_probabilities.calibration_eval import (
     FOLDS,
     RANK_1_TOLERANCE,
     CalibrationReport,
-    EvaluationRow,
     IdentityShares,
     MassBandStats,
     MethodReport,
@@ -49,12 +48,7 @@ from feature_probabilities.calibration_eval import (
     ReliabilityBin,
     TooFewMoleculesError,
     TruthPoint,
-    eval_features,
     evaluate_calibration,
-)
-from feature_probabilities.cli_fit_kde import (
-    NoGroundTruthDataError,
-    ground_truth_select,
 )
 from feature_probabilities.config import (
     DEFAULT_CONFIG_PATH,
@@ -62,10 +56,15 @@ from feature_probabilities.config import (
     load_config,
     training_structure_checksums,
 )
+from feature_probabilities.ground_truth_features import (
+    GroundTruthLogitRow,
+    NoGroundTruthDataError,
+    ground_truth_features,
+    read_ground_truth_logit_rows,
+)
 from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.logit import LogitNotConvergedError, MissingLogitInputError
 from feature_probabilities.schema import (
-    FormulaCandidate,
     OutdatedDatabaseError,
     open_database_read_only,
 )
@@ -98,36 +97,7 @@ _COLUMN_WIDTH = 28
 _SHARES_COLUMN_WIDTH = 12
 
 
-def _read_evaluation_rows(session: Session) -> list[EvaluationRow]:
-    """The rows `fit-kde` reads, each with the conditional logit's inputs."""
-    stmt = ground_truth_select().add_columns(FormulaCandidate.sirius_score_normalized)
-    return [
-        EvaluationRow(
-            feature_id=feature.feature_id,
-            candidate_inchikey=molecule.inchikey,
-            true_inchikey=feature.true_inchikey,
-            adduct=adduct,
-            ionization_mode=sirius_run.ionization_mode,
-            ion_mass=feature.ion_mass,
-            csi_score=annotation.csi_score,
-            rank=annotation.rank,
-            formula_candidate_score=formula_candidate_score,
-            confidence_score_exact=feature.confidence_score_exact,
-            confidence_score_approximate=feature.confidence_score_approximate,
-            expansive_search_state=feature.expansive_search_state,
-        )
-        for (
-            feature,
-            annotation,
-            molecule,
-            sirius_run,
-            adduct,
-            formula_candidate_score,
-        ) in session.execute(stmt).all()
-    ]
-
-
-def _read_ground_truth(db_path: str) -> list[EvaluationRow]:
+def _read_ground_truth(db_path: str) -> list[GroundTruthLogitRow]:
     """The ground-truth rows of the DB at `db_path`, opened read-only.
 
     Raises:
@@ -139,7 +109,7 @@ def _read_ground_truth(db_path: str) -> list[EvaluationRow]:
     engine = open_database_read_only(db_path)
     try:
         with Session(engine) as session:
-            return _read_evaluation_rows(session)
+            return read_ground_truth_logit_rows(session)
     finally:
         engine.dispose()
 
@@ -533,7 +503,9 @@ def main(
         training_molecules = fetch_training_molecules(
             training_structure_checksums(config), TRAINING_STRUCTURES_CACHE_DIR
         )
-        features = eval_features(_read_ground_truth(config.db_path), training_molecules)
+        features = ground_truth_features(
+            _read_ground_truth(config.db_path), training_molecules
+        )
         if not features:
             raise NoGroundTruthDataError(_NO_GROUND_TRUTH)
         total_rows = FOLDS * sum(len(f.candidates) for f in features)
