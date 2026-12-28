@@ -138,7 +138,6 @@ def test_top_k_that_is_not_a_positive_integer_raises_config_error(
 SMOKE_TEST_TOML = """
 [smoke_test]
 db_path = "db/smoke_test/database.duckdb"
-kde_output_path = "models/smoke_test/kde_model.pkl"
 spectra_per_ionization_mode = {value}
 mzml_dir = "data/smoke_test"
 metadata_csv = "data/smoke_test/metadata.tsv"

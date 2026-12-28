@@ -1011,7 +1011,6 @@ def test_export_only_includes_successfully_processed_files(
 SMOKE_TEST_TOML = """
 [smoke_test]
 db_path = "{smoke_db_path}"
-kde_output_path = "unused-smoke-model.pkl"
 spectra_per_ionization_mode = 2
 mzml_dir = "{mzml_dir}"
 metadata_csv = "{metadata_csv}"

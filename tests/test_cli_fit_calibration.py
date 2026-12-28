@@ -22,20 +22,23 @@ from ground_truth_helpers import (
 from sqlalchemy.orm import Session
 
 from feature_probabilities import cli_evaluate_calibration, logit
+from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_fit_calibration import main
 from feature_probabilities.schema import (
+    SOURCE_KIND_FIELD_MZML,
     Annotation,
     Base,
     CalibrationModel,
     CalibrationResult,
     Feature,
     Molecule,
+    SiriusRun,
     create_database,
     open_database_read_only,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.usefixtures("cached_training_structures")
@@ -210,6 +213,48 @@ def test_the_model_depends_on_the_unseen_features_alone(tmp_path: Path) -> None:
     assert after_change.fitted_logits == first.fitted_logits
 
 
+def test_field_run_features_never_contribute_to_the_fit(tmp_path: Path) -> None:
+    """Even field-run Features carrying a true InChIKey are ignored."""
+    config_path, db_path = seeded_db(tmp_path)
+
+    def add_field_run(session: Session) -> None:
+        run = session.scalars(
+            sa.select(SiriusRun).where(SiriusRun.ionization_mode == "positive")
+        ).one()
+        run.source_kind = SOURCE_KIND_FIELD_MZML
+
+    assert _fit(config_path).exit_code == 0
+    _edit(db_path, add_field_run)
+    result = _fit(config_path)
+
+    assert result.exit_code == 1, result.output
+    assert "'positive' has no unseen Feature" in result.output
+
+
+def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
+    tmp_path: Path, old_layout_database: Callable[[Path], Callable[[Result], None]]
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    assert_refused = old_layout_database(db_path)
+
+    result = _fit(write_config(tmp_path, db_path))
+
+    assert_refused(result)
+
+
+def test_a_database_holding_an_unknown_adduct_is_refused_naming_it(
+    tmp_path: Path,
+    database_with_adducts: Callable[[Path, Sequence[str]], sa.Engine],
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    database_with_adducts(db_path, [*ADDUCTS, "[M+Future]+"]).dispose()
+
+    result = _fit(write_config(tmp_path, db_path))
+
+    assert result.exit_code == 1, result.output
+    assert "[M+Future]+" in result.output
+
+
 def _unlist_every_unseen(session: Session) -> None:
     """No unseen negative Feature keeps a correct assignment; seen ones do."""
     for i, feature in enumerate(_features(session, "negative", seen=False)):
@@ -287,7 +332,6 @@ def _smoke_config(tmp_path: Path) -> tuple[Path, Path, Path]:
         + f"""
 [smoke_test]
 db_path = "{smoke_db_path}"
-kde_output_path = "{tmp_path / "smoke" / "model.pkl"}"
 spectra_per_ionization_mode = 5
 mzml_dir = "{tmp_path}"
 metadata_csv = "{tmp_path / "metadata.tsv"}"

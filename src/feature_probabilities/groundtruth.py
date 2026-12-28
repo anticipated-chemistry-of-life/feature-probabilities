@@ -1,11 +1,11 @@
 """Pure data transform: raw ground-truth rows -> deduplicated correct assignments.
 
 Turns the ground-truth-run `features`/`annotations`/`molecules` rows #19
-persists into the deduplicated set of correct-assignment rows `fit-kde`
-(#22) fits its KDEs on. Deliberately does **not** read the DuckDB schema, run
-`scipy.stats.gaussian_kde`, or split rows by Ionization mode -- it only
-answers the following, per the KDE calibration method decision (issue #7,
-amended by #9's InChIKey/SMILES correction and ADR 0002):
+persists into the deduplicated correct and incorrect assignments that
+calibration is fitted and evaluated on. Deliberately does **not** read the
+DuckDB schema, fit anything, or split rows by Ionization mode -- it only
+answers the following (issue #7, amended by #9's InChIKey/SMILES correction and
+ADR 0002):
 
 - :func:`is_correct_assignment` -- does a candidate's InChIKey match the
   ground truth's known structure? Both sides are already first-block
@@ -15,15 +15,14 @@ amended by #9's InChIKey/SMILES correction and ADR 0002):
 - :func:`correct_assignment_rows` -- filters to correct assignments, then
   deduplicates by `(true_inchikey, adduct)`, sorted by `feature_id`
   ascending first and keeping the first row per group, so that
-  frequently-replicated compounds in the ground truth set don't inflate the
-  KDE's density estimate and refitting on unchanged data is byte-for-byte
-  reproducible. `adduct` is the one SIRIUS detected, so it already implies
+  frequently-replicated compounds in the ground truth set don't inflate a
+  fit and refitting on unchanged data is byte-for-byte reproducible. `adduct` is the one SIRIUS detected, so it already implies
   the Ionization mode.
 - :func:`incorrect_assignment_rows` -- every incorrect assignment of the
   Features that dedup keeps, including Features whose truth ranked below
   Top-k (ADR 0004).
 
-Callers (#22) are responsible for joining `features`/`annotations`/
+Callers are responsible for joining `features`/`annotations`/
 `molecules`/`sirius_runs` into :class:`GroundTruthAnnotationRow` and for
 splitting the result by `ionization_mode`.
 """
@@ -46,7 +45,7 @@ class GroundTruthAnnotationRow:
     from the `annotations` row's joined `molecules.inchikey`, `adduct` from
     its `formula_candidates` row, `ionization_mode` from the owning `sirius_runs`
     row, and `ion_mass`/`csi_score` from `features`/`annotations`
-    respectively -- the pair the KDE fit consumes for a kept row.
+    respectively.
     """
 
     feature_id: int
@@ -60,7 +59,7 @@ class GroundTruthAnnotationRow:
 
 @dataclass(frozen=True, slots=True)
 class CorrectAssignmentRow:
-    """One deduplicated correct-assignment row the KDE fit consumes."""
+    """One deduplicated correct-assignment row."""
 
     feature_id: int
     true_inchikey: str
@@ -72,12 +71,7 @@ class CorrectAssignmentRow:
 
 @dataclass(frozen=True, slots=True)
 class IncorrectAssignmentRow:
-    """One incorrect-assignment row the incorrect density's fit consumes.
-
-    `truth_listed` is whether the row's Feature has a correct assignment
-    among its candidates (listed truth) or its true structure ranked below
-    Top-k, so no candidate matches it (unlisted truth).
-    """
+    """One incorrect-assignment row."""
 
     feature_id: int
     true_inchikey: str
@@ -85,7 +79,6 @@ class IncorrectAssignmentRow:
     ionization_mode: str
     ion_mass: float
     csi_score: float
-    truth_listed: bool
 
 
 def is_correct_assignment(row: GroundTruthAnnotationRow) -> bool:
@@ -141,7 +134,7 @@ def incorrect_assignment_rows(
     A Feature's key is `(true_inchikey, adduct)`. Per key, the Feature kept is
     the one :func:`correct_assignment_rows` keeps (lowest `feature_id` with a
     correct assignment); a key with no correct assignment anywhere keeps its
-    lowest `feature_id`. So g1's rows are unchanged, and a Feature whose truth
+    lowest `feature_id`. So the correct rows are unchanged, and a Feature whose truth
     ranked below Top-k still contributes its incorrect rows. All of a kept
     Feature's incorrect assignments are returned, sorted by
     `(feature_id, candidate_inchikey)` so refitting is reproducible whatever
@@ -162,7 +155,7 @@ def incorrect_assignment_rows(
         if kept is None or (listed and not kept[1]):
             kept_by_key[key] = (feature_id, listed)
 
-    kept_features = dict(kept_by_key.values())
+    kept_features = {feature_id for feature_id, _ in kept_by_key.values()}
     return [
         IncorrectAssignmentRow(
             feature_id=row.feature_id,
@@ -171,7 +164,6 @@ def incorrect_assignment_rows(
             ionization_mode=row.ionization_mode,
             ion_mass=row.ion_mass,
             csi_score=row.csi_score,
-            truth_listed=kept_features[row.feature_id],
         )
         for row in ordered
         if row.feature_id in kept_features and not is_correct_assignment(row)

@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import click
 import duckdb
 import pytest
 from annotate_helpers import (
@@ -32,6 +33,7 @@ from annotate_helpers import (
 from click.testing import CliRunner, Result
 from sqlalchemy import select
 
+from feature_probabilities.cli_annotate import main as annotate_main
 from feature_probabilities.cli_export_scores import main
 from feature_probabilities.schema import CalibrationResult, SiriusRun, create_database
 from feature_probabilities.sirius import FeatureStructureCandidate
@@ -478,3 +480,11 @@ def test_a_database_with_an_old_layout_is_refused_and_left_unchanged(
 
     assert_refused(result)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("command", [main, annotate_main], ids=["export", "annotate"])
+def test_the_former_model_option_is_gone(command: click.Command) -> None:
+    result = CliRunner().invoke(command, ["--kde-model", "model.pkl"])
+
+    assert result.exit_code == 2, result.output
+    assert "No such option" in result.output

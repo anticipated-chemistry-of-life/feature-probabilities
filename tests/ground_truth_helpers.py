@@ -62,7 +62,6 @@ def write_config(
 db_path = "{db_path}"
 required_sirius_version = "6.0.0"
 ground_truth_revision = "abc123"
-kde_output_path = "{tmp_path / "model.pkl"}"
 
 [sirius]
 top_k = 200

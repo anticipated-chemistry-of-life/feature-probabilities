@@ -2,8 +2,8 @@
 
 Fetches the Training molecules first (`training_molecules`, a download on the
 first run only), so a problem with them shows before the long part. Then reads
-the ground-truth rows `fit-kde` reads (`cli_fit_kde.ground_truth_select`) with
-the inputs only the conditional logit needs, cross-validates the likelihood
+the ground-truth rows `fit-calibration` reads
+(`ground_truth_features.read_ground_truth_logit_rows`), cross-validates the likelihood
 ratio, the conditional logit and the reduced logit
 (`calibration_eval.evaluate_calibration`, issues #38 and #82) and prints them
 side by side to stdout, per Ionization mode and for seen and unseen Features
@@ -13,8 +13,8 @@ and the reduced logit (above, on or below y = x). It ends with whether the
 reduced logit, the method calibration is to use (ADR 0008), passes its two
 checks against the likelihood ratio, which does not change the exit status.
 The conditional logit is printed for reference. Everything is fitted on
-unseen Features only. The DB is opened read-only, and no artifact or
-`kde_models` row is written. The only files written are the cached training
+unseen Features only. The DB is opened read-only, and no calibration model is
+stored. The only files written are the cached training
 structures and, with `--plot PATH`, that one file: the truth points of each
 Ionization mode against the identity line, in the format named by the file
 extension (:func:`truth_points_figure`).
@@ -63,9 +63,9 @@ from feature_probabilities.ground_truth_features import (
     ground_truth_features,
     read_ground_truth_logit_rows,
 )
-from feature_probabilities.kde import IONIZATION_MODES
 from feature_probabilities.logit import LogitNotConvergedError, MissingLogitInputError
 from feature_probabilities.schema import (
+    IONIZATION_MODES,
     OutdatedDatabaseError,
     open_database_read_only,
 )

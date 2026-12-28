@@ -22,10 +22,6 @@ required_sirius_version = "6.6.4"
 # overrides it for one run.
 ground_truth_revision = "d3bc66eec151ca3efb6d2a3ea055c22f167f0ca9"
 
-# Default pickle path fit-kde writes its calibration artifact to: one KDE
-# per Ionization mode (positive, negative). Overridable per-run via --output.
-kde_output_path = "models/kde_model.pkl"
-
 # `--smoke-test` mode of every CLI: a small, isolated end-to-end run for
 # iterating on the pipeline. `generate-groundtruth --smoke-test` deletes and
 # recreates `db_path` on every run, so it must never be the real db_path
@@ -35,7 +31,6 @@ kde_output_path = "models/kde_model.pkl"
 # as in any `annotate` batch.
 [smoke_test]
 db_path = "db/smoke_test/database.duckdb"
-kde_output_path = "models/smoke_test/kde_model.pkl"
 # First N spectra of each Ionization mode (positive, negative) of the Ground
 # truth set, after filtering, in parquet order.
 spectra_per_ionization_mode = 500
@@ -134,7 +129,8 @@ enabled = true
 
 # CSI:FingerID structure database search. `BIO` (the aggregate biological
 # database) is the single search space shared by ground-truth and field runs
-# -- a KDE calibrated against one search space is not valid for another.
+# -- a calibration model fitted against one search space is not valid for
+# another.
 [sirius.analysis_params.structure_db_search_params]
 enabled = true
 structure_search_dbs = ["BIO"]

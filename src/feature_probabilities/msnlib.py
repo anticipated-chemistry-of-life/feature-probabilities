@@ -31,8 +31,10 @@ from feature_probabilities.instrument import (
     UnknownInstrumentError,
     resolve_instrument_type,
 )
-from feature_probabilities.kde import IONIZATION_MODES
-from feature_probabilities.schema import INCHIKEY_FIRST_BLOCK_LENGTH
+from feature_probabilities.schema import (
+    INCHIKEY_FIRST_BLOCK_LENGTH,
+    IONIZATION_MODES,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
