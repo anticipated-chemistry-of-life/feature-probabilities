@@ -262,7 +262,9 @@ the **conditional logit**, one model that scores all candidates of a Feature
 and the Unknown molecule together, using the Confidence scores among other
 inputs; and the **reduced logit**, the same model without the inputs most likely
 to reflect MSnLib's composition. It ends with two checks that say whether the
-conditional logit beats the likelihood ratio. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
+reduced logit, the method calibration is to use
+([ADR 0008](docs/adr/0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md)),
+beats the likelihood ratio; the conditional logit is there for reference. A fourth column, the **SIRIUS ranking**, ranks candidates by CSI:FingerID score alone and
 reports only top-1, top-5 and how often the candidate SIRIUS ranks first is
 correct, which can differ from top-1 when scores tie (it has no weights, so no
 posterior or log-loss). It takes `--config`, `--db`,
@@ -368,22 +370,19 @@ for a metric over no Features):
 
 After the modes, the report gives:
 
-- the fitted ρ (`rho`) per Ionization mode, and one ρ over both modes for the
-  MRF, which takes a single value. Each is fitted on all unseen Features'
-  held-out likelihood ratios at once, and none is used in the comparison, which
-  uses the ρ of each mode and fold. Read ρ as a lower bound for field data, not an estimate: ground
-  truth structures are library compounds, which SIRIUS's structure databases are
-  more likely to contain;
-- where the truth sits under the likelihood ratio and under the conditional
+- the fitted ρ (`rho`) per Ionization mode, fitted on all unseen Features'
+  held-out likelihood ratios at once. It is not used in the comparison, which
+  uses the ρ of each mode and fold;
+- where the truth sits under the likelihood ratio and under the reduced
   logit: for every unseen Feature with a
   correct assignment, one point x = ln(LR / max LR), LR = g1 / g0, and y = u −
-  max u, the conditional logit's score, both against the Feature's own candidates (with several correct
+  max u, the reduced logit's score, both against the Feature's own candidates (with several correct
   candidates, the best-weighted one under each of the two). Both are ≤ 0, and 0
   means that weighting ranks the truth first. The report gives the share of
   points above, on (|y − x| ≤ 1e-9) and below the identity line y = x, per
   Ionization mode and overall, with n and the number of non-finite points (a
   density that underflowed) left out; a mode with no points shows `n/a`.
-  **Above** favours the conditional logit: it puts the truth closer to the top
+  **Above** favours the reduced logit: it puts the truth closer to the top
   than the likelihood ratio does. On means both rank it equally, typically both first.
   The shares only say how the truth ranks: the normalization by the Feature's
   best candidate removes each weighting's absolute scale, which is what
@@ -399,20 +398,19 @@ After the modes, the report gives:
   of about 1.5–2.3 in the 600 Da and above bands, measured over seen and unseen
   Features together, is the accepted bias of fitting on score alone; a mean far
   outside that, or one in the <600 Da band far from 1, is a problem;
-- the two checks of the conditional logit against the likelihood ratio, per
+- the two checks of the reduced logit against the likelihood ratio, per
   Ionization mode, on unseen held-out Features, each printed as `pass` or `FAIL`
   with its numbers:
-  1. the 95% interval of the log-loss difference, conditional logit minus
+  1. the 95% interval of the log-loss difference, reduced logit minus
      likelihood ratio, lies entirely below zero. The interval comes from 2,000
      seeded bootstrap resamples of the true InChIKeys, each drawn with all its
      Features, so repeated Features of one molecule do not narrow it;
-  2. the conditional logit's mean rank-1 posterior is within 0.02 of the
+  2. the reduced logit's mean rank-1 posterior is within 0.02 of the
      fraction of rank-1 candidates that is correct.
 
-  The conditional logit wins only if both checks pass in both Ionization modes,
-  and the report says whether it does. The reduced logit is not checked. The exit
-  status does not depend on the outcome, and switching calibration stays a human
-  decision.
+  The reduced logit wins only if both checks pass in both Ionization modes,
+  and the report says whether it does. The conditional logit is not checked. The
+  exit status does not depend on the outcome.
 
 A progress bar over the scored candidate rows goes to stderr, so stdout stays the report. The same data and seed give an identical report. Fewer than 5 distinct true
 InChIKeys fails the run. So does a training split whose unseen Features leave an
