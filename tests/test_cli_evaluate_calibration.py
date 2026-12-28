@@ -215,8 +215,7 @@ def test_prints_seen_and_unseen_apart_per_mode_and_leaves_the_database_and_direc
         assert (
             f"Seen Features, {mode} mode: 5 (4 with a correct assignment, 1 without)"
         ) in result.output
-    assert "rho, both modes" in result.output
-    assert "lower bound" in result.output
+    assert "both modes" not in result.output
     shares_rows = {
         line.split()[0]: line.split()[1:]
         for line in result.output.splitlines()
@@ -361,7 +360,7 @@ def test_figure_has_a_no_data_panel_for_a_mode_without_points() -> None:
     assert low < -3.0 and high > 0.0
     assert "probability" not in positive.get_xlabel() + positive.get_ylabel()
     assert "likelihood ratio" in positive.get_xlabel()
-    assert "conditional logit" in positive.get_ylabel()
+    assert "reduced logit" in positive.get_ylabel()
     figure.savefig(io.BytesIO(), format="png")
 
 
@@ -397,7 +396,7 @@ def _mode_report(**overrides: object) -> ModeReport:
         "fold_rho": (1.1, 1.3),
         "rho": 1.25,
         "unseen": _population(
-            conditional_logit=_method_report(mean_rank_1_posterior=0.385)
+            reduced_logit=_method_report(mean_rank_1_posterior=0.385)
         ),
         "seen": _population(),
         "log_loss_difference": LogLossDifference(-0.16, -0.2, -0.12),
@@ -414,7 +413,6 @@ def _report(
     return CalibrationReport(
         folds=5,
         modes=modes,
-        pooled_rho=1.5,
         truth_points=truth_points,
         mass_bands=mass_bands,
     )
@@ -465,13 +463,13 @@ def test_report_prints_each_population_s_metrics_and_the_fitted_rho() -> None:
         assert cells(label, seen) == ["n/a"] * 4
     assert cells("fold 2", lines) == ["rho", "1.3"]
     assert cells("rho, negative mode", lines) == ["1.25"]
-    assert cells("rho, both modes", lines) == ["1.5"]
+    assert not any(line.startswith("rho, both modes") for line in lines)
 
 
 def _with_rank_1_posterior(mean: float) -> dict[str, PopulationReport]:
-    """Overrides of `_mode_report`: the conditional logit's, against 0.375 correct."""
+    """Overrides of `_mode_report`: the reduced logit's, against 0.375 correct."""
     method = _method_report(mean_rank_1_posterior=mean)
-    return {"unseen": _population(conditional_logit=method)}
+    return {"unseen": _population(reduced_logit=method)}
 
 
 def _check_lines(output: str) -> dict[str, str]:
@@ -497,7 +495,7 @@ def test_report_prints_each_check_with_its_numbers_and_a_win_when_all_pass() -> 
         assert number in checks["check 1, negative mode"]
     for number in ("0.3850", "0.3750", "+0.01"):
         assert number in checks["check 2, negative mode"]
-    assert "The conditional logit wins" in output
+    assert "The reduced logit wins" in output
     assert "does not win" not in output
 
 
@@ -527,8 +525,8 @@ def test_report_prints_no_win_when_one_check_fails_in_one_mode(
         label for label, line in _check_lines(output).items() if line.startswith("FAIL")
     ]
     assert failed == [f"check {check}, {mode} mode"]
-    assert "The conditional logit does not win" in output
-    assert "The conditional logit wins" not in output
+    assert "The reduced logit does not win" in output
+    assert "The reduced logit wins" not in output
 
 
 def test_report_prints_identity_shares_per_mode_and_n_a_for_a_mode_without_points() -> (

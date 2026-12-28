@@ -133,7 +133,6 @@ def test_rho_rises_with_the_share_of_features_without_a_correct_assignment() -> 
     for few_mode, many_mode in zip(few.modes, many.modes, strict=True):
         assert many_mode.rho > few_mode.rho
         assert np.mean(many_mode.fold_rho) > np.mean(few_mode.fold_rho)
-    assert many.pooled_rho > few.pooled_rho
 
 
 def _gaussian_features(
@@ -192,7 +191,6 @@ def test_rho_is_the_unknown_weight_per_candidate_of_each_mode() -> None:
         assert np.isclose(mode.rho, expected, rtol=0.2)
         for fitted in mode.fold_rho:
             assert np.isclose(fitted, expected, rtol=0.3)
-    assert negative.rho < report.pooled_rho < positive.rho
 
 
 def test_log_loss_on_many_candidates_matches_the_true_likelihood_ratio() -> None:
@@ -329,7 +327,7 @@ def test_the_logit_has_the_lower_log_loss_when_only_confidence_scores_separate_r
     report = evaluate_calibration(_confidence_score_features(), seed=0)
 
     for mode in report.modes:
-        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        logit, ratio = mode.unseen.reduced_logit, mode.unseen.likelihood_ratio
         assert logit.log_loss < ratio.log_loss - 0.2
         assert (
             abs(logit.mean_rank_1_posterior - mode.unseen.sirius.rank_1_correct) < 0.05
@@ -347,7 +345,7 @@ def test_a_feature_with_a_minus_infinity_confidence_score_gets_finite_probabilit
 
     assert all(point.is_finite for point in report.truth_points)
     for mode in report.modes:
-        logit = mode.unseen.conditional_logit
+        logit = mode.unseen.reduced_logit
         assert np.isfinite(logit.log_loss)
         assert 0.0 <= logit.mean_rank_1_posterior <= 1.0
         assert 0.0 <= logit.mean_unknown_posterior <= 1.0
@@ -369,7 +367,7 @@ def test_a_minus_infinity_score_is_not_a_very_low_score() -> None:
     report = evaluate_calibration(features, seed=0)
 
     for mode in report.modes:
-        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        logit, ratio = mode.unseen.reduced_logit, mode.unseen.likelihood_ratio
         assert logit.log_loss < ratio.log_loss - 0.2
 
 
@@ -402,7 +400,7 @@ def test_truth_points_off_the_identity_line_lie_above_it_when_the_logit_promotes
         mode.unseen.n_listed for mode in report.modes
     )
     for mode in report.modes:
-        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        logit, ratio = mode.unseen.reduced_logit, mode.unseen.likelihood_ratio
         assert logit.top_1 > ratio.top_1 + 0.2
     for key in ("positive", "negative", "overall"):
         shares = report.identity_shares[key]
@@ -439,7 +437,6 @@ def test_ion_mass_does_not_change_the_likelihood_ratio_s_results() -> None:
         assert after.unseen.likelihood_ratio == before.unseen.likelihood_ratio
         assert after.fold_rho == before.fold_rho
         assert after.rho == before.rho
-    assert base.pooled_rho == shifted.pooled_rho
 
 
 def _features_with_unlisted_ones_marked_by(signal: str) -> list[EvalFeature]:
@@ -508,7 +505,22 @@ def test_ion_mass_and_expansive_search_do_not_change_the_reduced_logit_s_results
 
     for left, right in zip(with_signal.modes, without.modes, strict=True):
         assert left.unseen.reduced_logit == right.unseen.reduced_logit
+        assert left.log_loss_difference == right.log_loss_difference
         assert left.unseen.conditional_logit != right.unseen.conditional_logit
+    assert with_signal.truth_points == without.truth_points
+
+
+def test_a_gain_of_the_conditional_logit_alone_is_no_win() -> None:
+    """Only ion mass tells the unlisted truths, which the reduced logit does not read."""
+    report = evaluate_calibration(
+        _features_with_unlisted_ones_marked_by("ion mass"), seed=0
+    )
+
+    for mode in report.modes:
+        full, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        assert full.log_loss < ratio.log_loss - 0.2
+        assert not mode.log_loss_check_passes
+    assert not report.reduced_logit_wins
 
 
 def test_the_reduced_logit_still_uses_the_confidence_scores() -> None:
@@ -540,7 +552,7 @@ def test_the_logit_wins_when_both_checks_pass_in_both_modes() -> None:
         assert mode.log_loss_difference.upper < 0
         assert mode.log_loss_check_passes
         assert mode.rank_1_check_passes
-    assert report.conditional_logit_wins
+    assert report.reduced_logit_wins
 
 
 def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
@@ -549,7 +561,7 @@ def test_the_log_loss_check_fails_when_the_logit_gains_nothing() -> None:
     for mode in report.modes:
         assert mode.log_loss_difference.upper > 0
         assert not mode.log_loss_check_passes
-    assert not report.conditional_logit_wins
+    assert not report.reduced_logit_wins
 
 
 def _one_molecule_with_half_the_features() -> list[EvalFeature]:
@@ -583,9 +595,9 @@ def test_the_rank_1_check_fails_when_the_mean_posterior_is_off_the_fraction_corr
 
     for mode in report.modes:
         assert mode.unseen.sirius.rank_1_correct == 0.5
-        assert abs(mode.unseen.conditional_logit.mean_rank_1_posterior - 0.5) > 0.02
+        assert abs(mode.unseen.reduced_logit.mean_rank_1_posterior - 0.5) > 0.02
         assert not mode.rank_1_check_passes
-    assert not report.conditional_logit_wins
+    assert not report.reduced_logit_wins
 
 
 @pytest.mark.parametrize("failing", ["positive", "negative"])
@@ -599,7 +611,7 @@ def test_one_failing_mode_prevents_a_win(failing: str) -> None:
 
     passes = {mode.ionization_mode: mode.checks_pass for mode in report.modes}
     assert passes == {passing: True, failing: False}
-    assert not report.conditional_logit_wins
+    assert not report.reduced_logit_wins
 
 
 def test_the_log_loss_difference_is_the_logit_s_less_the_likelihood_ratio_s() -> None:
@@ -608,7 +620,7 @@ def test_the_log_loss_difference_is_the_logit_s_less_the_likelihood_ratio_s() ->
     )
 
     for mode in report.modes:
-        logit, ratio = mode.unseen.conditional_logit, mode.unseen.likelihood_ratio
+        logit, ratio = mode.unseen.reduced_logit, mode.unseen.likelihood_ratio
         difference = mode.log_loss_difference
         assert np.isclose(difference.mean, logit.log_loss - ratio.log_loss)
         assert difference.lower < difference.mean < difference.upper
@@ -676,7 +688,6 @@ def test_the_scores_of_seen_features_do_not_change_the_results_on_unseen_ones(
         assert after.fold_rho == before.fold_rho
         assert after.rho == before.rho
         assert after.seen != before.seen
-    assert moved.pooled_rho == base.pooled_rho
     assert moved.truth_points == base.truth_points
     assert moved.mass_bands == base.mass_bands
 
