@@ -10,7 +10,7 @@ side by side to stdout, per Ionization mode and for seen and unseen Features
 apart, with the fitted rho (the likelihood ratio's unknown weight per
 candidate) and where each unseen held-out truth sits under the likelihood ratio
 and the reduced logit (above, on or below y = x). It ends with whether the
-reduced logit, the method calibration is to use (ADR 0008), passes its two
+reduced logit, the method calibration uses (ADR 0008), passes its two
 checks against the likelihood ratio, which does not change the exit status.
 The conditional logit is printed for reference. Everything is fitted on
 unseen Features only. The DB is opened read-only, and no calibration model is
@@ -500,7 +500,9 @@ def main(
             training_structure_checksums(config), TRAINING_STRUCTURES_CACHE_DIR
         )
         features = ground_truth_features(
-            _read_ground_truth(config.db_path), training_molecules
+            _read_ground_truth(config.db_path),
+            training_molecules,
+            require_expansive_search=True,
         )
         if not features:
             raise NoGroundTruthDataError(_NO_GROUND_TRUTH)

@@ -13,8 +13,8 @@ where it needs what a real fit does.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -26,6 +26,7 @@ from annotate_helpers import (
     TWO_EXTRACT_CSV,
     aligned_feature,
     fake_sirius_for,
+    field_fake,
     forbid_sirius,
     insert_calibration_model,
     invoke,
@@ -42,23 +43,18 @@ from db_helpers import add_formula_candidate
 from ground_truth_helpers import SEEN_INCHIKEYS, seeded_db
 from ground_truth_helpers import write_config as write_fit_config
 from PySirius import DataQuality
-from PySirius import FormulaCandidate as SiriusFormulaCandidate
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities import cli_fit_calibration
 from feature_probabilities.adduct import ADDUCTS
+from feature_probabilities.calibration_eval import evaluate_calibration
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.ground_truth_features import (
+    GroundTruthCandidate,
+    GroundTruthFeature,
     ground_truth_features,
     read_ground_truth_logit_rows,
-)
-from feature_probabilities.logit import (
-    LogitCandidate,
-    LogitFeature,
-    fit_logit,
-    logit_inputs,
-    weigh,
 )
 from feature_probabilities.schema import (
     SLOT_NPC_PATHWAY,
@@ -603,6 +599,7 @@ def test_sirius_version_mismatch_fails_fast_with_nonzero_exit(
 
     db_path = tmp_path / "db" / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
+    seed_calibration_model(db_path)
 
     result = invoke(config_path, mzml_dir, csv_path)
 
@@ -656,29 +653,26 @@ def test_missing_metadata_csv_fails_fast_with_nonzero_exit(
     assert "does-not-exist.csv" in result.output
 
 
-def test_without_a_calibration_model_nothing_is_analysed(
+def test_without_a_calibration_model_sirius_is_never_started(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
+    forbid_sirius(monkeypatch)
     config_path = write_config(tmp_path, tmp_path / "database.duckdb")
 
     result = invoke(config_path, mzml_dir, csv_path)
 
     assert result.exit_code == 1, result.output
     assert "Run fit-calibration first" in result.output
-    assert fake.import_spectra_calls == []
 
 
-def test_an_unknown_calibration_model_id_fails_before_anything_is_analysed(
+def test_an_unknown_calibration_model_id_fails_before_sirius_is_started(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML"])
     csv_path = write_csv(tmp_path)
-    fake = fake_sirius_for()
-    patch_seams(monkeypatch, fake=fake)
+    forbid_sirius(monkeypatch)
     db_path = tmp_path / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
     unknown = seed_calibration_model(db_path) + 1
@@ -690,7 +684,6 @@ def test_an_unknown_calibration_model_id_fails_before_anything_is_analysed(
     assert result.exit_code == 1, result.output
     assert f"No calibration model with id {unknown}" in result.output
     assert "fit-calibration" in result.output
-    assert fake.import_spectra_calls == []
 
 
 def test_db_flag_overrides_the_config_files_db_path(
@@ -1158,42 +1151,6 @@ def test_without_smoke_test_a_missing_input_flag_is_reported_before_the_config(
     assert "--mzml-dir" in result.output
 
 
-def _field_fake(features: dict[str, tuple[float | None, list[tuple[float, float]]]]):
-    """A `FakeSirius` over `features`: each id's Confidence score and candidates.
-
-    A candidate is its (CSI:FingerID score, normalized SIRIUS score), best
-    first, so the position gives its rank and its InChIKey.
-    """
-    fake = FakeSirius(default_features=[], default_results=[])
-    for feature_id, (confidence_score, candidates) in features.items():
-        feature = aligned_feature(feature_id, confidence_score=confidence_score)
-        fake.default_features.append(feature)
-        for position, (csi_score, formula_score) in enumerate(candidates, start=1):
-            formula_id = f"formula-{position}"
-            fake.default_results.append(
-                FeatureStructureCandidate(
-                    feature=feature,
-                    candidate=structure_candidate(chr(64 + position) * 14).model_copy(
-                        update={
-                            "csi_score": csi_score,
-                            "rank": position,
-                            "formula_id": formula_id,
-                        }
-                    ),
-                )
-            )
-            fake.default_formula_candidates[feature_id, formula_id] = (
-                SiriusFormulaCandidate(
-                    formula_id=formula_id,
-                    molecular_formula="C2H6O",
-                    adduct="[M+H]+",
-                    rank=position,
-                    sirius_score_normalized=formula_score,
-                )
-            )
-    return fake
-
-
 def _annotate_and_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_path: Path, fake: FakeSirius
 ) -> pd.DataFrame:
@@ -1229,50 +1186,51 @@ def test_the_exported_values_give_the_posteriors_of_the_reduced_logit(
         "b": (0.2, [(0.5, 0.6), (0.4, 0.4)]),
     }
 
-    df = _annotate_and_export(tmp_path, monkeypatch, config_path, _field_fake(fields))
+    df = _annotate_and_export(tmp_path, monkeypatch, config_path, field_fake(fields))
 
-    posteriors = []
-    for _, of_feature in df.groupby("external_feature_id"):
-        ratios = np.exp(of_feature["log_evidence_ratio"].to_numpy())
-        posteriors.extend(ratios / (len(ratios) + ratios.sum()))
-
-    # The evaluation's own weighting, fitted on the same unseen Features.
+    # The evaluation, on the same unseen Features. They share four true
+    # InChIKeys and the field Feature, added as a seen one, has a fifth: its
+    # fold holds nothing else, so its weighting is fitted on all of them.
     with open_db(db_path) as session:
         ground_truth = ground_truth_features(
             read_ground_truth_logit_rows(session),
             {key for keys in SEEN_INCHIKEYS.values() for key in keys},
         )
-    unseen = [f for f in ground_truth if f.ionization_mode == "positive" and not f.seen]
-    model = fit_logit(
-        logit_inputs("positive", unseen).reduced(),
-        np.array([c.correct for f in unseen for c in f.candidates]),
-        training=np.ones(len(unseen), dtype=np.bool_),
-    )
-    inputs = logit_inputs(
-        "positive",
-        [
-            LogitFeature(
-                confidence_score_exact=confidence_score,
-                confidence_score_approximate=confidence_score,
-                expansive_search=False,
-                candidates=tuple(
-                    LogitCandidate(151.0, csi_score, rank, formula_score)
-                    for rank, (csi_score, formula_score) in enumerate(candidates, 1)
-                ),
-            )
-            for confidence_score, candidates in fields.values()
-        ],
-    ).reduced()
-    rows = SimpleNamespace(
-        first=inputs.first,
-        feature=inputs.feature,
-        listed=np.zeros(len(inputs.first), dtype=np.bool_),
-        correct=np.zeros(len(inputs.feature), dtype=np.bool_),
-    )
-    expected = weigh(rows, *model.score(inputs)).candidate_posteriors()
-    assert posteriors == pytest.approx(expected.tolist())
-    # The ground truth teaches that the higher CSI:FingerID score is the truth.
-    assert posteriors[0] > posteriors[1] > posteriors[2]
+    unseen = [f for f in ground_truth if not f.seen]
+    unseen = [replace(f, true_inchikey=f"UNSEEN{i % 4}") for i, f in enumerate(unseen)]
+
+    for feature_id, (confidence_score, candidates) in fields.items():
+        field = GroundTruthFeature(
+            confidence_score_exact=confidence_score,
+            confidence_score_approximate=confidence_score,
+            expansive_search=False,
+            candidates=tuple(
+                GroundTruthCandidate(151.0, csi_score, rank, formula_score, False)
+                for rank, (csi_score, formula_score) in enumerate(candidates, 1)
+            ),
+            true_inchikey="FIELD",
+            ionization_mode="positive",
+            seen=True,
+        )
+        positive, _ = evaluate_calibration([*unseen, field], seed=0).modes
+        evaluated = positive.seen.reduced_logit
+
+        of_feature = df[df["external_feature_id"] == feature_id]
+        ratios = np.exp(of_feature["log_evidence_ratio"].to_numpy())
+        total = len(ratios) + ratios.sum()
+        posteriors = ratios / total
+        assert evaluated.mean_rank_1_posterior == pytest.approx(posteriors[0])
+        assert evaluated.mean_unknown_posterior == pytest.approx(len(ratios) / total)
+        # Every candidate's posterior, as the reliability bins hold them.
+        for in_bin in evaluated.reliability:
+            exported = posteriors[
+                (posteriors >= in_bin.lower) & (posteriors < in_bin.upper)
+            ]
+            assert len(exported) == in_bin.count
+            if in_bin.count:
+                assert in_bin.mean_posterior == pytest.approx(exported.mean())
+        # The ground truth teaches that the higher CSI:FingerID score is the truth.
+        assert list(posteriors) == sorted(posteriors, reverse=True)
 
 
 @pytest.mark.usefixtures("cached_training_structures")
@@ -1297,7 +1255,7 @@ def test_a_higher_confidence_score_raises_the_rank_1_candidates_value(
         tmp_path,
         monkeypatch,
         config_path,
-        _field_fake({"high": (0.9, candidates), "low": (0.1, candidates)}),
+        field_fake({"high": (0.9, candidates), "low": (0.1, candidates)}),
     )
 
     rank_1 = df[df["rank"] == 1].set_index("external_feature_id")
@@ -1313,7 +1271,7 @@ def test_a_minus_infinity_confidence_score_gives_finite_values(
     db_path = tmp_path / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
     seed_calibration_model(db_path)
-    fake = _field_fake({"a": (-math.inf, [(-100.0, 0.7), (-120.0, 0.3)])})
+    fake = field_fake({"a": (-math.inf, [(-100.0, 0.7), (-120.0, 0.3)])})
 
     df = _annotate_and_export(tmp_path, monkeypatch, config_path, fake)
 
@@ -1339,7 +1297,7 @@ def test_a_feature_lacking_a_logit_input_fails_its_file_and_the_batch_goes_on(
     mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML", "EX-002.mzML"])
     csv_path = write_csv(tmp_path, TWO_EXTRACT_CSV)
     fake = fake_sirius_for()
-    lacking = _field_fake({"a": (confidence_score, [(-100.0, formula_score)])})
+    lacking = field_fake({"a": (confidence_score, [(-100.0, formula_score)])})
     bad_file = mzml_dir / "EX-001.mzML"
     fake.canned_features[bad_file] = lacking.default_features
     fake.canned_results[bad_file] = lacking.default_results
@@ -1369,11 +1327,26 @@ def test_a_feature_without_structure_candidates_needs_no_confidence_score(
     db_path = tmp_path / "database.duckdb"
     config_path = write_config(tmp_path, db_path)
     seed_calibration_model(db_path)
-    fake = _field_fake({"a": (0.8, [(-100.0, 0.7)]), "empty": (None, [])})
+    fake = field_fake({"a": (0.8, [(-100.0, 0.7)]), "empty": (None, [])})
 
     df = _annotate_and_export(tmp_path, monkeypatch, config_path, fake)
 
     assert list(df["external_feature_id"]) == ["a"]
+
+
+def test_a_feature_without_an_expansive_search_state_is_calibrated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "database.duckdb"
+    config_path = write_config(tmp_path, db_path)
+    seed_calibration_model(db_path)
+    fake = field_fake(
+        {"a": (0.8, [(-100.0, 0.7), (-120.0, 0.3)])}, expansive_search_state=None
+    )
+
+    df = _annotate_and_export(tmp_path, monkeypatch, config_path, fake)
+
+    assert list(df["log_evidence_ratio"]) == pytest.approx([math.log(2)] * 2)
 
 
 def test_the_run_summary_counts_calibration_results(

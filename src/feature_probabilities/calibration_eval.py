@@ -35,7 +35,7 @@ above the identity line y = x means the reduced logit puts the truth
 closer to the top than the likelihood ratio does.
 
 Two checks per Ionization mode, on unseen held-out Features, say whether the
-reduced logit, the method calibration is to use (ADR 0008), beats the
+reduced logit, the method calibration uses (ADR 0008), beats the
 likelihood ratio (:class:`ModeReport`,
 :attr:`CalibrationReport.reduced_logit_wins`). They decide nothing by themselves.
 The conditional logit is reported for reference only.
@@ -57,6 +57,7 @@ from feature_probabilities.groundtruth import (
 )
 from feature_probabilities.kde import fit_stratified_kdes
 from feature_probabilities.logit import (
+    CandidateTruth,
     LogitInputs,
     Weights,
     fit_logit,
@@ -374,7 +375,7 @@ def _assignment_rows(
 
 
 @dataclass(frozen=True, slots=True)
-class _ModeRows:
+class _ModeRows(CandidateTruth):
     """One Ionization mode's Features, their candidates flattened into arrays.
 
     `fold`, `true_inchikey`, `seen`, `size`, `first`, `rank_1` and `listed`
@@ -391,13 +392,9 @@ class _ModeRows:
     true_inchikey: NDArray[np.str_]
     seen: NDArray[np.bool_]
     size: NDArray[np.intp]
-    first: NDArray[np.intp]
     rank_1: NDArray[np.intp]
-    listed: NDArray[np.bool_]
-    feature: NDArray[np.intp]
     csi_score: NDArray[np.float64]
     ion_mass: NDArray[np.float64]
-    correct: NDArray[np.bool_]
 
 
 def _mode_rows(

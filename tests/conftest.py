@@ -34,6 +34,7 @@ from PySirius import SiriusSDK
 from feature_probabilities import (
     cli_evaluate_calibration,
     cli_fit_calibration,
+    logit,
     training_molecules,
 )
 from feature_probabilities.schema import ADDUCT_TYPE, Base
@@ -148,6 +149,17 @@ def cached_training_structures(
         raise OSError(f"no network in tests: {url}")
 
     monkeypatch.setattr(training_molecules.urllib.request, "urlopen", no_network)
+
+
+@pytest.fixture
+def unconverging_logit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop every logit's optimiser after one iteration, before it converges."""
+    minimize = logit.minimize
+
+    def one_iteration(*args: object, **kwargs: object) -> object:
+        return minimize(*args, **kwargs, options={"maxiter": 1})
+
+    monkeypatch.setattr(logit, "minimize", one_iteration)
 
 
 @pytest.fixture

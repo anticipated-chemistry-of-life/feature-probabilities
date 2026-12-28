@@ -6,7 +6,7 @@ here: the same rows, deduplication and split into seen and unseen.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Select, select
@@ -129,33 +129,32 @@ def read_ground_truth_logit_rows(session: Session) -> list[GroundTruthLogitRow]:
 
 
 def _ground_truth_feature(
-    rows: Sequence[GroundTruthLogitRow], *, seen: bool
+    rows: Sequence[GroundTruthLogitRow],
+    *,
+    seen: bool,
+    require_expansive_search: bool,
 ) -> GroundTruthFeature:
     """The Feature whose candidates `rows` holds."""
     first = rows[0]
-    feature = logit_feature(rows)
+    feature = logit_feature(rows, require_expansive_search=require_expansive_search)
+    of_feature = {f.name: getattr(feature, f.name) for f in fields(feature)}
+    of_feature["candidates"] = tuple(
+        GroundTruthCandidate(**asdict(candidate), correct=is_correct_assignment(row))
+        for row, candidate in zip(rows, feature.candidates, strict=True)
+    )
     return GroundTruthFeature(
+        **of_feature,
         true_inchikey=first.true_inchikey,
         ionization_mode=first.ionization_mode,
         seen=seen,
-        confidence_score_exact=feature.confidence_score_exact,
-        confidence_score_approximate=feature.confidence_score_approximate,
-        expansive_search=feature.expansive_search,
-        candidates=tuple(
-            GroundTruthCandidate(
-                ion_mass=candidate.ion_mass,
-                csi_score=candidate.csi_score,
-                rank=candidate.rank,
-                formula_candidate_score=candidate.formula_candidate_score,
-                correct=is_correct_assignment(row),
-            )
-            for row, candidate in zip(rows, feature.candidates, strict=True)
-        ),
     )
 
 
 def ground_truth_features(
-    rows: Iterable[GroundTruthLogitRow], training_molecules: AbstractSet[str]
+    rows: Iterable[GroundTruthLogitRow],
+    training_molecules: AbstractSet[str],
+    *,
+    require_expansive_search: bool = False,
 ) -> list[GroundTruthFeature]:
     """The deduplicated Features of `rows`, each with its candidates.
 
@@ -166,6 +165,8 @@ def ground_truth_features(
     `groundtruth.incorrect_assignment_rows` keeps. A Feature without
     candidates has no row, so it never appears. Ordered by feature id, and
     each Feature's candidates by InChIKey, whatever `rows`' order.
+    `require_expansive_search` for the conditional logit, the only one that
+    reads the Expansive search state.
 
     Raises:
         MissingLogitInputError: a kept Feature has a NULL among the inputs of the
@@ -181,7 +182,9 @@ def ground_truth_features(
             by_feature.setdefault(row.feature_id, []).append(row)
     return [
         _ground_truth_feature(
-            feature_rows, seen=feature_rows[0].true_inchikey in training_molecules
+            feature_rows,
+            seen=feature_rows[0].true_inchikey in training_molecules,
+            require_expansive_search=require_expansive_search,
         )
         for feature_rows in by_feature.values()
     ]

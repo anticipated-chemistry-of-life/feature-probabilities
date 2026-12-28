@@ -9,9 +9,18 @@ from __future__ import annotations
 import hashlib
 from typing import TYPE_CHECKING
 
+import pandas as pd
 import pytest
 import sqlalchemy as sa
+from annotate_helpers import (
+    field_fake,
+    invoke,
+    patch_seams,
+    write_csv,
+    write_mzml_dir,
+)
 from click.testing import CliRunner, Result
+from db_helpers import CALIBRATION_TABLES, drop_calibration_tables
 from ground_truth_helpers import (
     SEEN_INCHIKEYS,
     TRAINING_LISTS,
@@ -21,7 +30,7 @@ from ground_truth_helpers import (
 )
 from sqlalchemy.orm import Session
 
-from feature_probabilities import cli_evaluate_calibration, logit
+from feature_probabilities import cli_evaluate_calibration
 from feature_probabilities.adduct import ADDUCTS
 from feature_probabilities.cli_fit_calibration import main
 from feature_probabilities.schema import (
@@ -29,7 +38,6 @@ from feature_probabilities.schema import (
     Annotation,
     Base,
     CalibrationModel,
-    CalibrationResult,
     Feature,
     Molecule,
     SiriusRun,
@@ -95,16 +103,6 @@ def _candidates(session: Session, feature: Feature) -> list[tuple[Annotation, st
     ]
 
 
-_DERIVED_TABLES = (CalibrationResult.__table__, CalibrationModel.__table__)
-
-
-def _drop_calibration_tables(db_path: Path) -> None:
-    """Make the database one written before these tables existed."""
-    engine = sa.create_engine(f"duckdb:///{db_path}")
-    Base.metadata.drop_all(engine, tables=list(_DERIVED_TABLES))
-    engine.dispose()
-
-
 def _sirius_rows(db_path: Path) -> dict[str, list[tuple[object, ...]]]:
     engine = sa.create_engine(f"duckdb:///{db_path}")
     with engine.connect() as connection:
@@ -113,7 +111,7 @@ def _sirius_rows(db_path: Path) -> dict[str, list[tuple[object, ...]]]:
                 sa.select(table).order_by(*table.primary_key.columns)
             ).all()
             for table in Base.metadata.sorted_tables
-            if table not in _DERIVED_TABLES
+            if table not in CALIBRATION_TABLES
         }
     engine.dispose()
     return rows
@@ -138,7 +136,6 @@ def test_stores_one_model_and_summarises_the_features_of_each_ionization_mode(
             "with_correct_assignment": 12,
             "without_correct_assignment": 3,
         }
-        assert model.fitted_logits[mode]["candidate_weights"]
     assert model.fitted_at is not None
     assert model.training_structure_checksums == {
         str(predictor): hashlib.sha256(content).hexdigest()
@@ -168,7 +165,7 @@ def test_a_database_made_before_the_calibration_tables_gets_a_model_keeping_ever
     tmp_path: Path,
 ) -> None:
     config_path, db_path = seeded_db(tmp_path)
-    _drop_calibration_tables(db_path)
+    drop_calibration_tables(db_path)
     stored = _sirius_rows(db_path)
 
     result = _fit(config_path)
@@ -182,7 +179,7 @@ def test_evaluate_calibration_reads_a_database_without_the_calibration_tables(
     tmp_path: Path,
 ) -> None:
     config_path, db_path = seeded_db(tmp_path)
-    _drop_calibration_tables(db_path)
+    drop_calibration_tables(db_path)
     before = db_path.read_bytes()
 
     result = CliRunner().invoke(
@@ -193,8 +190,29 @@ def test_evaluate_calibration_reads_a_database_without_the_calibration_tables(
     assert db_path.read_bytes() == before
 
 
-def test_the_model_depends_on_the_unseen_features_alone(tmp_path: Path) -> None:
+_BOTH_MODES_CSV = """sample_id,filename,taxon_scientific_name,ionization_mode,instrument_model
+EX-001,EX-001.mzML,Panthera leo,positive,LC-MS QExactive Plus
+EX-002,EX-002.mzML,Panthera leo,negative,LC-MS QExactive Plus
+"""
+
+
+def test_the_values_of_a_field_feature_depend_on_the_unseen_features_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config_path, db_path = seeded_db(tmp_path)
+    mzml_dir = write_mzml_dir(tmp_path, ["EX-001.mzML", "EX-002.mzML"])
+    csv_path = write_csv(tmp_path, _BOTH_MODES_CSV)
+    patch_seams(monkeypatch, fake=field_fake({"a": (0.8, [(0.9, 0.7), (0.3, 0.2)])}))
+    export_path = tmp_path / "export.csv"
+
+    def fit_and_calibrate() -> list[float]:
+        """The field Features' values under a newly fitted model."""
+        fitted = _fit(config_path)
+        assert fitted.exit_code == 0, fitted.output
+        result = invoke(config_path, mzml_dir, csv_path, "--export", str(export_path))
+        assert result.exit_code == 0, result.output
+        exported = pd.read_csv(export_path).sort_values(["sample_id", "inchikey"])
+        return exported["log_evidence_ratio"].tolist()
 
     def change_seen(session: Session) -> None:
         for mode in ("positive", "negative"):
@@ -203,14 +221,14 @@ def test_the_model_depends_on_the_unseen_features_alone(tmp_path: Path) -> None:
                 for annotation, _ in _candidates(session, feature):
                     annotation.csi_score = -5.0 * annotation.csi_score
 
-    assert _fit(config_path).exit_code == 0
-    assert _fit(config_path).exit_code == 0
+    first = fit_and_calibrate()
+    repeated = fit_and_calibrate()
     _edit(db_path, change_seen)
-    assert _fit(config_path).exit_code == 0
+    after_change = fit_and_calibrate()
 
-    first, repeated, after_change = _models(db_path)
-    assert repeated.fitted_logits == first.fitted_logits
-    assert after_change.fitted_logits == first.fitted_logits
+    assert len(first) == 4
+    assert repeated == first
+    assert after_change == first
 
 
 def test_field_run_features_never_contribute_to_the_fit(tmp_path: Path) -> None:
@@ -292,16 +310,33 @@ def test_a_mode_lacking_a_kind_of_unseen_feature_fails_naming_it_and_stores_no_m
     assert _models(db_path) == []
 
 
+def test_only_the_evaluation_needs_the_expansive_search_state(tmp_path: Path) -> None:
+    config_path, db_path = seeded_db(tmp_path)
+    feature_ids: list[int] = []
+
+    def forget(session: Session) -> None:
+        feature = _features(session, "positive", seen=False)[0]
+        feature.expansive_search_state = None
+        feature_ids.append(feature.feature_id)
+
+    _edit(db_path, forget)
+
+    fitted = _fit(config_path)
+    evaluated = CliRunner().invoke(
+        cli_evaluate_calibration.main, ["--config", str(config_path)]
+    )
+
+    assert fitted.exit_code == 0, fitted.output
+    assert evaluated.exit_code == 1, evaluated.output
+    assert f"Feature {feature_ids[0]} " in evaluated.output
+    assert "Expansive search state" in evaluated.output
+
+
+@pytest.mark.usefixtures("unconverging_logit")
 def test_a_fit_that_does_not_converge_fails_naming_the_mode_and_stores_no_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     config_path, db_path = seeded_db(tmp_path)
-    minimize = logit.minimize
-
-    def one_iteration(*args: object, **kwargs: object) -> object:
-        return minimize(*args, **kwargs, options={"maxiter": 1})
-
-    monkeypatch.setattr(logit, "minimize", one_iteration)
 
     result = _fit(config_path)
 

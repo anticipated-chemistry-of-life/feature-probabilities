@@ -770,7 +770,7 @@ def test_a_mode_without_usable_unseen_features_fails_naming_the_mode(
     assert "generate-groundtruth" in str(error.value)
 
 
-def _evaluation_row(
+def _ground_truth_logit_row(
     feature_id: int, true_inchikey: str, candidate: str, **overrides: float | str | None
 ) -> GroundTruthLogitRow:
     values = {
@@ -793,9 +793,9 @@ def _evaluation_row(
 def test_a_feature_is_seen_for_its_true_structure_not_for_its_candidates() -> None:
     features = ground_truth_features(
         [
-            _evaluation_row(1, "TRAINING", "OTHER"),
-            _evaluation_row(2, "NOVEL", "TRAINING"),
-            _evaluation_row(2, "NOVEL", "NOVEL"),
+            _ground_truth_logit_row(1, "TRAINING", "OTHER"),
+            _ground_truth_logit_row(2, "NOVEL", "TRAINING"),
+            _ground_truth_logit_row(2, "NOVEL", "NOVEL"),
         ],
         frozenset({"TRAINING"}),
     )
@@ -813,7 +813,8 @@ def test_expansive_search_widened_the_search_unless_its_state_is_off(
     state: str, widened: bool
 ) -> None:
     (feature,) = ground_truth_features(
-        [_evaluation_row(1, "TRUE", "TRUE", expansive_search_state=state)], frozenset()
+        [_ground_truth_logit_row(1, "TRUE", "TRUE", expansive_search_state=state)],
+        frozenset(),
     )
 
     assert feature.expansive_search is widened
@@ -830,12 +831,12 @@ def test_expansive_search_widened_the_search_unless_its_state_is_off(
 )
 def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) -> None:
     rows = [
-        _evaluation_row(41, "OTHER", "OTHER"),
-        _evaluation_row(42, "TRUE", "TRUE", **{field: None}),
+        _ground_truth_logit_row(41, "OTHER", "OTHER"),
+        _ground_truth_logit_row(42, "TRUE", "TRUE", **{field: None}),
     ]
 
     with pytest.raises(MissingLogitInputError, match="42") as error:
-        ground_truth_features(rows, frozenset())
+        ground_truth_features(rows, frozenset(), require_expansive_search=True)
 
     assert named in str(error.value)
     assert "41" not in str(error.value)
@@ -843,8 +844,8 @@ def test_a_missing_input_is_an_error_naming_the_feature(field: str, named: str) 
 
 def test_a_missing_input_on_a_feature_the_deduplication_drops_is_no_error() -> None:
     rows = [
-        _evaluation_row(1, "TRUE", "TRUE"),
-        _evaluation_row(2, "TRUE", "TRUE", confidence_score_exact=None),
+        _ground_truth_logit_row(1, "TRUE", "TRUE"),
+        _ground_truth_logit_row(2, "TRUE", "TRUE", confidence_score_exact=None),
     ]
 
     assert len(ground_truth_features(rows, frozenset())) == 1

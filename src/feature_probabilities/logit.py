@@ -16,14 +16,14 @@ Features, whether or not they took part in the fit.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import logit as log_odds
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from numpy.typing import NDArray
 
@@ -70,12 +70,13 @@ class LogitFeature:
     """What the logit reads of one Feature with at least one candidate.
 
     A Confidence score can be -inf. `expansive_search` is whether Expansive
-    search widened its structure search.
+    search widened its structure search, None when the database doesn't say;
+    only the conditional logit reads it.
     """
 
     confidence_score_exact: float
     confidence_score_approximate: float
-    expansive_search: bool
+    expansive_search: bool | None
     candidates: tuple[LogitCandidate, ...]
 
 
@@ -108,14 +109,21 @@ def _present[T](value: T | None, name: str, row: LogitRow) -> T:
     return value
 
 
-def logit_feature(rows: Sequence[LogitRow]) -> LogitFeature:
+def logit_feature(
+    rows: Sequence[LogitRow], *, require_expansive_search: bool = False
+) -> LogitFeature:
     """The Feature whose candidates `rows` holds, candidates in `rows`' order.
+
+    `require_expansive_search` for the conditional logit, the only one that
+    reads the Expansive search state.
 
     Raises:
         MissingLogitInputError: an input of the logit is NULL.
     """
     first = rows[0]
-    state = _present(first.expansive_search_state, "Expansive search state", first)
+    state = first.expansive_search_state
+    if require_expansive_search:
+        state = _present(state, "Expansive search state", first)
     return LogitFeature(
         confidence_score_exact=_present(
             first.confidence_score_exact, "exact Confidence score", first
@@ -123,7 +131,7 @@ def logit_feature(rows: Sequence[LogitRow]) -> LogitFeature:
         confidence_score_approximate=_present(
             first.confidence_score_approximate, "approximate Confidence score", first
         ),
-        expansive_search=state != _EXPANSIVE_SEARCH_OFF,
+        expansive_search=None if state is None else state != _EXPANSIVE_SEARCH_OFF,
         candidates=tuple(
             LogitCandidate(
                 ion_mass=row.ion_mass,
@@ -157,9 +165,12 @@ class LogitInputs:
     intercept, its Feature's `confidence_score` row (log-odds of the exact and
     of the approximate score, an indicator for `-Infinity`), its `best_score`
     row (best CSI:FingerID score) and its `composition` row (ln n_f, ion mass,
-    Expansive search), which the reduced logit does without.
+    Expansive search), which the reduced logit does without. `kind` says which
+    of the two logits these are the inputs of. Expansive search is NaN where
+    unknown.
     """
 
+    kind: Literal["conditional", "reduced"]
     ionization_mode: str
     size: NDArray[np.intp]
     first: NDArray[np.intp]
@@ -172,7 +183,7 @@ class LogitInputs:
 
     def reduced(self) -> LogitInputs:
         """The reduced logit's inputs: these without the `composition` columns."""
-        return replace(self, composition=self.composition[:, :0])
+        return replace(self, kind="reduced", composition=self.composition[:, :0])
 
 
 def _confidence_score_log_odds(score: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -192,6 +203,7 @@ def logit_inputs(ionization_mode: str, features: Sequence[LogitFeature]) -> Logi
     exact = np.array([f.confidence_score_exact for f in features])
     approximate = np.array([f.confidence_score_approximate for f in features])
     return LogitInputs(
+        kind="conditional",
         ionization_mode=ionization_mode,
         size=size,
         first=first,
@@ -215,13 +227,14 @@ def logit_inputs(ionization_mode: str, features: Sequence[LogitFeature]) -> Logi
             [
                 np.log(size),
                 np.array([c.ion_mass for c in candidates])[first],
-                np.array([f.expansive_search for f in features], dtype=np.bool_),
+                np.array([f.expansive_search for f in features], dtype=np.float64),
             ]
         ),
     )
 
 
-class CandidateTruth(Protocol):
+@dataclass(frozen=True, slots=True)
+class CandidateTruth:
     """Which candidates of a run of Features are correct.
 
     `first` and `listed` have one entry per Feature, the position of its first
@@ -291,54 +304,56 @@ def weigh(
 
 
 @dataclass(frozen=True, slots=True)
-class _Truth:
-    first: NDArray[np.intp]
-    feature: NDArray[np.intp]
-    listed: NDArray[np.bool_]
-    correct: NDArray[np.bool_]
+class Scaling:
+    """Mean and spread of each column of one input array, to standardise it by."""
 
+    mean: Sequence[float]
+    spread: Sequence[float]
 
-def _scaling(
-    values: NDArray[np.float64], training: NDArray[np.bool_]
-) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Mean and spread of each column of `values` over the `training` rows.
+    @classmethod
+    def of(cls, values: NDArray[np.float64], training: NDArray[np.bool_]) -> Scaling:
+        """The scaling of `values`' columns over the `training` rows.
 
-    A column that is constant over them gets spread 1, so it is only centred.
-    """
-    sample = values[training]
-    spread = sample.std(axis=0)
-    spread[np.ptp(sample, axis=0) == 0] = 1.0
-    return tuple(sample.mean(axis=0).tolist()), tuple(spread.tolist())
+        A column that is constant over them gets spread 1, so it is only centred.
+        """
+        sample = values[training]
+        spread = sample.std(axis=0)
+        spread[np.ptp(sample, axis=0) == 0] = 1.0
+        return cls(tuple(sample.mean(axis=0).tolist()), tuple(spread.tolist()))
 
-
-def _standardised(
-    values: NDArray[np.float64], mean: Sequence[float], spread: Sequence[float]
-) -> NDArray[np.float64]:
-    return (values - np.asarray(mean)) / np.asarray(spread)
+    def apply(self, values: NDArray[np.float64]) -> NDArray[np.float64]:
+        """`values` with each column standardised."""
+        return (values - np.asarray(self.mean)) / np.asarray(self.spread)
 
 
 @dataclass(frozen=True, slots=True)
 class FittedLogit:
     """A logit's input scaling and weights, free of the Features it was fitted on.
 
-    Each `*_mean` and `*_spread` scales the :class:`LogitInputs` array of the
-    same name; the `composition` ones are empty for a reduced logit. Plain
-    numbers only, so `dataclasses.asdict` gives its JSON form and the
-    constructor takes that back.
+    Each :class:`Scaling` scales the :class:`LogitInputs` array of the same
+    name; the `composition` one is empty for a reduced logit. Plain numbers
+    only, so `dataclasses.asdict` gives its JSON form, which
+    :meth:`from_json` takes back.
     """
 
-    of_candidate_mean: Sequence[float]
-    of_candidate_spread: Sequence[float]
-    confidence_score_mean: Sequence[float]
-    confidence_score_spread: Sequence[float]
-    best_score_mean: Sequence[float]
-    best_score_spread: Sequence[float]
-    composition_mean: Sequence[float]
-    composition_spread: Sequence[float]
+    of_candidate: Scaling
+    confidence_score: Scaling
+    best_score: Scaling
+    composition: Scaling
     #: Weights of the candidate's inputs, in u_j.
     candidate_weights: Sequence[float]
     #: Weights of the Unknown molecule's inputs, intercept first, in z_f.
     unknown_weights: Sequence[float]
+
+    @classmethod
+    def from_json(cls, stored: Mapping[str, Any]) -> FittedLogit:
+        """The logit whose `dataclasses.asdict` is `stored`."""
+        return cls(
+            **{
+                name: Scaling(**value) if isinstance(value, dict) else value
+                for name, value in stored.items()
+            }
+        )
 
     def score(
         self, inputs: LogitInputs
@@ -363,22 +378,14 @@ class FittedLogit:
         self, inputs: LogitInputs
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """The matrices u_j and z_f are linear in, one row per candidate and per Feature."""
-        confidence_score = _standardised(
-            inputs.confidence_score,
-            self.confidence_score_mean,
-            self.confidence_score_spread,
-        )
+        confidence_score = self.confidence_score.apply(inputs.confidence_score)
         of_unknown = np.column_stack(
             [
                 np.ones(len(inputs.size)),
                 confidence_score,
-                _standardised(
-                    inputs.best_score, self.best_score_mean, self.best_score_spread
-                ),
-                _standardised(
-                    inputs.composition[:, : len(self.composition_mean)],
-                    self.composition_mean,
-                    self.composition_spread,
+                self.best_score.apply(inputs.best_score),
+                self.composition.apply(
+                    inputs.composition[:, : len(self.composition.mean)]
                 ),
             ]
         )
@@ -386,14 +393,7 @@ class FittedLogit:
         of_rank_1[inputs.rank_1, 0] = 1.0
         of_rank_1[inputs.rank_1, 1:] = confidence_score
         of_candidate = np.column_stack(
-            [
-                _standardised(
-                    inputs.of_candidate,
-                    self.of_candidate_mean,
-                    self.of_candidate_spread,
-                ),
-                of_rank_1,
-            ]
+            [self.of_candidate.apply(inputs.of_candidate), of_rank_1]
         )
         return of_candidate, of_unknown
 
@@ -415,28 +415,16 @@ def fit_logit(
         LogitNotConvergedError: naming the Ionization mode.
     """
     training_rows = training[inputs.feature]
-    of_candidate_mean, of_candidate_spread = _scaling(
-        inputs.of_candidate, training_rows
-    )
-    confidence_score_mean, confidence_score_spread = _scaling(
-        inputs.confidence_score, training
-    )
-    best_score_mean, best_score_spread = _scaling(inputs.best_score, training)
-    composition_mean, composition_spread = _scaling(inputs.composition, training)
     unweighted = FittedLogit(
-        of_candidate_mean=of_candidate_mean,
-        of_candidate_spread=of_candidate_spread,
-        confidence_score_mean=confidence_score_mean,
-        confidence_score_spread=confidence_score_spread,
-        best_score_mean=best_score_mean,
-        best_score_spread=best_score_spread,
-        composition_mean=composition_mean,
-        composition_spread=composition_spread,
+        of_candidate=Scaling.of(inputs.of_candidate, training_rows),
+        confidence_score=Scaling.of(inputs.confidence_score, training),
+        best_score=Scaling.of(inputs.best_score, training),
+        composition=Scaling.of(inputs.composition, training),
         candidate_weights=(),
         unknown_weights=(),
     )
     of_candidate, of_unknown = unweighted._design(inputs)
-    truth = _Truth(
+    truth = CandidateTruth(
         first=inputs.first,
         feature=inputs.feature,
         listed=np.logical_or.reduceat(correct, inputs.first),
@@ -476,10 +464,9 @@ def fit_logit(
         loss_and_gradient, np.zeros(len(penalty)), jac=True, method="L-BFGS-B"
     )
     if not fitted.success:
-        kind = "conditional" if composition_mean else "reduced"
         raise LogitNotConvergedError(
-            f"The {kind} logit of Ionization mode {inputs.ionization_mode!r} did not "
-            f"converge: {fitted.message}"
+            f"The {inputs.kind} logit of Ionization mode {inputs.ionization_mode!r} "
+            f"did not converge: {fitted.message}"
         )
     return replace(
         unweighted,
