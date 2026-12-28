@@ -1,26 +1,42 @@
 """What the `annotate` and `export-scores` command-line tests share.
 
-`FakeSirius` stands in for SIRIUS. `kde_models` rows point at real, small
-`scipy.stats.gaussian_kde` pickles.
+`FakeSirius` stands in for SIRIUS. Calibration models are hand-built logits
+with identity scaling, so a test knows the values they give. `kde_models` rows
+and their densities, which `export-scores` reads, are written directly.
 """
 
 from __future__ import annotations
 
 import pickle
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 from click.testing import CliRunner, Result
-from PySirius import AlignedFeature, DataQuality, StructureCandidateFormula
+from PySirius import (
+    AlignedFeature,
+    ConfidenceMode,
+    DataQuality,
+    FeatureAnnotations,
+    StructureCandidateFormula,
+)
 from scipy.stats import gaussian_kde
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.cli_annotate import main
 from feature_probabilities.kde import ModeDensities
-from feature_probabilities.schema import KdeModel, create_database
+from feature_probabilities.logit import FittedLogit
+from feature_probabilities.schema import (
+    Annotation,
+    CalibrationDensities,
+    CalibrationModel,
+    KdeModel,
+    create_database,
+)
 from feature_probabilities.sirius import FeatureStructureCandidate
 from feature_probabilities.sirius_fake import FakeSirius
 
@@ -106,7 +122,9 @@ def aligned_feature(
     quality: DataQuality = DataQuality.GOOD,
     *,
     adduct: str = "[M+H]+",
+    confidence_score: float | None = 0.8,
 ) -> AlignedFeature:
+    """A Feature with both Confidence scores at `confidence_score`, None for none."""
     return AlignedFeature(
         aligned_feature_id=feature_id,
         external_feature_id=feature_id,
@@ -114,6 +132,12 @@ def aligned_feature(
         charge=1,
         detected_adducts=[adduct],
         quality=quality,
+        top_annotations=FeatureAnnotations(
+            confidence_exact_match=confidence_score,
+            confidence_approx_match=confidence_score,
+            expansive_search_state=ConfidenceMode.OFF,
+            expanded_databases=[],
+        ),
     )
 
 
@@ -224,6 +248,93 @@ def seed_kde_model(
     """`seed_kde_artifact` with both modes' correct densities fitted on `points`."""
     fitted = fitted_density(points if points is not None else KDE_POINTS)
     return seed_kde_artifact(db_path, artifact_path, two_density(fitted, fitted))
+
+
+def _flat_logit(unknown_score: float) -> dict[str, object]:
+    """A stored logit scoring every candidate 0 and the Unknown molecule `unknown_score`."""
+    fitted = FittedLogit(
+        of_candidate_mean=[0.0] * 2,
+        of_candidate_spread=[1.0] * 2,
+        confidence_score_mean=[0.0] * 3,
+        confidence_score_spread=[1.0] * 3,
+        best_score_mean=[0.0],
+        best_score_spread=[1.0],
+        composition_mean=[],
+        composition_spread=[],
+        candidate_weights=[0.0] * 6,
+        unknown_weights=[unknown_score, 0.0, 0.0, 0.0, 0.0],
+    )
+    return asdict(fitted)
+
+
+def insert_calibration_model(
+    engine: Engine,
+    *,
+    unknown_score: float = 0.0,
+    negative_unknown_score: float | None = None,
+) -> int:
+    """Insert a model giving a Feature's n_f candidates ln n_f - `unknown_score`.
+
+    `negative_unknown_score` differs the negative mode's. Returns the new
+    model's id.
+    """
+    negative = (
+        unknown_score if negative_unknown_score is None else negative_unknown_score
+    )
+    with Session(engine) as session:
+        model = CalibrationModel(
+            fitted_logits={
+                "positive": _flat_logit(unknown_score),
+                "negative": _flat_logit(negative),
+            },
+            training_structure_checksums={},
+            features_used={},
+        )
+        session.add(model)
+        session.commit()
+        return model.calibration_model_id
+
+
+def seed_calibration_model(
+    db_path: Path,
+    *,
+    unknown_score: float = 0.0,
+    negative_unknown_score: float | None = None,
+) -> int:
+    """`insert_calibration_model` into `db_path`, created if it doesn't exist yet."""
+    engine = create_database(str(db_path))
+    try:
+        return insert_calibration_model(
+            engine,
+            unknown_score=unknown_score,
+            negative_unknown_score=negative_unknown_score,
+        )
+    finally:
+        engine.dispose()
+
+
+def store_densities(
+    db_path: Path, kde_model_id: int, log_correct: float, log_incorrect: float
+) -> None:
+    """Give every annotation not yet scored by `kde_model_id` these log densities."""
+    with open_db(db_path) as session:
+        scored = select(CalibrationDensities.annotation_id).where(
+            CalibrationDensities.kde_model_id == kde_model_id
+        )
+        session.add_all(
+            CalibrationDensities(
+                annotation_id=annotation_id,
+                kde_model_id=kde_model_id,
+                log_correct_density=log_correct,
+                log_incorrect_density=log_incorrect,
+            )
+            for annotation_id in session.scalars(
+                select(Annotation.annotation_id).where(
+                    Annotation.annotation_id.not_in(scored)
+                )
+            )
+        )
+        session.commit()
 
 
 def invoke(

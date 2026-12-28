@@ -105,7 +105,7 @@ commands the same `--db` with a new path), then run, in this order:
 
 ```
 generate-groundtruth
-fit-kde
+fit-calibration
 annotate --mzml-dir mzml --metadata-csv metadata.tsv
 ```
 
@@ -192,6 +192,52 @@ spells `[M + CH2O2 - H]-`).
 
 ## Calibration
 
+`annotate` calibrates each field run's Features with a calibration model fitted
+on the Ground truth set by `fit-calibration` (see below): a reduced logit per
+Ionization mode ([ADR 0008](docs/adr/0008-calibration-exports-an-evidence-ratio-from-the-reduced-logit.md)).
+It scores all of a Feature's structure candidates and its Unknown molecule
+together, from the CSI:FingerID score, the Formula candidate's normalized SIRIUS
+score, SIRIUS's rank 1 and the Confidence scores, and stores for every
+candidate j the **log evidence ratio**
+
+```
+ln r_j = u_j - z_f + ln n_f
+```
+
+with u_j the candidate's score, z_f that of the Unknown molecule and n_f the
+number of the Feature's structure candidates, in the `calibration_results` table
+(one row per annotation and calibration model). Within a Feature,
+exp(ln r_j) / (n_f + Σ_k exp(ln r_k)) is the model's posterior of candidate j,
+and n_f over the same sum is that of the Unknown molecule. A value therefore
+depends on the whole Feature: dropping candidate rows changes what the others
+mean.
+
+The MRF weighs the Unknown molecule as ρ·n_f, so **ρ** is a correction to the
+odds of the Unknown molecule, and ρ = 1 means "as in the ground truth". A ρ
+fitted for the former likelihood ratio does not apply to an evidence ratio.
+
+`annotate --export` carries the value as `log_evidence_ratio`. It applies the
+model `--calibration-model <id>` names, or the most recently fitted one, and
+stops before any file is analysed when there is none. Calibrating cached runs
+again starts no SIRIUS analysis; with the same model it changes nothing, and
+another model adds its values next to the earlier ones. A Feature without
+structure candidates gets no value. A Feature with candidates that lacks a
+Confidence score or a normalized SIRIUS score fails its file, with an error that
+names the Feature; its SIRIUS run is kept and the batch goes on. A `-Infinity`
+Confidence score is valid and gives finite values.
+
+`export-scores` and `queries/feature_molecule_scores.sql` still carry the two
+log densities of `fit-kde`, which `annotate` no longer computes: runs annotated
+now have empty cells there.
+
+The exports pick runs differently. `annotate --export` covers the runs the
+batch used, cached or not. `export-scores` covers the runs of the files a
+metadata table names (see [Exporting the scores](#exporting-the-scores)). `queries/feature_molecule_scores.sql` covers every
+mzML in the database, one SIRIUS run each: the most recently created field run
+of each input file checksum, so a reprocessed mzML is never counted twice.
+
+### The densities `export-scores` still selects
+
 `fit-kde` fits two densities per Ionization mode, `positive` and `negative`:
 the correct density on correct assignments and the incorrect density on
 incorrect ones (a candidate whose first-block InChIKey differs from the true
@@ -215,26 +261,6 @@ at the pooled g0's training subsample. It is diagnostic only: the artifact and
 `kde_models` row stay pooled, and an empty subpopulation is reported, not an
 error.
 
-`annotate` calibrates each field run's Features: for every (Feature, candidate)
-pair it stores the natural log of the correct density and of the incorrect
-density, both for the Ionization mode recorded on that run, in the
-`calibration_densities` table (one row per annotation and KDE model). Both
-Feature-probability table exports (`annotate --export` and
-`queries/feature_molecule_scores.sql`) carry them as `log_correct_density` and
-`log_incorrect_density`; the old `calibration_score` column is gone. The
-incorrect density (g0) is the one fitted on the seeded subsample above, so the
-difference of the two columns is a log likelihood ratio on the subsample's
-scale (ADR 0004). An artifact that is incompatible, whether it lacks either
-density for either mode (an old one-KDE-per-mode artifact) or holds 2D (ion
-mass, score) densities, is rejected before any mzML reaches SIRIUS, whether it
-is named by `--kde-model` or is the newest model; rerun `fit-kde`.
-
-The exports pick runs differently. `annotate --export` covers the runs the
-batch used, cached or not. `export-scores` covers the runs of the files a
-metadata table names (see [Exporting the scores](#exporting-the-scores)). `queries/feature_molecule_scores.sql` covers every
-mzML in the database, one SIRIUS run each: the most recently created field run
-of each input file checksum, so a reprocessed mzML is never counted twice.
-
 ### Fitting the calibration model
 
 `fit-calibration` fits the reduced logit (ADR 0008), one per Ionization mode,
@@ -244,8 +270,7 @@ mode, the checksums of the training structure lists and the number of Features
 each mode was fitted on. There is no artifact file. It reads the Features
 `evaluate-calibration` reads, after the same (true InChIKey, adduct) dedup, and
 needs the same published training structures (see below), which it downloads on
-first use, before it reads the ground truth. `annotate` and the exports don't
-use the model yet: they still carry the densities of `fit-kde`.
+first use, before it reads the ground truth.
 
 It takes `--config`, `--db` and `--smoke-test`, and prints the id of the stored
 model and, per Ionization mode, the unseen Features it was fitted on, with and
@@ -432,7 +457,7 @@ polarities and instruments. Two columns are required:
   needs a line added there.
 
 Each field run records both values, is analysed under its Instrument type's
-SIRIUS profile, and is calibrated with the densities for its Ionization mode. Neither
+SIRIUS profile, and is calibrated with the logit for its Ionization mode. Neither
 column is copied into the Extract's extra metadata. A missing column, a
 blank or invalid `ionization_mode`, or an `instrument_model` with no known
 Instrument type fails the run with an error naming the file, just like an
@@ -469,7 +494,7 @@ cache](#sirius-run-cache); the directory the file is in plays no part).
 `--files-from-metadata`. Files with a reusable run are not listed, so a batch
 with nothing left to do prints the header alone. Metadata errors fail the plan
 as they fail `annotate`. `--plan` cannot be combined with `--force`, `--export`
-or `--kde-model`.
+or `--calibration-model`.
 
 ```
 annotate --mzml-dir mzml --metadata-csv metadata.tsv --files-from-metadata --plan
@@ -521,10 +546,10 @@ under `--allow-missing`, and nothing is written. The repairs are:
 `--force` runs SIRIUS on every file of the table it gets, so give it a table
 with only the named rows.
 
-The densities are those of the most recently fitted calibration model, or of the
+The densities are those of the most recently fitted `kde_models` row, or of the
 one `--kde-model` names by its stored path, at full precision. A structure
 that model never scored keeps its row with both cells empty; `export-scores`
-computes no densities, so run `annotate` with that model to fill them.
+computes no densities, and neither does `annotate` any more.
 
 Stdout is one JSON object:
 
@@ -542,7 +567,7 @@ can be checked end to end in minutes. Every setting lives in `config.toml`'s
 
 ```
 generate-groundtruth --smoke-test   # resets the smoke DB; first N spectra per Ionization mode
-fit-kde --smoke-test                # fits from the smoke DB
+fit-kde --smoke-test                # fits the densities `export-scores` selects
 fit-calibration --smoke-test        # fits the reduced logit from the smoke DB
 annotate --smoke-test               # annotates data/smoke_test/ into the smoke DB and exports
 ```

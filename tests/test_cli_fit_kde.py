@@ -9,6 +9,7 @@ per issue #22's acceptance criteria and issue #9's testing decisions.
 
 from __future__ import annotations
 
+import pickle
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,8 +22,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from feature_probabilities.adduct import ADDUCTS
-from feature_probabilities.calibrate import load_kdes
 from feature_probabilities.cli_fit_kde import main
+from feature_probabilities.kde import ModeDensities
 from feature_probabilities.schema import (
     SOURCE_KIND_FIELD_MZML,
     SOURCE_KIND_GROUND_TRUTH_MSNLIB,
@@ -297,6 +298,11 @@ def _fitted_points(kde: gaussian_kde) -> set[float]:
     return {float(point[0]) for point in kde.dataset.T}
 
 
+def _load(artifact_path: Path) -> dict[str, ModeDensities]:
+    with artifact_path.open("rb") as handle:
+        return pickle.load(handle)
+
+
 def _scores(points: list[tuple[float, float]]) -> set[float]:
     return {score for _mass, score in points}
 
@@ -307,7 +313,7 @@ def test_artifact_has_a_correct_and_an_incorrect_density_per_ionization_mode(
     result, output_path = _fit_from(tmp_path, _seed_both_modes)
 
     assert result.exit_code == 0, result.output
-    densities = load_kdes(output_path)
+    densities = _load(output_path)
     assert set(densities) == {"positive", "negative"}
     for mode_densities in densities.values():
         assert isinstance(mode_densities.correct, gaussian_kde)
@@ -320,7 +326,7 @@ def test_each_density_is_fit_only_on_its_own_modes_assignments(
     result, output_path = _fit_from(tmp_path, _seed_both_modes)
 
     assert result.exit_code == 0, result.output
-    densities = load_kdes(output_path)
+    densities = _load(output_path)
     for mode, points in _POINTS_BY_MODE.items():
         assert _fitted_points(densities[mode].correct) == _scores(points)
         assert _fitted_points(densities[mode].incorrect) == _scores(
@@ -365,7 +371,7 @@ def test_correct_assignments_dedup_on_true_inchikey_and_adduct_across_instrument
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].correct) == _scores(
+    assert _fitted_points(_load(output_path)["positive"].correct) == _scores(
         [*_POINTS_BY_MODE["positive"], (420.0, 0.2)]
     )
 
@@ -394,7 +400,7 @@ def test_field_run_features_never_contribute_to_the_fit(tmp_path: Path) -> None:
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].correct) == _scores(
+    assert _fitted_points(_load(output_path)["positive"].correct) == _scores(
         _POINTS_BY_MODE["positive"]
     )
 
@@ -654,7 +660,7 @@ def test_incorrect_rows_include_features_whose_truth_ranked_below_top_k(
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    densities = load_kdes(output_path)
+    densities = _load(output_path)
     assert _fitted_points(densities["positive"].incorrect) == _scores(
         [*_INCORRECT_POINTS_BY_MODE["positive"], (240.0, -0.7)]
     )
@@ -694,7 +700,7 @@ def test_incorrect_rows_of_a_deduplicated_feature_never_contribute(
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == _scores(
+    assert _fitted_points(_load(output_path)["positive"].incorrect) == _scores(
         _INCORRECT_POINTS_BY_MODE["positive"]
     )
 
@@ -727,7 +733,7 @@ def test_field_run_incorrect_candidates_never_contribute(tmp_path: Path) -> None
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    assert _fitted_points(load_kdes(output_path)["positive"].incorrect) == _scores(
+    assert _fitted_points(_load(output_path)["positive"].incorrect) == _scores(
         _INCORRECT_POINTS_BY_MODE["positive"]
     )
 
@@ -835,8 +841,8 @@ def test_oversized_incorrect_set_is_subsampled_deterministically_and_recorded(
     )
     assert second.exit_code == 0, second.output
 
-    first_densities = load_kdes(first_path)
-    second_densities = load_kdes(second_path)
+    first_densities = _load(first_path)
+    second_densities = _load(second_path)
     # g0 holds exactly the cap, from 20,003 + 3 candidates; g1 is never subsampled.
     assert first_densities["positive"].incorrect.n == 20_000
     assert first_densities["positive"].correct.n == 3
@@ -950,7 +956,7 @@ def test_the_diagnostic_leaves_the_artifact_and_model_record_pooled(
     result, output_path = _fit_from(tmp_path, seed)
 
     assert result.exit_code == 0, result.output
-    densities = load_kdes(output_path)
+    densities = _load(output_path)
     assert _fitted_points(densities["positive"].incorrect) == _scores(
         [*_INCORRECT_POINTS_BY_MODE["positive"], *_UNLISTED_POINTS]
     )
